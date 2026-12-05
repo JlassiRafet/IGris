@@ -637,6 +637,7 @@ fn the_smoke_script_is_valid_sh_and_names_the_trust_step() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn smoke_script_preserves_existing_directory_and_cleans_up_on_success_and_failure() {
     let root = tmp("smoke script");
@@ -644,7 +645,7 @@ fn smoke_script_preserves_existing_directory_and_cleans_up_on_success_and_failur
     fs::create_dir(&existing).unwrap();
     fs::write(existing.join("sentinel"), "keep").unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/smoke.sh");
-    for (igris, success) in [("/bin/true", true), ("/bin/false", false)] {
+    for (igris, success) in [("true", true), ("false", false)] {
         let out = Command::new("sh")
             .arg(&script)
             .env("TMPDIR", &root)
