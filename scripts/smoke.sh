@@ -15,10 +15,10 @@
 #   ' scripts/smoke.sh
 set -eu
 IGRIS=${IGRIS:-igris}
-dir=${TMPDIR:-/tmp}/igris-smoke
-rm -rf "$dir"
-mkdir -p "$dir"
+# A fresh folder per run, kept afterwards: `igris continue <id>` and the report's branch check need it.
+dir=$(mktemp -d "${TMPDIR:-/tmp}/igris-smoke.XXXXXX")
 cd "$dir"
+echo "== repo: $PWD (delete it when you are done)"
 
 git init -q -b main
 cat > calc.py <<'PY'

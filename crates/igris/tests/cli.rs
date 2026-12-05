@@ -352,7 +352,10 @@ fn edit_report(e: &Env, id: &str, f: impl FnOnce(&mut Value)) {
     let p = e.home.join("tasks").join(format!("{id}.json"));
     let mut r: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
     f(&mut r);
-    fs::write(p, serde_json::to_string(&r).unwrap()).unwrap();
+    let temp = p.with_extension("json.tmp");
+    fs::write(&temp, serde_json::to_string(&r).unwrap()).unwrap();
+    fs::set_permissions(&temp, fs::metadata(&p).unwrap().permissions()).unwrap();
+    fs::rename(temp, p).unwrap();
 }
 
 #[test]
@@ -632,6 +635,32 @@ fn the_smoke_script_is_valid_sh_and_names_the_trust_step() {
         text.contains("trust"),
         "tells the user about Claude Code's folder-trust prompt"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn smoke_script_keeps_each_run_in_its_own_folder_and_never_touches_an_existing_one() {
+    let root = tmp("smoke script");
+    let existing = root.join("igris-smoke");
+    fs::create_dir(&existing).unwrap();
+    fs::write(existing.join("sentinel"), "keep").unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/smoke.sh");
+    for (n, (igris, success)) in [("true", true), ("false", false)].into_iter().enumerate() {
+        let out = Command::new("sh")
+            .arg(&script)
+            .env("TMPDIR", &root)
+            .env("IGRIS", igris)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), success, "{}", stderr(&out));
+        assert_eq!(
+            fs::read_to_string(existing.join("sentinel")).unwrap(),
+            "keep"
+        );
+        // The run's repo stays (continue and the report check need it), next to the old folder.
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2 + n);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("== repo: "));
+    }
 }
 
 #[test]

@@ -126,13 +126,4 @@ impl FakeHerdr {
         .unwrap();
         self
     }
-    pub fn queue_raw_fail(&self, key: &str, text: &str) -> &Self {
-        let n = fs::read_dir(self.dir.join("queue")).unwrap().count();
-        fs::write(
-            self.dir.join("queue").join(format!("{key}.{n:04}.err")),
-            text,
-        )
-        .unwrap();
-        self
-    }
 }
