@@ -26,6 +26,11 @@ if [ "$key" = agent-read ]; then
     *" --source visible "*) key=agent-read-visible ;;
   esac
 fi
+if [ "$key" = agent-read-visible ] && [ -e "$dir/pause-visible-read" ]; then
+  rm -f "$dir/pause-visible-read"
+  : > "$dir/visible-read-reached"
+  while [ ! -e "$dir/visible-read-release" ]; do sleep 0.01; done
+fi
 
 serve() { # $1 = file
   case "$1" in

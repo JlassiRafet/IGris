@@ -2352,10 +2352,14 @@ fn resumed_review_fix_rechecks_head_after_startup_wait() {
     w.fake.queue_raw_ok("agent-read-visible", CODEX_STARTING);
     w.fake.on_raw("agent-read-visible", "› ");
     w.fake.on_raw("agent-read", APPROVE);
+    fs::write(w.fake.dir.join("pause-visible-read"), "").unwrap();
     std::thread::scope(|s| {
         s.spawn(|| {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            while !w.fake.dir.join("visible-read-reached").exists() {
+                std::thread::yield_now();
+            }
             git(&w.wt, &["commit", "--allow-empty", "-qm", "during startup"]);
+            fs::write(w.fake.dir.join("visible-read-release"), "").unwrap();
         });
         let result = o.resume(&first.id).unwrap();
         assert_eq!(result.status, Status::Done, "{}", result.reason);
@@ -2506,4 +2510,126 @@ fn stalled_build_does_not_retry_after_the_worktree_changes() {
         assert_eq!(result.status, Status::Blocked);
         assert_eq!(w.count("agent", "prompt"), 1);
     }
+}
+
+#[test]
+fn legacy_stalled_build_rechecks_worktree_after_startup_wait() {
+    for committed in [false, true] {
+        let w = world(false);
+        let mut c = cfg();
+        c.agents.builder = "codex".into();
+        w.fake
+            .queue_fail("agent-prompt", "error-agent-prompt-stalled.txt");
+        let o = w.orch(&c);
+        let mut first = o.run(&w.repo, "fix the cart", false).unwrap();
+        first.build_tag = None;
+        first.build_head = None;
+        igris_core::orchestrate::save_report(&w.home, &first).unwrap();
+        w.fake.queue_raw_ok("agent-read-visible", CODEX_STARTING);
+        w.fake.on_raw("agent-read-visible", "› ");
+        fs::write(w.fake.dir.join("pause-visible-read"), "").unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !w.fake.dir.join("visible-read-reached").exists() {
+                    std::thread::yield_now();
+                }
+                fs::write(w.wt.join("during-startup.txt"), "work").unwrap();
+                if committed {
+                    git(&w.wt, &["add", "."]);
+                    git(&w.wt, &["commit", "-qm", "during startup"]);
+                }
+                fs::write(w.fake.dir.join("visible-read-release"), "").unwrap();
+            });
+            let result = o.resume(&first.id).unwrap();
+            assert_eq!(
+                w.count("agent", "prompt"),
+                1,
+                "prompt sent after worktree changed"
+            );
+            assert_eq!(result.status, Status::Blocked);
+        });
+    }
+}
+
+#[test]
+fn legacy_retry_survives_repeated_codex_startup() {
+    let w = world(false);
+    let mut c = cfg();
+    c.agents.builder = "codex".into();
+    w.fake.on_raw("agent-read-visible", "› ");
+    w.fake
+        .queue_fail("agent-prompt", "error-agent-prompt-stalled.txt");
+    let o = w.orch(&c);
+    let mut first = o.run(&w.repo, "fix the cart", false).unwrap();
+    first.build_tag = None;
+    first.build_head = None;
+    igris_core::orchestrate::save_report(&w.home, &first).unwrap();
+    w.fake.on_raw("agent-read-visible", CODEX_STARTING);
+    let blocked = o.resume(&first.id).unwrap();
+    assert_eq!(blocked.status, Status::Blocked);
+    w.fake.on_raw("agent-read-visible", "› ");
+    let result = o.resume(&first.id).unwrap();
+    assert_ne!(result.status, Status::Blocked, "{}", result.reason);
+    assert_eq!(w.count("agent", "prompt"), 2);
+}
+
+#[test]
+fn legacy_recovery_compares_against_saved_baseline_when_base_moves() {
+    let w = world(false);
+    w.fake
+        .queue_fail("agent-prompt", "error-agent-prompt-stalled.txt");
+    let c = cfg();
+    let o = w.orch(&c);
+    let mut first = o.run(&w.repo, "fix the cart", false).unwrap();
+    first.build_tag = None;
+    first.build_head = None;
+    igris_core::orchestrate::save_report(&w.home, &first).unwrap();
+    fs::write(w.wt.join("dirty.txt"), "work").unwrap();
+    assert_eq!(o.resume(&first.id).unwrap().status, Status::Blocked);
+    fs::remove_file(w.wt.join("dirty.txt")).unwrap();
+    git(&w.repo, &["commit", "--allow-empty", "-qm", "base moved"]);
+    let result = o.resume(&first.id).unwrap();
+    assert_eq!(w.count("agent", "prompt"), 2, "{}", result.reason);
+}
+
+#[test]
+fn accepted_late_build_is_saved_before_diff_failure() {
+    let w = world(true);
+    w.fake
+        .queue_fail("agent-prompt", "error-agent-prompt-stalled.txt");
+    let c = cfg();
+    let o = w.orch(&c);
+    let mut first = o.run(&w.repo, "fix the cart", false).unwrap();
+    w.fake.on_raw(
+        "agent-read",
+        &format!("{}: DONE", first.build_tag.as_deref().unwrap()),
+    );
+    first.base = "missing-branch".into();
+    igris_core::orchestrate::save_report(&w.home, &first).unwrap();
+    assert!(o.resume(&first.id).is_err());
+    let saved: igris_core::orchestrate::Report = serde_json::from_slice(
+        &fs::read(w.home.join("tasks").join(format!("{}.json", first.id))).unwrap(),
+    )
+    .unwrap();
+    assert!(saved.commit_tag.is_some());
+    assert!(!saved.prompt_stalled);
+}
+
+#[test]
+fn late_commit_done_with_dirty_files_fails_without_another_reminder() {
+    let w = world(true);
+    fs::write(w.wt.join("dirty.txt"), "unfinished").unwrap();
+    w.fake
+        .queue_ok("agent-prompt", "agent-prompt-ok.json")
+        .queue_fail("agent-prompt", "error-agent-prompt-stalled.txt");
+    let c = cfg();
+    let o = w.orch(&c);
+    let first = o.run(&w.repo, "fix the cart", false).unwrap();
+    w.fake.on_raw(
+        "agent-read",
+        &format!("{}: DONE", first.commit_tag.as_deref().unwrap()),
+    );
+    let result = o.resume(&first.id).unwrap();
+    assert_eq!(result.status, Status::Failed);
+    assert_eq!(w.count("agent", "prompt"), 2);
 }

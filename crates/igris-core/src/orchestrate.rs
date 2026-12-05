@@ -868,6 +868,10 @@ impl Orchestrator<'_> {
                 if who == "builder" {
                     r.fix_prompt = None;
                     r.fix_tag = None;
+                    if r.stage == Stage::Build {
+                        r.commit_tag
+                            .get_or_insert_with(|| format!("COMMIT-{}", hex4()));
+                    }
                 }
                 self.save(r)?;
                 Ok(true)
@@ -1158,40 +1162,30 @@ impl Orchestrator<'_> {
         let legacy_committed = legacy
             && r.build_head.is_some()
             && dirty_files(&r.worktree)?.is_empty()
-            && Some(&head) != base_head.as_ref();
+            && r.build_head.as_ref() != Some(&head);
         let late_done = legacy_committed
             || stalled
                 && r.build_tag
                     .as_deref()
                     .is_some_and(|tag| self.builder_replied_done(r, tag));
+        let expected_head = if legacy && r.build_head.is_none() {
+            base_head.clone()
+        } else {
+            r.build_head.clone()
+        };
         if stalled
             && !late_done
-            && ((legacy && r.build_head.is_none() && Some(&head) != base_head.as_ref())
-                || (!legacy && r.build_head.as_deref() != Some(head.as_str()))
-                || !dirty_files(&r.worktree)?.is_empty())
+            && !self.build_fresh(r, expected_head, legacy, base_head.as_deref())?
         {
-            if legacy {
-                r.build_head = base_head;
-            }
-            r.status = Status::Blocked;
-            r.reason =
-                "the worktree changed or its original state is unavailable, and the build completion reply is missing"
-                    .into();
-            r.next = if legacy {
-                format!(
-                    "commit or discard the worktree changes, then run `{}`",
-                    continue_command(r)
-                )
-            } else {
-                format!(
-                    "check the builder's work and add its completion reply in Herdr, then run `{}`",
-                    continue_command(r)
-                )
-            };
-            self.save(r)?;
             return Ok(false);
         }
         if !late_done {
+            if legacy && !self.ready_to_prompt(r, "builder")? {
+                return Ok(false);
+            }
+            if legacy && !self.build_fresh(r, Some(head), true, base_head.as_deref())? {
+                return Ok(false);
+            }
             let tag = r
                 .build_tag
                 .get_or_insert_with(|| format!("BUILD-{}", hex4()));
@@ -1200,12 +1194,19 @@ impl Orchestrator<'_> {
                 r.task, r.branch
             );
             if !self.ask(r, "builder", &card, timeout)? {
+                if legacy && r.reason.contains("showed Waiting for startup") {
+                    r.build_tag = None;
+                    self.save(r)?;
+                }
                 return Ok(false);
             }
         }
         r.build_tag = None;
         r.build_head = None;
         r.prompt_stalled = false;
+        r.commit_tag
+            .get_or_insert_with(|| format!("COMMIT-{}", hex4()));
+        self.save(r)?;
         if let Some(stop) = self.ensure_committed(r, timeout)? {
             return Ok(stop);
         }
@@ -1217,6 +1218,40 @@ impl Orchestrator<'_> {
         r.commit_tag = None;
         self.save(r)?;
         Ok(true)
+    }
+
+    fn build_fresh(
+        &self,
+        r: &mut Report,
+        expected_head: Option<String>,
+        legacy: bool,
+        base_head: Option<&str>,
+    ) -> Result<bool, OrchError> {
+        if expected_head.as_deref() == Some(git_head(&r.worktree)?.as_str())
+            && dirty_files(&r.worktree)?.is_empty()
+        {
+            return Ok(true);
+        }
+        if legacy && r.build_head.is_none() {
+            r.build_head = base_head.map(str::to_owned);
+        }
+        r.status = Status::Blocked;
+        r.reason =
+            "the worktree changed or its original state is unavailable, and the build completion reply is missing"
+                .into();
+        r.next = if legacy {
+            format!(
+                "commit or discard the worktree changes, then run `{}`",
+                continue_command(r)
+            )
+        } else {
+            format!(
+                "check the builder's work and add its completion reply in Herdr, then run `{}`",
+                continue_command(r)
+            )
+        };
+        self.save(r)?;
+        Ok(false)
     }
 
     fn builder_replied_done(&self, r: &Report, tag: &str) -> bool {
@@ -1248,6 +1283,7 @@ impl Orchestrator<'_> {
     /// fails. `Some(v)` is the answer the caller returns (blocked or failed); `None` means clean.
     /// Run before every review and every check, so a fix round cannot slip past it.
     fn ensure_committed(&self, r: &mut Report, timeout: u64) -> Result<Option<bool>, OrchError> {
+        let mut reminder_done = false;
         if r.commit_tag.is_some() && r.pending.as_deref() == Some("builder") {
             if !self.ask(r, "builder", "", timeout)? {
                 return Ok(Some(false));
@@ -1266,6 +1302,7 @@ impl Orchestrator<'_> {
                 .commit_tag
                 .as_deref()
                 .is_some_and(|tag| self.builder_replied_done(r, tag));
+            reminder_done = replied;
             if replied && r.stage != Stage::Build {
                 r.commit_tag = None;
             }
@@ -1278,6 +1315,13 @@ impl Orchestrator<'_> {
             }
             self.save(r)?;
             return Ok(None);
+        }
+        if reminder_done {
+            let why = format!(
+                "the builder left uncommitted changes: {}",
+                leftovers(&dirty)
+            );
+            return self.fail(r, why).map(Some);
         }
         let tag = r
             .commit_tag
