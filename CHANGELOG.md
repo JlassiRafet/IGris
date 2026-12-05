@@ -6,7 +6,7 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 
 ## [0.1.1] - 2026-12-05
 
-Fixes and small additions since 0.1.0: a Home screen lists the tasks of your repository, Windows can start `claude` and `codex` by their `.cmd` files (a tester ran it on Windows 11), a task that stops for a prompt says why and quotes what its pane shows, recovery after a stalled prompt reuses a reply that is already there, setup can store a Codex API key behind a mask, and setup and help say in plain words what each step is for. `igris status` and `igris log` show what a run did without any agent screen text.
+Fixes and small additions since 0.1.0: a Home screen lists the tasks of your repository, Windows can start `claude` and `codex` by their `.cmd` files (a tester ran it on Windows 11), a task that stops for a prompt says why and quotes what its pane shows, recovery after a stalled prompt reuses a reply that is already there, setup can store a Codex API key behind a mask, and setup and help say in plain words what each step is for. `igris status` (the task list) and `igris log` show what a run did without any agent screen text; `igris status <id>` shows the full report, including the quoted pane in a blocked reason.
 
 ### Added
 - `igris status` lists each task with its builder and reviewer agents, how long it ran (from its events) and why it stopped, without any agent screen text. The list shows `seconds` as `null` when timing is unavailable, including when the report ID disagrees with its filename or the event file exceeds 1 MiB. `igris status <id>` shows the full report (#120).
@@ -46,6 +46,7 @@ Fixes and small additions since 0.1.0: a Home screen lists the tasks of your rep
 - `igris --home` now opens Home first; the six dashboard screens (Scan, Tools, Pipeline, Verify, Review, Test) are keys 1 to 6, and Home is key 0.
 
 ### Known limits
+- On Linux the download needs glibc 2.35 or newer; on an older system, build from source (see the README).
 - Live-proven on Linux x86_64 only (#96). macOS and Linux arm64 build, and macOS passes the tests in CI; their installs and key presses are not proven.
 - Windows: a tester ran a build of main on Windows 11 and confirmed that the login scan and the starting of Claude Code and Codex by their `.cmd` files work (#206). Clicking through Log in in the app and storing a key there were not tried.
 - Only Codex's failed-hook line is dropped from the reviewer's findings; the same failure from a Claude Code hook has not been captured yet (#159).
