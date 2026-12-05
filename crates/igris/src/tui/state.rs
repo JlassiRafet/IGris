@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
+    Home,
     /// Titled "Scan": the variant keeps its first name.
     Check,
     Tools,
@@ -37,6 +38,7 @@ impl Screen {
 
     pub fn title(self) -> &'static str {
         match self {
+            Screen::Home => "Home",
             Screen::Check => "Scan",
             Screen::Tools => "Tools",
             Screen::Pipeline => "Pipeline",
@@ -47,6 +49,9 @@ impl Screen {
     }
 
     fn step(self, by: usize) -> Screen {
+        if self == Screen::Home {
+            return if by == 1 { Screen::Check } else { Screen::Test };
+        }
         let i = Screen::ALL.iter().position(|s| *s == self).unwrap_or(0);
         Screen::ALL[(i + by) % Screen::ALL.len()]
     }
@@ -86,6 +91,9 @@ pub enum Overlay {
 #[derive(Clone, Debug, PartialEq)]
 pub struct State {
     pub screen: Screen,
+    pub home_view: super::home::HomeUi,
+    #[cfg(test)]
+    pub task_home: Option<PathBuf>,
     pub overlay: Option<Overlay>,
     /// Unsaved changes: quitting asks first.
     pub dirty: bool,
@@ -129,6 +137,18 @@ pub struct State {
 }
 
 impl State {
+    pub fn open_home(&mut self) {
+        #[cfg(test)]
+        let home = self
+            .task_home
+            .clone()
+            .unwrap_or_else(igris_core::decide::igris_home);
+        #[cfg(not(test))]
+        let home = igris_core::decide::igris_home();
+        self.home_view = super::home::HomeUi::load(&home, &self.repo);
+        self.screen = Screen::Home;
+    }
+
     pub fn start_scan(&mut self) -> Effect {
         if self.detecting {
             return Effect::None;
@@ -270,6 +290,9 @@ impl State {
     pub fn new(size: (u16, u16)) -> State {
         State {
             screen: Screen::Check,
+            home_view: super::home::HomeUi::default(),
+            #[cfg(test)]
+            task_home: None,
             overlay: None,
             dirty: false,
             detecting: false,
@@ -414,6 +437,16 @@ fn update_inner(s: &mut State, a: Action) -> Effect {
         Action::Select(i) if matches!(s.overlay, Some(Overlay::Fix(_))) => choose(s, i),
         // An open overlay is modal: only the answers above and Quit get through.
         _ if s.overlay.is_some() => Effect::None,
+        Action::Goto(Screen::Home) => {
+            if s.chain
+                .as_ref()
+                .is_none_or(|c| c.step == super::chain::model::Step::End)
+            {
+                s.chain = None;
+                s.open_home();
+            }
+            Effect::None
+        }
         Action::Help => open(s, Overlay::Help),
         Action::Palette => open(s, Overlay::Palette),
         Action::Goto(screen) => {
@@ -426,6 +459,18 @@ fn update_inner(s: &mut State, a: Action) -> Effect {
         }
         Action::PrevScreen => {
             s.screen = s.screen.step(Screen::ALL.len() - 1);
+            Effect::None
+        }
+        Action::Up
+        | Action::Down
+        | Action::Home
+        | Action::End
+        | Action::PageUp
+        | Action::PageDown
+        | Action::Select(_)
+            if s.screen == Screen::Home =>
+        {
+            s.home_view.update(a);
             Effect::None
         }
         // On Verify, `r` requests a fresh scan, followed by all live checks.

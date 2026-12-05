@@ -16,6 +16,7 @@ mod header;
 mod help;
 mod hero;
 mod hit;
+mod home;
 mod input;
 mod install;
 mod keymap;
@@ -126,6 +127,7 @@ pub fn draw(f: &mut Frame, s: &State, t: &Theme, hits: &mut HitMap) {
         let body = block.inner(a.panel);
         f.render_widget(block, a.panel);
         match s.screen {
+            Screen::Home => home::draw(f, body, s, t, hits, clickable),
             Screen::Check => check::draw(f, body, s, t, hits, clickable),
             Screen::Tools => tools_draw::draw(f, body, s, t, hits, clickable),
             Screen::Pipeline => pipeline_screen::draw(f, body, s, t, hits, clickable),
@@ -139,12 +141,18 @@ pub fn draw(f: &mut Frame, s: &State, t: &Theme, hits: &mut HitMap) {
             let text = widgets::fit(t, msg, a.toast.width as usize);
             f.render_widget(Paragraph::new(text), a.toast);
         }
-        draw_next(f, a.next, s, t);
+        if s.screen != Screen::Home {
+            draw_next(f, a.next, s, t);
+        }
     }
     if let Some(o) = &s.overlay {
         draw_overlay(f, area, o, s, t, hits);
     }
-    footer::draw_footer(f, a.footer, context(s), t, hits);
+    if s.screen == Screen::Home && s.overlay.is_none() {
+        footer::draw_home_footer(f, a.footer, t, hits);
+    } else {
+        footer::draw_footer(f, a.footer, context(s), t, hits);
+    }
     // Hover: tint the item under the pointer, but never a backdrop or an inert area.
     let hovered = s
         .hover
@@ -397,6 +405,14 @@ fn context(s: &State) -> Context {
 }
 
 fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
+    if s.overlay.is_none()
+        && s.chain
+            .as_ref()
+            .is_some_and(|c| c.step == chain::model::Step::End)
+        && k.code == event::KeyCode::Enter
+    {
+        return Some(Action::Goto(Screen::Home));
+    }
     if !connect::key_overlay(s)
         && let Some(c) = s.chain.as_mut()
     {
@@ -414,6 +430,23 @@ fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
     }
 }
 
+fn initial_state(size: (u16, u16), opts: &Opts) -> State {
+    initial_state_for_home(size, opts, &igris_core::decide::igris_home())
+}
+
+fn initial_state_for_home(size: (u16, u16), opts: &Opts, task_home: &std::path::Path) -> State {
+    let mut state = State::new(size);
+    state.repo = resolve_repo(&opts.repo);
+    state.home = igris_core::platform::home();
+    if opts.home {
+        state.home_view = home::HomeUi::load(task_home, &state.repo);
+        state.screen = Screen::Home;
+    } else {
+        state.chain = Some(chain::model::ChainUi::new());
+    }
+    state
+}
+
 pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
     let mouse = !opts.no_mouse && std::env::var("IGRIS_NO_MOUSE").as_deref() != Ok("1");
     let theme = Theme::detect(&Env::from_process());
@@ -424,12 +457,7 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
     let _guard = term::TermGuard::enter(mouse)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     let size = ratatui::crossterm::terminal::size()?;
-    let mut state = State::new(size);
-    state.repo = resolve_repo(&opts.repo);
-    state.home = igris_core::platform::home();
-    if !opts.home {
-        state.chain = Some(chain::model::ChainUi::new());
-    }
+    let mut state = initial_state(size, &opts);
     // A blocked sample keeps its throwaway repository for `igris continue`: remove it on the way out.
     let _clear = sample::Clear;
     let mut hits = HitMap::default();
@@ -1022,7 +1050,7 @@ mod tests {
         }
 
         let (_, hits) = render(100, 30, &s);
-        let click_review = hits.at(9, 9).unwrap();
+        let click_review = hits.at(9, 10).unwrap();
         assert_eq!(click_review, Action::Goto(Screen::Review));
         update(&mut s, click_review);
         assert_eq!(s.screen, Screen::Verify);
@@ -1407,5 +1435,129 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod home_slice_tests {
+    use super::*;
+
+    #[test]
+    fn home_starts_with_empty_state_and_navigation() {
+        let tmp_home =
+            std::env::temp_dir().join(format!("igris-empty-home-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_home).unwrap();
+        let mut s = State::new((80, 24));
+        s.home_view = home::HomeUi::load(&tmp_home, &s.repo);
+        s.screen = Screen::Home;
+        assert_eq!(s.screen, Screen::Home);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|f| draw(f, &s, &Theme::detect(&Env::default()), &mut hits))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..24)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        assert!(rows.join("\n").contains("No tasks yet. Start one with:"));
+        assert!(rows[23].contains("quit"));
+        update(&mut s, Action::Goto(Screen::Tools));
+        assert_eq!(s.screen, Screen::Tools);
+        std::fs::remove_dir_all(tmp_home).unwrap();
+    }
+
+    #[test]
+    fn home_option_opens_home_and_keeps_dashboard_keys() {
+        let opts = Opts {
+            repo: ".".into(),
+            no_mouse: true,
+            home: true,
+        };
+        let tmp_home =
+            std::env::temp_dir().join(format!("igris-option-home-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_home).unwrap();
+        let mut s = initial_state_for_home((80, 24), &opts, &tmp_home);
+        std::fs::remove_dir_all(tmp_home).unwrap();
+        assert_eq!(s.screen, Screen::Home);
+        assert!(s.chain.is_none());
+        for (key, screen) in ['1', '2', '3', '4', '6'].into_iter().zip([
+            Screen::Check,
+            Screen::Tools,
+            Screen::Pipeline,
+            Screen::Verify,
+            Screen::Test,
+        ]) {
+            let action = key_to_action(
+                Context::List,
+                event::KeyEvent::new(event::KeyCode::Char(key), event::KeyModifiers::NONE),
+            )
+            .unwrap();
+            update(&mut s, action);
+            assert_eq!(s.screen, screen);
+        }
+        assert_eq!(
+            key_to_action(
+                Context::List,
+                event::KeyEvent::new(event::KeyCode::Char('5'), event::KeyModifiers::NONE)
+            ),
+            Some(Action::Goto(Screen::Review))
+        );
+    }
+
+    #[test]
+    fn home_key_respects_modal_and_active_chain() {
+        let key = event::KeyEvent::new(event::KeyCode::Char('0'), event::KeyModifiers::NONE);
+        let mut s = State::new((80, 24));
+        s.overlay = Some(state::Overlay::Fix(state::FixDialog {
+            title: String::new(),
+            detail: String::new(),
+            fixes: vec![],
+        }));
+        let action = event_key(&mut s, key).unwrap();
+        update(&mut s, action);
+        assert_eq!(s.screen, Screen::Check);
+        s.overlay = None;
+        let mut c = chain::model::ChainUi::new();
+        c.step = chain::model::Step::Connect;
+        s.chain = Some(c);
+        let connection = connect::Connect {
+            tool: "codex",
+            step: connect::Step::Storing,
+            cursor: 0,
+        };
+        s.tools.storing = Some(connection.clone());
+        s.overlay = Some(state::Overlay::Connect(connection));
+        if let Some(action) = event_key(&mut s, key) {
+            update(&mut s, action);
+        }
+        assert!(s.chain.is_some());
+        assert_eq!(s.screen, Screen::Check);
+        s.overlay = None;
+        update(&mut s, Action::Goto(Screen::Home));
+        assert!(s.chain.is_some());
+        assert_eq!(s.screen, Screen::Check);
+    }
+
+    #[test]
+    fn enter_on_done_opens_home() {
+        let tmp_home = std::env::temp_dir().join(format!("igris-done-home-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_home).unwrap();
+        let mut s = State::new((80, 24));
+        s.task_home = Some(tmp_home.clone());
+        let mut c = chain::model::ChainUi::new();
+        c.step = chain::model::Step::End;
+        assert!(
+            c.done_lines()
+                .iter()
+                .any(|l| l.contains("Enter") && l.contains("Home"))
+        );
+        s.chain = Some(c);
+        let key = event::KeyEvent::new(event::KeyCode::Enter, event::KeyModifiers::NONE);
+        let action = event_key(&mut s, key).unwrap();
+        update(&mut s, action);
+        assert_eq!(s.screen, Screen::Home);
+        assert!(s.chain.is_none());
+        std::fs::remove_dir_all(tmp_home).unwrap();
     }
 }

@@ -48,6 +48,7 @@ impl Action {
         Action::Quit,
         Action::Help,
         Action::Palette,
+        Action::Goto(Screen::Home),
         Action::Goto(Screen::Check),
         Action::Goto(Screen::Tools),
         Action::Goto(Screen::Pipeline),

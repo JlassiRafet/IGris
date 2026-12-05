@@ -2165,6 +2165,14 @@ mod tests {
     }
 
     #[test]
+    fn done_at_80_by_24_shows_home_and_next_steps() {
+        let (s, u) = at_done("cli");
+        let text = render(&u, &s, Glyphs::Unicode, 80, 24).join("\n");
+        assert!(text.contains("Enter opens Home."), "{text}");
+        assert!(text.contains("igris run --task"), "{text}");
+    }
+
+    #[test]
     fn done_keeps_the_leftover_folder_note_from_the_sample() {
         let (s, mut u) = at_done("cli");
         u.test = crate::tui::chain::model::TestView {

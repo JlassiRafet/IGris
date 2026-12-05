@@ -41,9 +41,33 @@ pub fn footer_hints(ctx: Context) -> Vec<(String, Action)> {
 /// Draw the hints on one row and register each as a clickable area. The key is violet and the
 /// word dim; a hint that does not fit is left out, never wrapped.
 pub fn draw_footer(f: &mut Frame, row: Rect, ctx: Context, t: &Theme, hits: &mut HitMap) {
+    draw_hints(f, row, footer_hints(ctx), t, hits);
+}
+
+pub fn draw_home_footer(f: &mut Frame, row: Rect, t: &Theme, hits: &mut HitMap) {
+    let hints = [
+        (Action::Up, "previous task"),
+        (Action::Down, "next task"),
+        (Action::Goto(super::state::Screen::Home), "Home"),
+        (Action::Help, "help"),
+        (Action::Quit, "quit"),
+    ]
+    .into_iter()
+    .map(|(a, text)| (format!("{} {text}", keys_for(a)[0]), a))
+    .collect();
+    draw_hints(f, row, hints, t, hits);
+}
+
+fn draw_hints(
+    f: &mut Frame,
+    row: Rect,
+    hints: Vec<(String, Action)>,
+    t: &Theme,
+    hits: &mut HitMap,
+) {
     let mut x = row.x;
     let mut spans = Vec::new();
-    for (text, action) in footer_hints(ctx) {
+    for (text, action) in hints {
         let width = text.chars().count() as u16;
         if x + width > row.x + row.width {
             break;

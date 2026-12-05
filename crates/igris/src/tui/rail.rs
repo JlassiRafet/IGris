@@ -22,6 +22,7 @@ pub enum StepState {
 /// How far a step is, from the app state alone. Where you are is separate (`State::screen`).
 pub fn step_state(s: &State, screen: Screen) -> StepState {
     match screen {
+        Screen::Home => StepState::Todo,
         Screen::Check => match (&s.blocker, &s.check.view) {
             (Some(_), _) => StepState::Blocked,
             (None, Some(_)) => StepState::Done,
@@ -130,21 +131,21 @@ pub fn draw_rail(
     hits: &mut HitMap,
     clickable: bool,
 ) {
-    for (i, screen) in Screen::ALL.iter().enumerate() {
+    for (i, screen) in std::iter::once(&Screen::Home)
+        .chain(Screen::ALL.iter())
+        .enumerate()
+    {
         let r = Rect::new(area.x, area.y + i as u16, area.width.saturating_sub(2), 1);
         if r.bottom() > area.bottom() {
             break;
         }
-        f.render_widget(
-            Paragraph::new(Line::from(step_spans(t, s, *screen, i + 1))),
-            r,
-        );
+        f.render_widget(Paragraph::new(Line::from(step_spans(t, s, *screen, i))), r);
         if clickable {
             hits.add(r, Action::Goto(*screen));
         }
     }
     let (done, total) = setup_progress(s);
-    let y = area.y + Screen::ALL.len() as u16 + 1;
+    let y = area.y + Screen::ALL.len() as u16 + 2;
     if y + 2 <= area.bottom() {
         f.render_widget(
             Paragraph::new(Line::styled("Setup", t.style(Role::Dim))),
@@ -168,8 +169,23 @@ pub fn draw_strip(
     clickable: bool,
 ) {
     let mut x = area.x;
-    for (i, screen) in Screen::ALL.iter().enumerate() {
-        let spans = step_spans(t, s, *screen, i + 1);
+    for (i, screen) in std::iter::once(&Screen::Home)
+        .chain(Screen::ALL.iter())
+        .enumerate()
+    {
+        let spans = vec![Span::styled(
+            format!(
+                "{}{} {}",
+                if s.screen == *screen { ">" } else { " " },
+                i,
+                screen.title()
+            ),
+            t.style(if s.screen == *screen {
+                Role::Text
+            } else {
+                Role::Dim
+            }),
+        )];
         let width: u16 = spans.iter().map(|sp| sp.width() as u16).sum();
         if x + width > area.right() {
             break;
@@ -308,21 +324,23 @@ mod tests {
             .unwrap();
         let rows = text(&term, 22, 12);
         assert!(
-            rows[0].contains("Scan")
-                && rows[1].contains("Tools")
-                && rows[2].contains("Pipeline")
-                && rows[3].contains("Verify")
-                && rows[4].contains("Review")
-                && rows[5].contains("Test"),
+            rows[0].contains("Home")
+                && rows[1].contains("Scan")
+                && rows[2].contains("Tools")
+                && rows[3].contains("Pipeline")
+                && rows[4].contains("Verify")
+                && rows[5].contains("Review")
+                && rows[6].contains("Test"),
             "{rows:?}"
         );
         assert!(
-            rows[2].contains('▌') && !rows[0].contains('▌'),
+            rows[3].contains('▌') && !rows[0].contains('▌'),
             "the bar marks the current step: {rows:?}"
         );
-        assert!(rows[0].contains('✓'), "Scan is done: {rows:?}");
+        assert!(rows[1].contains('✓'), "Scan is done: {rows:?}");
+        assert_eq!(hits.at(3, 0), Some(Action::Goto(Screen::Home)));
         for (y, sc) in Screen::ALL.iter().enumerate() {
-            assert_eq!(hits.at(3, y as u16), Some(Action::Goto(*sc)));
+            assert_eq!(hits.at(3, y as u16 + 1), Some(Action::Goto(*sc)));
         }
         assert!(
             rows.iter().any(|r| r.contains("Setup")) && rows.iter().any(|r| r.contains("1/6")),
@@ -340,7 +358,7 @@ mod tests {
             .unwrap();
         let row = &text(&term, 78, 1)[0];
         for label in [
-            "Scan", "Tools", "Pipeline", "Verify", "Review", "Test", "1/6",
+            "Home", "Scan", "Tools", "Pipeline", "Verify", "Review", "Test", "1/6",
         ] {
             assert!(row.contains(label), "{label}: {row}");
         }
@@ -362,6 +380,6 @@ mod tests {
             .unwrap();
         let rows = text(&term, 22, 12);
         assert!(rows.iter().all(|r| r.is_ascii()), "{rows:?}");
-        assert!(rows[0].contains('>') && rows[0].contains('x'), "{rows:?}");
+        assert!(rows[1].contains('>') && rows[1].contains('x'), "{rows:?}");
     }
 }

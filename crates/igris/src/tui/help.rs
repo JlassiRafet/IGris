@@ -45,7 +45,7 @@ const HOW: [&str; 6] = [
 const MOUSE: [&str; 6] = [
     "Click a tab: switch screen.",
     "Click a group header: fold or unfold.",
-    "Click a row, field or button: focus and activate it.",
+    "Click a task row to select it; other rows focus and activate.",
     "Click a key hint in the footer: run it.",
     "Click outside an overlay: close it.",
     "Wheel: scroll the list.",

@@ -61,6 +61,12 @@ pub const BINDINGS: &[Binding] = &[
     b(Scope::Anywhere, KeyCode::Char('k'), CTRL, Action::Palette),
     b(
         Scope::Anywhere,
+        KeyCode::Char('0'),
+        NONE,
+        Action::Goto(Screen::Home),
+    ),
+    b(
+        Scope::Anywhere,
         KeyCode::Char('1'),
         NONE,
         Action::Goto(Screen::Check),

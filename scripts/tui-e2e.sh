@@ -45,6 +45,9 @@ tmux new-session -d -s "$S" -x 100 -y 30 \
 
 wait_for "▀█▀ █▀▀ █▀█" 10   # the wordmark
 wait_for "Pipeline" 5       # the tab strip
+wait_for "No tasks yet" 5   # --home opens Home
+echo "ok  --home opens Home"
+tmux send-keys -t "$S" 1
 wait_for "optional" 60          # the scan finished: the count chips are on screen
 echo "ok  wordmark, tabs, scan"
 wait_for "Runs on your machine" 5   # the second line of the top band
@@ -64,12 +67,12 @@ tmux send-keys -t "$S" ']'; wait_for "Verify ·" 5
 tmux send-keys -t "$S" '[';  wait_for "Check command" 5
 echo "ok  ] and [ change screen (] from Pipeline opens Verify)"
 
-# Mouse. At 100x30 the steps are a rail: rows 6 to 11 (the wordmark band takes rows 1 to 4, then a rule).
+# Mouse. At 100x30 the steps are a rail: rows 6 to 12 (the wordmark band takes rows 1 to 4, then a rule; row 6 is Home).
 # Verify can start checks from the latest scan. Herdr can pass while the fake agents keep running.
-click 10 9; wait_for "Verify ·" 5                       # Verify
-click 10 10; wait_for "Review is locked" 5              # The notice stays visible while agent checks run
-click 10 11; wait_for "Run the checks again" 5          # Test is not locked
-click 10 6; wait_for "optional" 5                       # Scan
+click 10 10; wait_for "Verify ·" 5                      # Verify
+click 10 11; wait_for "Review is locked" 5              # The notice stays visible while agent checks run
+click 10 12; wait_for "Run the checks again" 5          # Test is not locked
+click 10 7; wait_for "optional" 5                       # Scan
 echo "ok  click on a step switches screen, and Review is locked until the tools pass"
 tmux send-keys -t "$S" 3; wait_for "Check command" 5
 wheel_down 20 12; wait_for "▌ Base branch" 5
@@ -117,6 +120,8 @@ chmod +x "$FAKE/claude"
 JOB_REPO=$(mktemp -d)
 git -C "$JOB_REPO" init -q -b main
 tmux new-session -d -s "$S-job" -x 100 -y 30 "env PATH=$FAKE:\$PATH HOME=$HOME_DIR COLORTERM=truecolor '$BIN' --home --repo '$JOB_REPO'; sleep 30"
+for _ in $(seq 1 600); do tmux capture-pane -t "$S-job" -p | grep -q "No tasks yet" && break; sleep 0.1; done
+tmux send-keys -t "$S-job" 1
 for _ in $(seq 1 600); do tmux capture-pane -t "$S-job" -p | grep -q "optional" && break; sleep 0.1; done
 tmux send-keys -t "$S-job" 2 Tab c End Enter
 for _ in $(seq 1 100); do pgrep -f "sleep 60173" >/dev/null && break; sleep 0.1; done
@@ -145,6 +150,8 @@ walk_wait() { # pattern, seconds
   for _ in $(seq 1 $((${2:-10} * 10))); do tmux capture-pane -t "$W" -p | grep -q -- "$1" && return 0; sleep 0.1; done
   walk_fail "waited for '$1'"
 }
+walk_wait "No tasks yet" 10
+tmux send-keys -t "$W" 1
 walk_wait "optional" 60
 tmux send-keys -t "$W" 2;                 walk_wait "managers" 5
 tmux send-keys -t "$W" Tab Tab Tab Tab;   walk_wait "Assistant ·" 5
@@ -319,9 +326,14 @@ tmux send-keys -t "$CH" Down Enter; chain_wait "Setup is done" 5
 tmux capture-pane -t "$CH" -p | grep -q "igris run --task" || chain_fail "Done has no run command"
 tmux capture-pane -t "$CH" -p | grep -q "igris continue <id>" || chain_fail "Done has no continue command"
 tmux capture-pane -t "$CH" -p | grep -q "Chat later" || chain_fail "Done has no chat-later line for the terminal-only assistant"
+tmux capture-pane -t "$CH" -p | grep -q "Enter opens Home" || chain_fail "Done does not say Enter opens Home"
 tmux send-keys -t "$CH" Left; chain_wait "Try it: run one small task" 5
-tmux send-keys -t "$CH" Left; chain_wait "Save: write these answers to igris.toml" 5
 echo "ok  chain: Test starts its checks, the sample is skippable, Done names the commands, Left walks back"
+chain_wait "Run the sample task" 30; sleep 1
+tmux send-keys -t "$CH" Down Enter; chain_wait "Setup is done" 5
+tmux send-keys -t "$CH" Enter; chain_wait "No tasks yet" 5
+tmux capture-pane -t "$CH" -p | grep -q "0 Home" || chain_fail "Home is not in the rail"
+echo "ok  chain: Enter on Done opens Home"
 tmux send-keys -t "$CH" q; chain_wait "EXIT=0" 5
 tmux kill-session -t "$CH" 2>/dev/null || true
 rm -f "$REPO/igris.toml" "$REPO/igris.toml.bak"
@@ -391,7 +403,7 @@ echo "ok  chain: the Herdr install runs as a job, shows its clock, and quitting 
 distinct_frames() { # extra environment, for example IGRIS_NO_MOTION=1
   local sess="igris-e2e-m$$"
   tmux new-session -d -s "$sess" -x 100 -y 30 "env HOME=$HOME_DIR COLORTERM=truecolor $1 '$BIN' --home --repo '$REPO'; sleep 30"
-  for _ in $(seq 1 600); do tmux capture-pane -t "$sess" -p | grep -q "optional" && break; sleep 0.1; done
+  for _ in $(seq 1 600); do tmux capture-pane -t "$sess" -p | grep -q "No tasks yet" && break; sleep 0.1; done
   local n
   n=$(for _ in 1 2 3 4; do tmux capture-pane -t "$sess" -e -p | head -4 | md5sum; sleep 0.7; done | sort -u | wc -l)
   tmux kill-session -t "$sess" 2>/dev/null || true
