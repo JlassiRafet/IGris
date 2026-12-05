@@ -1024,6 +1024,36 @@ fn parse_verdict_drops_the_agents_screen_chrome_after_the_findings() {
 }
 
 #[test]
+fn parse_verdict_drops_a_failed_hook_line_after_the_findings() {
+    let tag = "VERDICT-ab12";
+    // Codex 0.171.0 on Windows, a Stop hook in the user's own settings (#159).
+    let hook = "• Hook failed\n  └ hook returned invalid stop hook JSON output\n";
+    let (v, findings) = parse_verdict(&format!("• VERDICT-ab12: APPROVE\n\n{hook}"), tag);
+    assert_eq!(v.map(|v| v.as_str()), Some("approve"));
+    assert_eq!(findings, "");
+    let (_, findings) = parse_verdict(
+        &format!("VERDICT-ab12: CHANGES\n- no input check\n{hook}\n  Worked for 9s\n"),
+        tag,
+    );
+    assert_eq!(findings, "- no input check");
+    // Findings after the hook pair are kept.
+    let (_, findings) = parse_verdict(&format!("VERDICT-ab12: CHANGES\n- a\n{hook}- b\n"), tag);
+    assert_eq!(findings, "- a\n- b");
+    // A finding that only mentions a failed hook stays.
+    let (_, findings) = parse_verdict("VERDICT-ab12: CHANGES\n- Hook failed is not logged\n", tag);
+    assert_eq!(findings, "- Hook failed is not logged");
+    // The header alone, with no `└` detail line after it, is the reviewer's own finding.
+    let (_, findings) = parse_verdict("VERDICT-ab12: CHANGES\n• Hook failed\n- no test\n", tag);
+    assert_eq!(findings, "• Hook failed\n- no test");
+    // A `└ Tip:` line under the header is screen chrome, not hook detail: reading stops there.
+    let (_, findings) = parse_verdict(
+        "VERDICT-ab12: CHANGES\n- a\n• Hook failed\n  └ Tip: Use /status\nmore pane text\n",
+        tag,
+    );
+    assert_eq!(findings, "- a\n• Hook failed");
+}
+
+#[test]
 fn a_blocked_reviewer_uses_the_visible_screen_when_scrollback_is_empty() {
     let w = world(true);
     w.fake.queue_ok("agent-start", "agent-start-ok.json");
