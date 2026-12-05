@@ -37,6 +37,7 @@ mod tools_screen;
 mod verify_screen;
 mod widgets;
 mod wordmark;
+mod words;
 
 use action::Action;
 use hit::HitMap;
@@ -1233,7 +1234,7 @@ mod tests {
         let mut s = scanned((110, 80));
         update(&mut s, Action::Help);
         let (text, _) = render(110, 80, &s);
-        for end in ["decision layer and", "assistant.", "and the checks."] {
+        for end in ["task text off your machine.", "your repository files."] {
             assert!(text.contains(end), "{end:?} is cut:\n{text}");
         }
     }

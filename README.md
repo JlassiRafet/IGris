@@ -69,12 +69,12 @@ igris
 
 <p align="center"><img src="preview/setup-1-workspace.png" alt="Workspace question: Herdr runs your agents side by side" width="780"></p>
 
-1. **Workspace:** [Herdr](https://herdr.dev) runs each agent in its own pane.
-2. **Assistant:** a chat assistant for remote requests, or Terminal only.
-3. **Builder:** the agent that writes the code.
-4. **Reviewer:** the agent that reads the diff. It can be the same agent, in a new session.
-5. **Decision:** how risk is judged. Rules (built in), Laya (a small model on your machine) or Jev (hosted: the task text leaves your machine).
-6. **Checks:** the command that proves a task is done. IGris proposes one from the files in your repository (see below).
+1. **Workspace:** [Herdr](https://herdr.dev) runs each AI coding agent in its own terminal pane.
+2. **Assistant:** A chat assistant sends remote requests, or choose Terminal only.
+3. **Builder:** An AI coding tool writes the code.
+4. **Reviewer:** An AI coding tool reads the changes; it can be the builder in a new session.
+5. **Decision:** Built-in Rules, Laya (a small model on your machine), or hosted Jev judge risk; Jev sends the task text off your machine.
+6. **Checks:** The command that proves a task is done; IGris proposes one from your repository files. See below.
 7. **Test tools:** a quick live check of each tool you picked.
 8. **Save:** the change to `igris.toml`, shown as a diff. Nothing is written before your yes.
 9. **Try it:** a small sample task. You can skip it.

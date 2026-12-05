@@ -1587,6 +1587,31 @@ impl ChainUi {
         Some(text)
     }
 
+    /// An explanation of the current step.
+    pub fn explanation(&self) -> Vec<String> {
+        let explanation = match self.step {
+            Step::Workspace => Some(super::super::words::WORKSPACE),
+            Step::Assistant => Some(super::super::words::ASSISTANT),
+            Step::Builder => Some(super::super::words::BUILDER),
+            Step::Reviewer => Some(super::super::words::REVIEWER),
+            Step::Decision => Some(super::super::words::DECISION),
+            Step::Pipeline => Some(super::super::words::CHECKS),
+            Step::Install => Some("Install puts the selected tool on your machine."),
+            Step::Connect => {
+                Some("Connect prepares the selected tool; you may need to sign in or check it.")
+            }
+            Step::Verify => Some("Test tools checks each chosen tool before a task starts."),
+            Step::Link => Some("Save writes your choices to igris.toml for tasks to use."),
+            Step::Test => Some("Try it runs a small sample task so you can see how IGris works."),
+            Step::End => None,
+        };
+        let mut notes: Vec<String> = explanation.into_iter().map(str::to_string).collect();
+        if self.step == Step::Pipeline {
+            notes.push("A passing check is required to finish a task.".to_string());
+        }
+        notes
+    }
+
     /// The dim lines under the options: what the question assumes and where to change it.
     pub fn note(&self) -> Vec<String> {
         match (self.step, &self.typing) {

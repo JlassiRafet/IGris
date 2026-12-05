@@ -151,7 +151,18 @@ pub fn draw_with(
     // keeps at least its first row.
     let room_for = (body.height as usize).saturating_sub(lines.len() + FIXED_ROWS + 3);
     let notes = fit_notes(&raw, room_for, note_room);
-    let fixed = FIXED_ROWS + notes.len();
+    let explanation_room = room_for.saturating_sub(notes.len());
+    let explanation: Vec<String> = ui
+        .explanation()
+        .iter()
+        .map(|n| ascii_safe(n, t).to_string())
+        .collect();
+    let explanation = if explanation_room >= explanation.len() {
+        fit_notes(&explanation, explanation_room, note_room)
+    } else {
+        vec![]
+    };
+    let fixed = FIXED_ROWS + notes.len() + explanation.len();
     // The box is as tall as its wrapped text, but leaves the question and two options on screen.
     let box_rows = blocker.as_deref().map_or(0, |text| {
         let wanted = wrapped_rows(text, body.width.saturating_sub(BOX_SIDES)) + BOX_FRAME;
@@ -181,6 +192,9 @@ pub fn draw_with(
         }
         _ => {
             let options = ui.choices(snap);
+            for text in &explanation {
+                lines.push(Line::styled(format!("    {text}"), t.style(Role::Dim)));
+            }
             lines.push(Line::raw(""));
             lines.push(question(ui, &m, t));
             // The planned change sits under the question; the options keep their rows below it.
@@ -1146,7 +1160,7 @@ mod tests {
             t.style(Role::Dim).fg,
             "answered label is dim"
         );
-        let q = cell_style(&b, &rows, "Reviewer:");
+        let q = cell_style(&b, &rows, "Reviewer: which agent reviews the code?");
         assert!(
             q.add_modifier.contains(ratatui::style::Modifier::BOLD),
             "the question title is bold"
@@ -1700,10 +1714,36 @@ mod tests {
             let text = render(&u, &s, Glyphs::Unicode, 80, h).join("\n");
             assert!(
                 text.contains("These paths need your approval")
+                    && text.contains("edit them in igris.toml")
                     && text.contains("Check with this command"),
                 "at height {h}:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn the_step_explanation_precedes_the_question_and_preserves_existing_notes() {
+        let s = ready_pair();
+        let u = on_pipeline(&s, &[("cargo test", "found Cargo.toml")]);
+        let rows = render(&u, &s, Glyphs::Unicode, 80, 24);
+        let explanation = rows
+            .iter()
+            .position(|r| r.contains("Checks: The command"))
+            .unwrap();
+        let question = rows
+            .iter()
+            .position(|r| r.contains("Checks: which command"))
+            .unwrap();
+        assert!(explanation < question, "{rows:#?}");
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("These paths need your approval")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.contains("edit them in igris.toml")),
+            "{rows:#?}"
+        );
     }
 
     use crate::tui::apply::DiffLine;

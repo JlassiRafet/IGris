@@ -35,9 +35,9 @@ pub fn filter<'a>(entries: &'a [HelpEntry], q: &str) -> Vec<&'a HelpEntry> {
 
 const HOW: [&str; 6] = [
     "1 Scan: see tool status. Press r after changes outside setup.",
-    "2 Tools: pick a workspace, agents, decision layer and assistant.",
+    "2 Tools: choose workspace, coding agents, risk decision and assistant.",
     "3 Pipeline: set the check command that proves a task is done.",
-    "4 Verify: uses the latest scan. Press r to rescan, then recheck tools.",
+    "4 Verify: uses latest scan. Press r to scan again, then recheck tools.",
     "5 Review: waits for Verify's scan and checks. Apply writes igris.toml.",
     "6 Test: run the checks and, if you like, one sample task.",
 ];
@@ -64,6 +64,13 @@ pub fn lines(query: &str) -> Vec<Line<'static>> {
     let all = help_entries();
     let mut out: Vec<Line<'static>> = vec![Line::from("How setup works").bold()];
     out.extend(HOW.iter().map(|l| Line::from(format!("  {l}"))));
+    out.push(Line::from(""));
+    out.push(Line::from("Words used in setup").bold());
+    out.extend(
+        super::words::ROLES
+            .iter()
+            .map(|l| Line::from(format!("  {l}"))),
+    );
     out.push(Line::from(""));
     let shown = filter(&all, query);
     out.push(Line::from(format!("Keys (type to filter: \"{query}\")")).bold());
@@ -97,6 +104,69 @@ pub fn lines(query: &str) -> Vec<Line<'static>> {
 mod tests {
     use super::*;
     use crate::tui::keymap::{BINDINGS, key_label};
+
+    #[test]
+    fn explanations_keep_setup_facts_and_key_hints() {
+        let roles = super::super::words::ROLES.join(" ");
+        for fact in [
+            "Herdr",
+            "Terminal only",
+            "new session",
+            "Rules",
+            "Laya",
+            "your machine",
+            "Jev",
+            "task text",
+            "repository",
+        ] {
+            assert!(roles.contains(fact), "missing {fact}: {roles}");
+        }
+        for (line, facts) in [
+            (HOW[0], &["r", "outside"][..]),
+            (HOW[1], &["workspace", "agent", "decision", "assistant"][..]),
+            (HOW[3], &["latest", "r", "tools"][..]),
+            (HOW[4], &["Verify", "checks", "Apply", "igris.toml"][..]),
+            (HOW[5], &["checks", "sample"][..]),
+        ] {
+            for fact in facts {
+                assert!(line.contains(fact), "missing {fact}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn role_explanations_are_shared_with_setup_and_readme() {
+        let readme = include_str!("../../../../README.md")
+            .replace("**", "")
+            .replace("[Herdr](https://herdr.dev)", "Herdr");
+        let help = lines("")
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in super::super::words::ROLES {
+            assert!(readme.contains(text), "README: {text}");
+            assert!(help.contains(text), "help: {text}");
+        }
+        for step in [
+            super::super::chain::model::Step::Workspace,
+            super::super::chain::model::Step::Assistant,
+            super::super::chain::model::Step::Builder,
+            super::super::chain::model::Step::Reviewer,
+            super::super::chain::model::Step::Decision,
+            super::super::chain::model::Step::Pipeline,
+        ] {
+            let ui = super::super::chain::model::ChainUi {
+                step,
+                ..Default::default()
+            };
+            assert!(
+                ui.explanation()
+                    .iter()
+                    .any(|n| super::super::words::ROLES.contains(&n.as_str()))
+            );
+        }
+    }
 
     #[test]
     fn every_how_line_fits_at_80_columns() {
