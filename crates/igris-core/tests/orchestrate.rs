@@ -1045,6 +1045,12 @@ fn parse_verdict_drops_a_failed_hook_line_after_the_findings() {
     // The header alone, with no `└` detail line after it, is the reviewer's own finding.
     let (_, findings) = parse_verdict("VERDICT-ab12: CHANGES\n• Hook failed\n- no test\n", tag);
     assert_eq!(findings, "• Hook failed\n- no test");
+    // A `└ Tip:` line under the header is screen chrome, not hook detail: reading stops there.
+    let (_, findings) = parse_verdict(
+        "VERDICT-ab12: CHANGES\n- a\n• Hook failed\n  └ Tip: Use /status\nmore pane text\n",
+        tag,
+    );
+    assert_eq!(findings, "- a\n• Hook failed");
 }
 
 #[test]

@@ -282,7 +282,8 @@ fn is_screen_chrome(line: &str) -> bool {
 /// Codex's report of a failing hook from the user's own settings (#159): the `• Hook failed`
 /// header with its `└` detail line under it. The header alone could be a reviewer's finding.
 fn is_failed_hook(line: &str, next: Option<&str>) -> bool {
-    line.trim() == "• Hook failed" && next.is_some_and(|n| n.trim_start().starts_with('└'))
+    line.trim() == "• Hook failed"
+        && next.is_some_and(|n| n.trim_start().starts_with('└') && !is_screen_chrome(n))
 }
 
 /// Find the reviewer's verdict: the last line that starts with `<tag>:` followed by APPROVE,
