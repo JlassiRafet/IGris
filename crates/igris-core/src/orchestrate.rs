@@ -215,12 +215,21 @@ fn continue_command(r: &Report) -> String {
 fn shows_codex_update(screen: &str) -> bool {
     let clean = strip_controls(screen);
     let text = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut lines = clean.lines();
+    let last_option = lines.find(|line| {
+        line.trim().trim_start_matches('›').trim_start() == "3. Skip until next version"
+    });
     ["Update available", "Update now", "Skip until next version"]
         .iter()
         .all(|label| text.contains(label))
         && clean.lines().any(|line| {
             let line = line.trim().trim_start_matches('›').trim_start();
             matches!(line, "2. Skip" | "Skip")
+        })
+        && last_option.is_some()
+        && lines.all(|line| {
+            let line = line.trim();
+            line.is_empty() || line == "enter continue · esc skip"
         })
 }
 
@@ -984,17 +993,17 @@ impl Orchestrator<'_> {
             .read(&name, 40)
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let visible = self.herdr.read_visible(&name, 40).unwrap_or_default();
-        let screen = recent
-            .or_else(|| (!visible.trim().is_empty()).then(|| visible.clone()))
-            .or_else(|| {
-                self.herdr
-                    .call_text(&[
-                        "pane", "read", pane?, "--source", "visible", "--lines", "40",
-                    ])
-                    .ok()
-            })
-            .unwrap_or_default();
+        let mut visible = self.herdr.read_visible(&name, 40).unwrap_or_default();
+        if recent.is_none() && visible.trim().is_empty() {
+            visible = pane
+                .and_then(|pane| {
+                    self.herdr
+                        .call_text(&["pane", "read", pane, "--source", "visible", "--lines", "40"])
+                        .ok()
+                })
+                .unwrap_or_default();
+        }
+        let screen = recent.unwrap_or_else(|| visible.clone());
         let kind = self.agent_kind(r, who);
         let seen = sanitize(&screen);
         let seen = if seen.is_empty() {

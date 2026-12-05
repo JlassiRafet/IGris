@@ -1077,6 +1077,22 @@ fn a_blocked_reviewer_reads_its_pane_when_the_agent_read_fails() {
 }
 
 #[test]
+fn a_pane_read_can_identify_a_visible_codex_update() {
+    let w = world(true);
+    w.fake.queue_ok("agent-start", "agent-start-ok.json");
+    w.fake
+        .queue_fail("agent-start", "error-agent-not-ready.txt");
+    w.fake.fail("agent-read", "error-pane-missing.txt");
+    w.fake.on("pane-read", "codex-update.txt");
+    let r = w
+        .orch(&cfg())
+        .run(&w.repo, "add a login page", false)
+        .unwrap();
+    assert!(r.reason.contains("Codex asks to update"), "{}", r.reason);
+    assert!(r.next.contains("pick Skip"), "{}", r.next);
+}
+
+#[test]
 fn a_stalled_reviewer_with_the_codex_update_menu_gets_update_guidance() {
     let w = world(true);
     w.fake.queue_ok("agent-prompt", "agent-prompt-ok.json");
@@ -1377,6 +1393,33 @@ fn yes_skips_a_codex_update_prompt() {
     let r = w.orch(&cfg()).resume_with(&r.id, true).unwrap();
     assert_eq!(r.status, Status::Done, "{}", r.reason);
     assert_eq!(keys_sent(&w), ["down", "enter"]);
+}
+
+#[test]
+fn yes_refuses_an_update_menu_followed_by_another_question() {
+    let w = world(true);
+    let screen = format!("{}\n{}", fixture("codex-update.txt"), UNKNOWN_DIALOG);
+    let r = reviewer_blocked(&w, &screen);
+    w.fake.on_raw("agent-send-keys", KEYS_OK);
+    let r = w.orch(&cfg()).resume_with(&r.id, true).unwrap();
+    assert_eq!(r.status, Status::Blocked);
+    assert!(keys_sent(&w).is_empty());
+}
+
+#[test]
+fn yes_refuses_update_when_skip_until_next_version_is_selected() {
+    let w = world(true);
+    let screen = fixture("codex-update.txt")
+        .replace("› 1. Update now", "  1. Update now")
+        .replace(
+            "  3. Skip until next version",
+            "› 3. Skip until next version",
+        );
+    let r = reviewer_blocked(&w, &screen);
+    w.fake.on_raw("agent-send-keys", KEYS_OK);
+    let r = w.orch(&cfg()).resume_with(&r.id, true).unwrap();
+    assert_eq!(r.status, Status::Blocked);
+    assert!(keys_sent(&w).is_empty());
 }
 
 #[test]
