@@ -253,11 +253,16 @@ impl Verdict {
 }
 
 /// A line of the agent's own screen, not of its answer: its tip line, the "Worked for 18s" line,
-/// the prompt box (`›`, `❯`) and the footer hints (`←`). The pane capture holds them after the
+/// a failed hook, the prompt box (`›`, `❯`) and the footer hints (`←`). The pane capture holds them after the
 /// last reply, and they would reach the builder as "findings".
 fn is_screen_chrome(line: &str) -> bool {
     let t = line.trim_start();
     if t.starts_with(['›', '❯', '←']) || t.starts_with("└ Tip:") {
+        return true;
+    }
+    // Codex's header for a failing hook from the user's own settings (#159); its `└` detail
+    // line follows, so stopping here drops both.
+    if t.trim_end() == "• Hook failed" {
         return true;
     }
     // "✻ Churned for 7m 50s" or "Worked for 18s • 9:54 AM": a glyph, a word, `for`, a duration and
