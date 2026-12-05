@@ -4,9 +4,16 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-05
+
+Fixes and small additions since 0.1.0: a Home screen lists the tasks of your repository, Windows can start `claude` and `codex` by their `.cmd` files (a tester ran it on Windows 11), a task that stops for a prompt says why and quotes what its pane shows, recovery after a stalled prompt reuses a reply that is already there, setup can store a Codex API key behind a mask, and setup and help say in plain words what each step is for. `igris status` (the task list) and `igris log` show what a run did without any agent screen text; `igris status <id>` shows the full report, including the quoted pane in a blocked reason.
+
 ### Added
 - `igris status` lists each task with its builder and reviewer agents, how long it ran (from its events) and why it stopped, without any agent screen text. The list shows `seconds` as `null` when timing is unavailable, including when the report ID disagrees with its filename or the event file exceeds 1 MiB. `igris status <id>` shows the full report (#120).
 - A run writes its steps to `~/.igris/runs/<id>/events.jsonl` as it goes (decided, build started, files changed, review verdict, checks result, needs approval, blocked, done, failed, merged), and `igris log <id>` prints them; `--follow` keeps printing until the run ends or waits for you. The events never hold an agent's screen text. A task from an older build has no events (#184).
+- Guided setup can store a Codex API key: choose **Store a key** or **API key** under Tools, type or paste into a masked field, press Enter. The key goes to `codex login --with-api-key` on stdin; IGris does not keep it, and it never shows in the history or on screen (#227).
+- `igris doctor` and the setup's Test step check that git has a user name and email, because the builder cannot commit without them (#223).
+- Home: `igris --home` and Enter on the last setup screen open a list of this repository's tasks (newest first, with status, files changed and task text) and, for the selected task, its status, next step and reason. Text from reports is shown without escape sequences; other repositories' tasks and unreadable task files never hide the list (#185, first part).
 
 ### Fixed
 - On Windows `igris doctor` names the file that runs (`claude.cmd`), not the shell script npm puts beside it, and paths no longer mix `/` and `\` (`C:/…/repo\igris.toml`) (#218).
@@ -23,6 +30,11 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 - Setup no longer replaces a symlinked `igris.toml` with a plain file and no longer writes a backup of the target beside the link; it says the config is a symbolic link and leaves it alone (#172).
 - A reviewer that cannot review (a usage limit, a missing folder, denied commands) answers `CANNOT` and the task is `blocked` with its reason, instead of being read as a request for changes that spends fix rounds and ends `failed` (#146). `igris continue <id>` asks the reviewer again.
 - `igris merge <id> | head -1` (and any command whose output pipe closes early) no longer ends with exit 101 and a panic; the command's own exit code stands (#160).
+- `igris continue` after a stalled prompt first looks for a reply that is already in the pane instead of sending the task again, and keeps its baseline so a changed worktree is not taken for finished work (#225, #234).
+- When a reviewer is stopped by Codex's "Update available" screen, the blocked reason names it and quotes the pane; `igris continue --yes` picks **Skip**, never **Update now**, and refuses when the cursor is on "Skip until next version" (#217, #233).
+- `igris status` no longer hangs when something other than a file sits where a run's events file belongs (#226, #228).
+- Key storage keeps its slot until the old Codex process has exited after a cancel or timeout, and `r` on Verify keeps the scan-then-check order after a stored key (#232, #235).
+- A failed hook line that Codex prints after its answer (`• Hook failed`) no longer becomes the reviewer's findings (#159, #239).
 
 ### Changed
 - Setup refreshes tool status in the background after an agent choice, a successful install, or a login session. The dashboard's Verify screen uses the latest scan when it opens. Press `r` to refresh manually. On Verify, `r` requests a fresh scan, queued behind any active scan, then reruns all live checks (#180).
@@ -30,6 +42,16 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 - The README says which check command setup proposes and that nothing runs before your yes. The README and the Hermes skill say that Codex can ask before its own commit and that `continue --yes` does not answer it (#177).
 - `igris --help` and the package description say what the README says: a decision layer judges risk, one agent builds, another reviews, your own tests decide. They named Hermes and said the decision layer "picks".
 - A repository's `herdr.bin` is no longer started without your yes (#174). When `igris.toml` names anything other than plain `herdr`, `run`, `continue`, `merge` and `doctor` ask in a terminal, and refuse when nobody can answer (a script or an assistant). `--trust-herdr-bin` after the command is the yes. `doctor` shows the refusal as a failing `herdr` row. Plain `herdr` is unchanged.
+- Setup, the help screen and the README explain the six roles (Workspace, Assistant, Decision, Builder, Reviewer, Checks) in plain words, from one place in the code; each setup question shows a line saying why the step matters, and the README screenshots show it (#181).
+- `igris --home` now opens Home first; the six dashboard screens (Scan, Tools, Pipeline, Verify, Review, Test) are keys 1 to 6, and Home is key 0.
+
+### Known limits
+- On Linux the download needs glibc 2.35 or newer; on an older system, build from source (see the README).
+- Live-proven on Linux x86_64 only (#96). macOS and Linux arm64 build, and macOS passes the tests in CI; their installs and key presses are not proven.
+- Windows: a tester ran a build of main on Windows 11 and confirmed that the login scan and the starting of Claude Code and Codex by their `.cmd` files work (#206). Clicking through Log in in the app and storing a key there were not tried.
+- Only Codex's failed-hook line is dropped from the reviewer's findings; the same failure from a Claude Code hook has not been captured yet (#159).
+- `igris continue --yes` does not answer Codex's update screen when "Skip until next version" is selected; press Enter in the Herdr pane.
+- If a killed Codex process never exits, key storage stays busy until IGris is closed.
 
 ## [0.1.0] - 2026-12-03
 
