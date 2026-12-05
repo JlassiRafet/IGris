@@ -1036,6 +1036,9 @@ fn parse_verdict_drops_a_failed_hook_line_after_the_findings() {
         tag,
     );
     assert_eq!(findings, "- no input check");
+    // Findings after the hook pair are kept.
+    let (_, findings) = parse_verdict(&format!("VERDICT-ab12: CHANGES\n- a\n{hook}- b\n"), tag);
+    assert_eq!(findings, "- a\n- b");
     // A finding that only mentions a failed hook stays.
     let (_, findings) = parse_verdict("VERDICT-ab12: CHANGES\n- Hook failed is not logged\n", tag);
     assert_eq!(findings, "- Hook failed is not logged");
