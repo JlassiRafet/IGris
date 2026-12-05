@@ -253,16 +253,11 @@ impl Verdict {
 }
 
 /// A line of the agent's own screen, not of its answer: its tip line, the "Worked for 18s" line,
-/// a failed hook, the prompt box (`›`, `❯`) and the footer hints (`←`). The pane capture holds them after the
+/// the prompt box (`›`, `❯`) and the footer hints (`←`). The pane capture holds them after the
 /// last reply, and they would reach the builder as "findings".
 fn is_screen_chrome(line: &str) -> bool {
     let t = line.trim_start();
     if t.starts_with(['›', '❯', '←']) || t.starts_with("└ Tip:") {
-        return true;
-    }
-    // Codex's header for a failing hook from the user's own settings (#159); its `└` detail
-    // line follows, so stopping here drops both.
-    if t.trim_end() == "• Hook failed" {
         return true;
     }
     // "✻ Churned for 7m 50s" or "Worked for 18s • 9:54 AM": a glyph, a word, `for`, a duration and
@@ -282,6 +277,12 @@ fn is_screen_chrome(line: &str) -> bool {
         && words
             .find(|w| !duration(w))
             .is_none_or(|w| w.starts_with(['•', '·']))
+}
+
+/// Codex's report of a failing hook from the user's own settings (#159): the `• Hook failed`
+/// header with its `└` detail line under it. The header alone could be a reviewer's finding.
+fn is_failed_hook(line: &str, next: Option<&&str>) -> bool {
+    line.trim() == "• Hook failed" && next.is_some_and(|n| n.trim_start().starts_with('└'))
 }
 
 /// Find the reviewer's verdict: the last line that starts with `<tag>:` followed by APPROVE,
@@ -316,12 +317,11 @@ pub fn parse_verdict(text: &str, tag: &str) -> (Option<Verdict>, String) {
         None => (None, String::new()),
         Some((i, v, same_line)) => {
             let mut out = vec![same_line];
-            out.extend(
-                lines[i + 1..]
-                    .iter()
-                    .take_while(|l| !is_screen_chrome(l))
-                    .map(|l| l.to_string()),
-            );
+            let rest = &lines[i + 1..];
+            let end = (0..rest.len())
+                .find(|&j| is_screen_chrome(rest[j]) || is_failed_hook(rest[j], rest.get(j + 1)))
+                .unwrap_or(rest.len());
+            out.extend(rest[..end].iter().map(|l| l.to_string()));
             (Some(v), out.join("\n").trim().to_string())
         }
     }

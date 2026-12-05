@@ -1039,6 +1039,9 @@ fn parse_verdict_drops_a_failed_hook_line_after_the_findings() {
     // A finding that only mentions a failed hook stays.
     let (_, findings) = parse_verdict("VERDICT-ab12: CHANGES\n- Hook failed is not logged\n", tag);
     assert_eq!(findings, "- Hook failed is not logged");
+    // The header alone, with no `└` detail line after it, is the reviewer's own finding.
+    let (_, findings) = parse_verdict("VERDICT-ab12: CHANGES\n• Hook failed\n- no test\n", tag);
+    assert_eq!(findings, "• Hook failed\n- no test");
 }
 
 #[test]
