@@ -655,6 +655,7 @@ impl ChainUi {
                     .to_string(),
             );
         }
+        v.push("Enter opens Home.".to_string());
         v.extend(crate::tui::test_screen::next_steps(
             self.assistant.as_deref(),
         ));
