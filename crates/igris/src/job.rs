@@ -85,7 +85,9 @@ impl JobSet {
         self.slots.push((id, slot.clone()));
         std::thread::spawn(move || {
             let started = Instant::now();
-            let end = run(argv, timeout, &slot, key);
+            let end = run(argv, timeout, &slot, key, |timed_out| {
+                let _ = tx.send(Msg::StoreWaiting(timed_out));
+            });
             slot.done.store(true, Ordering::SeqCst);
             if let Ok(mut log) = log.lock() {
                 log.push(Entry {
@@ -137,7 +139,9 @@ fn run(
     timeout: Duration,
     slot: &Slot,
     key: Option<Secret>,
+    waiting: impl FnOnce(bool),
 ) -> JobEnd {
+    let is_store = key.is_some();
     let Some((program, args)) = argv.split_first() else {
         return failed_to_start("could not start: no command".to_string());
     };
@@ -206,11 +210,31 @@ fn run(
             let timed_out = Instant::now() >= deadline;
             if slot.cancelled.load(Ordering::SeqCst) || timed_out || status.is_err() {
                 kill_tree(child);
-                let mut child = held.take().expect("the job registered its child");
-                // A child that fails to exit after a kill must not delay the result.
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+                if is_store {
+                    drop(held);
+                    wait_for_store_exit(
+                        || {
+                            let mut held =
+                                slot.child.lock().unwrap_or_else(PoisonError::into_inner);
+                            if held
+                                .as_mut()
+                                .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+                            {
+                                *held = None;
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        Duration::from_secs(2),
+                        || waiting(timed_out),
+                    );
+                } else {
+                    let mut child = held.take().expect("the job registered its child");
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
                 break (None, timed_out);
             }
         }
@@ -232,6 +256,23 @@ fn run(
         tail: last_lines(&String::from_utf8_lossy(&bytes), 20),
         timed_out,
         started: true,
+    }
+}
+
+// Keep the store slot occupied until exit is observed, while reporting a prolonged stop.
+fn wait_for_store_exit(mut exited: impl FnMut() -> bool, limit: Duration, waiting: impl FnOnce()) {
+    let deadline = Instant::now() + limit;
+    let mut waiting = Some(waiting);
+    loop {
+        if exited() {
+            return;
+        }
+        if Instant::now() >= deadline
+            && let Some(report) = waiting.take()
+        {
+            report();
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -476,6 +517,30 @@ mod tests {
         drop(jobs);
         assert!(gone_soon(pid), "the grandchild {pid} is still running");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_late_store_exit_keeps_the_slot_busy_and_reports_why() {
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // A fake child remains alive until the test allows it to exit.
+            wait_for_store_exit(
+                || exit_rx.try_recv().is_ok(),
+                Duration::from_millis(50),
+                || waiting_tx.send(()).unwrap(),
+            );
+            done_tx.send(()).unwrap();
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the slot was released before exit"
+        );
+        exit_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
     }
 
     #[test]
