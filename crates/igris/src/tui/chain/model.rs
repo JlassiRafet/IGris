@@ -1590,26 +1590,22 @@ impl ChainUi {
     /// An explanation of the current step.
     pub fn explanation(&self) -> Vec<String> {
         let explanation = match self.step {
-            Step::Workspace => Some(super::super::words::WORKSPACE),
-            Step::Assistant => Some(super::super::words::ASSISTANT),
-            Step::Builder => Some(super::super::words::BUILDER),
-            Step::Reviewer => Some(super::super::words::REVIEWER),
-            Step::Decision => Some(super::super::words::DECISION),
-            Step::Pipeline => Some(super::super::words::CHECKS),
+            Step::Workspace => Some(super::super::words::WHY_WORKSPACE),
+            Step::Assistant => Some(super::super::words::WHY_ASSISTANT),
+            Step::Builder => Some(super::super::words::WHY_BUILDER),
+            Step::Reviewer => Some(super::super::words::WHY_REVIEWER),
+            Step::Decision => Some(super::super::words::WHY_DECISION),
+            Step::Pipeline => Some(super::super::words::WHY_CHECKS),
             Step::Install => Some("Install puts the selected tool on your machine."),
             Step::Connect => {
                 Some("Connect prepares the selected tool; you may need to sign in or check it.")
             }
-            Step::Verify => Some("Test tools checks each chosen tool before a task starts."),
-            Step::Link => Some("Save writes your choices to igris.toml for tasks to use."),
-            Step::Test => Some("Try it runs a small sample task so you can see how IGris works."),
+            Step::Verify => Some("Checking tools now can reveal problems before a task starts."),
+            Step::Link => Some("Tasks use these choices when they run."),
+            Step::Test => Some("The sample uses its own repository and can be skipped."),
             Step::End => None,
         };
-        let mut notes: Vec<String> = explanation.into_iter().map(str::to_string).collect();
-        if self.step == Step::Pipeline {
-            notes.push("A passing check is required to finish a task.".to_string());
-        }
-        notes
+        explanation.into_iter().map(str::to_string).collect()
     }
 
     /// The dim lines under the options: what the question assumes and where to change it.
@@ -1916,6 +1912,24 @@ mod tests {
 
     fn ready() -> Snapshot {
         snap(&[("claude", true, LoggedIn), ("codex", true, LoggedIn)])
+    }
+
+    #[test]
+    fn setup_explanations_use_the_reasons_not_the_role_descriptions() {
+        use crate::tui::words;
+        let mut ui = ChainUi::new();
+        for (step, why) in [
+            (Step::Workspace, words::WHY_WORKSPACE),
+            (Step::Assistant, words::WHY_ASSISTANT),
+            (Step::Builder, words::WHY_BUILDER),
+            (Step::Reviewer, words::WHY_REVIEWER),
+            (Step::Decision, words::WHY_DECISION),
+            (Step::Pipeline, words::WHY_CHECKS),
+        ] {
+            ui.step = step;
+            assert_eq!(ui.explanation(), vec![why]);
+            assert!(!words::ROLES.contains(&why));
+        }
     }
 
     /// The chain on its first question, the Assistant.

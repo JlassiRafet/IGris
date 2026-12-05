@@ -138,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn role_explanations_are_shared_with_setup_and_readme() {
+    fn role_explanations_are_shared_with_readme() {
         let readme = include_str!("../../../../README.md")
             .replace("**", "")
             .replace("[Herdr](https://herdr.dev)", "Herdr");
@@ -150,24 +150,6 @@ mod tests {
         for text in super::super::words::ROLES {
             assert!(readme.contains(text), "README: {text}");
             assert!(help.contains(text), "help: {text}");
-        }
-        for step in [
-            super::super::chain::model::Step::Workspace,
-            super::super::chain::model::Step::Assistant,
-            super::super::chain::model::Step::Builder,
-            super::super::chain::model::Step::Reviewer,
-            super::super::chain::model::Step::Decision,
-            super::super::chain::model::Step::Pipeline,
-        ] {
-            let ui = super::super::chain::model::ChainUi {
-                step,
-                ..Default::default()
-            };
-            assert!(
-                ui.explanation()
-                    .iter()
-                    .any(|n| super::super::words::ROLES.contains(&n.as_str()))
-            );
         }
     }
 
