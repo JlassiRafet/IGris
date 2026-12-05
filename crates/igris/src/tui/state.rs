@@ -92,6 +92,8 @@ pub enum Overlay {
 pub struct State {
     pub screen: Screen,
     pub home_view: super::home::HomeUi,
+    #[cfg(test)]
+    pub task_home: Option<PathBuf>,
     pub overlay: Option<Overlay>,
     /// Unsaved changes: quitting asks first.
     pub dirty: bool,
@@ -136,7 +138,14 @@ pub struct State {
 
 impl State {
     pub fn open_home(&mut self) {
-        self.home_view = super::home::HomeUi::load(&igris_core::decide::igris_home(), &self.repo);
+        #[cfg(test)]
+        let home = self
+            .task_home
+            .clone()
+            .unwrap_or_else(igris_core::decide::igris_home);
+        #[cfg(not(test))]
+        let home = igris_core::decide::igris_home();
+        self.home_view = super::home::HomeUi::load(&home, &self.repo);
         self.screen = Screen::Home;
     }
 
@@ -282,6 +291,8 @@ impl State {
         State {
             screen: Screen::Check,
             home_view: super::home::HomeUi::default(),
+            #[cfg(test)]
+            task_home: None,
             overlay: None,
             dirty: false,
             detecting: false,
@@ -370,11 +381,6 @@ pub fn update(s: &mut State, a: Action) -> Effect {
 fn update_inner(s: &mut State, a: Action) -> Effect {
     let discard = Some(Overlay::Confirm(Confirm::Discard));
     match a {
-        Action::Goto(Screen::Home) => {
-            s.chain = None;
-            s.open_home();
-            Effect::None
-        }
         Action::Chain(w) => super::chain::run(s, w),
         Action::ChainPick(_) | Action::ChainConfirm | Action::ChainTo(_) => {
             super::chain::click(s, a)
@@ -431,6 +437,16 @@ fn update_inner(s: &mut State, a: Action) -> Effect {
         Action::Select(i) if matches!(s.overlay, Some(Overlay::Fix(_))) => choose(s, i),
         // An open overlay is modal: only the answers above and Quit get through.
         _ if s.overlay.is_some() => Effect::None,
+        Action::Goto(Screen::Home) => {
+            if s.chain
+                .as_ref()
+                .is_none_or(|c| c.step == super::chain::model::Step::End)
+            {
+                s.chain = None;
+                s.open_home();
+            }
+            Effect::None
+        }
         Action::Help => open(s, Overlay::Help),
         Action::Palette => open(s, Overlay::Palette),
         Action::Goto(screen) => {

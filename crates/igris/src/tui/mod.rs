@@ -431,11 +431,16 @@ fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
 }
 
 fn initial_state(size: (u16, u16), opts: &Opts) -> State {
+    initial_state_for_home(size, opts, &igris_core::decide::igris_home())
+}
+
+fn initial_state_for_home(size: (u16, u16), opts: &Opts, task_home: &std::path::Path) -> State {
     let mut state = State::new(size);
     state.repo = resolve_repo(&opts.repo);
     state.home = igris_core::platform::home();
     if opts.home {
-        state.open_home();
+        state.home_view = home::HomeUi::load(task_home, &state.repo);
+        state.screen = Screen::Home;
     } else {
         state.chain = Some(chain::model::ChainUi::new());
     }
@@ -1439,8 +1444,12 @@ mod home_slice_tests {
 
     #[test]
     fn home_starts_with_empty_state_and_navigation() {
+        let tmp_home =
+            std::env::temp_dir().join(format!("igris-empty-home-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_home).unwrap();
         let mut s = State::new((80, 24));
-        s.open_home();
+        s.home_view = home::HomeUi::load(&tmp_home, &s.repo);
+        s.screen = Screen::Home;
         assert_eq!(s.screen, Screen::Home);
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         let mut hits = HitMap::default();
@@ -1455,6 +1464,7 @@ mod home_slice_tests {
         assert!(rows[23].contains("quit"));
         update(&mut s, Action::Goto(Screen::Tools));
         assert_eq!(s.screen, Screen::Tools);
+        std::fs::remove_dir_all(tmp_home).unwrap();
     }
 
     #[test]
@@ -1464,7 +1474,11 @@ mod home_slice_tests {
             no_mouse: true,
             home: true,
         };
-        let mut s = initial_state((80, 24), &opts);
+        let tmp_home =
+            std::env::temp_dir().join(format!("igris-option-home-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_home).unwrap();
+        let mut s = initial_state_for_home((80, 24), &opts, &tmp_home);
+        std::fs::remove_dir_all(tmp_home).unwrap();
         assert_eq!(s.screen, Screen::Home);
         assert!(s.chain.is_none());
         for (key, screen) in ['1', '2', '3', '4', '6'].into_iter().zip([
@@ -1492,8 +1506,45 @@ mod home_slice_tests {
     }
 
     #[test]
-    fn enter_on_done_opens_home() {
+    fn home_key_respects_modal_and_active_chain() {
+        let key = event::KeyEvent::new(event::KeyCode::Char('0'), event::KeyModifiers::NONE);
         let mut s = State::new((80, 24));
+        s.overlay = Some(state::Overlay::Fix(state::FixDialog {
+            title: String::new(),
+            detail: String::new(),
+            fixes: vec![],
+        }));
+        let action = event_key(&mut s, key).unwrap();
+        update(&mut s, action);
+        assert_eq!(s.screen, Screen::Check);
+        s.overlay = None;
+        let mut c = chain::model::ChainUi::new();
+        c.step = chain::model::Step::Connect;
+        s.chain = Some(c);
+        let connection = connect::Connect {
+            tool: "codex",
+            step: connect::Step::Storing,
+            cursor: 0,
+        };
+        s.tools.storing = Some(connection.clone());
+        s.overlay = Some(state::Overlay::Connect(connection));
+        if let Some(action) = event_key(&mut s, key) {
+            update(&mut s, action);
+        }
+        assert!(s.chain.is_some());
+        assert_eq!(s.screen, Screen::Check);
+        s.overlay = None;
+        update(&mut s, Action::Goto(Screen::Home));
+        assert!(s.chain.is_some());
+        assert_eq!(s.screen, Screen::Check);
+    }
+
+    #[test]
+    fn enter_on_done_opens_home() {
+        let tmp_home = std::env::temp_dir().join(format!("igris-done-home-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_home).unwrap();
+        let mut s = State::new((80, 24));
+        s.task_home = Some(tmp_home.clone());
         let mut c = chain::model::ChainUi::new();
         c.step = chain::model::Step::End;
         assert!(
@@ -1507,5 +1558,6 @@ mod home_slice_tests {
         update(&mut s, action);
         assert_eq!(s.screen, Screen::Home);
         assert!(s.chain.is_none());
+        std::fs::remove_dir_all(tmp_home).unwrap();
     }
 }

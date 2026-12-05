@@ -1,10 +1,11 @@
 //! Task history for the current repository.
 use super::{action::Action, hit::HitMap, state::State, style::Role, theme::Theme, widgets};
-use igris_core::orchestrate::{Report, Status, list_reports_with_ids};
+use igris_core::orchestrate::{Report, Status, load_report};
 use ratatui::{
     Frame,
+    buffer::Buffer,
     layout::Rect,
-    widgets::{Paragraph, Wrap},
+    widgets::{Paragraph, Widget, Wrap},
 };
 use std::path::{Component, Path, PathBuf};
 
@@ -13,6 +14,7 @@ pub struct HomeUi {
     reports: Vec<Report>,
     selected: usize,
     error: Option<String>,
+    skipped: usize,
 }
 
 fn normalized(path: &Path) -> PathBuf {
@@ -45,6 +47,41 @@ fn clean(text: &str) -> String {
         .join(" ")
 }
 
+fn clean_command(text: &str) -> String {
+    let mut safe = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if c.is_control() {
+            safe.push(' ');
+        } else {
+            safe.push(c);
+        }
+    }
+    igris_core::events::without_screen(&safe).to_owned()
+}
+
 fn status(status: Status) -> &'static str {
     match status {
         Status::Running => "Running",
@@ -58,24 +95,38 @@ fn status(status: Status) -> &'static str {
 
 impl HomeUi {
     pub fn load(home: &Path, repo: &Path) -> Self {
-        match list_reports_with_ids(home) {
-            Ok(reports) => Self {
-                reports: reports
-                    .into_iter()
-                    .rev()
-                    .filter_map(|(id, report)| {
-                        (id == report.id && normalized(&report.repo) == normalized(repo))
-                            .then_some(report)
-                    })
-                    .collect(),
-                ..Self::default()
-            },
-            Err(e) => Self {
-                error: Some(clean(&e.to_string())),
-                ..Self::default()
-            },
+        let mut ui = Self::default();
+        let entries = match std::fs::read_dir(home.join("tasks")) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ui,
+            Err(e) => {
+                ui.error = Some(clean(&e.to_string()));
+                return ui;
+            }
+        };
+        let mut reports = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                ui.skipped += 1;
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            match load_report(home, id) {
+                Ok(report) if id == report.id && normalized(&report.repo) == normalized(repo) => {
+                    reports.push((id.to_owned(), report))
+                }
+                Ok(_) => {}
+                Err(_) => ui.skipped += 1,
+            }
         }
+        reports.sort_by(|a, b| b.0.cmp(&a.0));
+        ui.reports = reports.into_iter().map(|(_, report)| report).collect();
+        ui
     }
+
     pub fn update(&mut self, action: Action) {
         let last = self.reports.len().saturating_sub(1);
         self.selected = match action {
@@ -93,6 +144,16 @@ impl HomeUi {
 
 pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, clickable: bool) {
     let ui = &s.home_view;
+    let mut area = area;
+    if ui.skipped > 0 && area.height > 0 {
+        f.render_widget(
+            Paragraph::new(format!("{} task file(s) could not be read", ui.skipped))
+                .style(t.style(Role::Dim)),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+        area.y += 1;
+        area.height -= 1;
+    }
     if let Some(error) = &ui.error {
         f.render_widget(
             Paragraph::new(format!("Could not load tasks: {error}")).wrap(Wrap { trim: true }),
@@ -153,7 +214,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         area.width,
         area.bottom().saturating_sub(detail_y),
     );
-    let lines = [
+    let heading = [
         widgets::fit(
             t,
             &format!("Task: {}", clean(&report.task)),
@@ -164,13 +225,59 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
             &format!("Status: {}", status(report.status)),
             detail.width as usize,
         ),
-        format!("Reason: {}", clean(&report.reason)),
-        format!("Next: {}", clean(&report.next)),
     ];
+    let heading_height = detail.height.min(2);
     f.render_widget(
-        Paragraph::new(lines.join("\n")).wrap(Wrap { trim: true }),
-        detail,
+        Paragraph::new(heading.join("\n")),
+        Rect::new(detail.x, detail.y, detail.width, heading_height),
     );
+    let remaining = detail.height.saturating_sub(heading_height);
+    if remaining == 0 || detail.width == 0 {
+        return;
+    }
+    let next = format!("Next: {}", clean_command(&report.next));
+    let next_area = Rect::new(0, 0, detail.width, remaining);
+    let mut next_buffer = Buffer::empty(next_area);
+    Paragraph::new(next)
+        .wrap(Wrap { trim: false })
+        .render(next_area, &mut next_buffer);
+    let next_height = (0..remaining)
+        .rev()
+        .find(|&y| (0..detail.width).any(|x| next_buffer[(x, y)].symbol() != " "))
+        .map_or(1, |y| y + 1);
+    f.render_widget(
+        Paragraph::new(format!("Next: {}", clean_command(&report.next))).wrap(Wrap { trim: false }),
+        Rect::new(
+            detail.x,
+            detail.y + heading_height,
+            detail.width,
+            next_height,
+        ),
+    );
+    let reason_height = remaining.saturating_sub(next_height);
+    if reason_height == 0 {
+        return;
+    }
+    let reason = format!("Reason: {}", clean(&report.reason));
+    let probe_area = Rect::new(0, 0, detail.width, reason_height.saturating_add(1));
+    let mut probe = Buffer::empty(probe_area);
+    Paragraph::new(reason.clone())
+        .wrap(Wrap { trim: true })
+        .render(probe_area, &mut probe);
+    let truncated = (0..detail.width).any(|x| probe[(x, reason_height)].symbol() != " ");
+    let y = detail.y + heading_height + next_height;
+    let text_height = reason_height.saturating_sub(u16::from(truncated));
+    f.render_widget(
+        Paragraph::new(reason).wrap(Wrap { trim: true }),
+        Rect::new(detail.x, y, detail.width, text_height),
+    );
+    if truncated {
+        let hint = format!("... (full text: igris status {})", clean(&report.id));
+        f.render_widget(
+            Paragraph::new(widgets::fit(t, &hint, detail.width as usize)),
+            Rect::new(detail.x, y + text_height, detail.width, 1),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -349,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn long_reason_wraps_before_next_and_is_sanitized() {
+    fn long_reason_wraps_after_next_and_is_sanitized() {
         let reason = "explanation ".repeat(10);
         let mut s = State::new((100, 30));
         s.screen = super::super::state::Screen::Home;
@@ -372,7 +479,7 @@ mod tests {
             .map(|y| (0..100).map(|x| b[(x, y)].symbol()).collect())
             .collect();
         let start = rows.iter().position(|row| row.contains("Reason:")).unwrap();
-        let end = rows.iter().position(|row| row.contains("Next:")).unwrap();
+        let end = rows.len();
         let column = rows[start].chars().position(|c| c == 'R').unwrap();
         let shown = rows[start..end]
             .iter()
@@ -388,5 +495,108 @@ mod tests {
             .join(" ");
         assert!(shown.contains(reason.trim()), "{shown}");
         assert!(!shown.contains("secret") && !shown.contains('…'));
+    }
+    #[test]
+    fn long_reason_keeps_command_and_truncation_hint_visible() {
+        let mut s = State::new((80, 24));
+        s.screen = super::super::state::Screen::Home;
+        let mut report = fixture("id", Path::new("."));
+        report.reason = "long explanation ".repeat(500);
+        report.next = "igris continue id --config '/tmp/team  config.toml'".into();
+        s.home_view.reports.push(report);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    &s,
+                    &Theme::detect(&Env::default()),
+                    &mut HitMap::default(),
+                )
+            })
+            .unwrap();
+        let b = terminal.backend().buffer();
+        let text = (0..24)
+            .map(|y| (0..80).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Next: igris continue id --config '/tmp/team  config.toml'"),
+            "{text}"
+        );
+        assert!(text.contains("... (full text: igris status id)"), "{text}");
+        assert!(text.find("Next:") < text.find("Reason:"));
+    }
+
+    #[test]
+    fn next_preserves_literal_spaces_and_replaces_control_characters() {
+        let mut s = State::new((80, 24));
+        s.screen = super::super::state::Screen::Home;
+        let mut report = fixture("id", Path::new("."));
+        report.next = "igris run --config '/tmp/team  config.toml'\tthen\u{7}done".into();
+        s.home_view.reports.push(report);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    &s,
+                    &Theme::detect(&Env::default()),
+                    &mut HitMap::default(),
+                )
+            })
+            .unwrap();
+        let b = terminal.backend().buffer();
+        let text = (0..24)
+            .map(|y| (0..80).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Next: igris run --config '/tmp/team  config.toml' then done"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn command_removes_osc_escapes_without_leaking_their_contents() {
+        assert_eq!(
+            clean_command("run \u{1b}]0;hidden\u{7}--flag"),
+            "run --flag"
+        );
+    }
+
+    #[test]
+    fn malformed_report_does_not_hide_other_history() {
+        let root =
+            std::env::temp_dir().join(format!("igris-home-bad-report-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::write(
+            root.join("tasks/good.json"),
+            serde_json::to_vec(&fixture("good", &root)).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("tasks/bad.json"), "not json").unwrap();
+        let mut s = State::new((80, 24));
+        s.screen = super::super::state::Screen::Home;
+        s.home_view = HomeUi::load(&root, &root);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    &s,
+                    &Theme::detect(&Env::default()),
+                    &mut HitMap::default(),
+                )
+            })
+            .unwrap();
+        let b = terminal.backend().buffer();
+        let text = (0..24)
+            .map(|y| (0..80).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("good"), "{text}");
+        assert!(text.contains("1 task file(s) could not be read"), "{text}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
