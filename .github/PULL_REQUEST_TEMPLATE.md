@@ -1,4 +1,5 @@
 ## What changed
+<!-- The PR title is the release note: use past tense, for example "Fixed: the install error". Do not edit CHANGELOG.md; a maintainer writes the ## [x.y.z] section when releasing. -->
 
 ## How it was tested
 <!-- The commands you ran and their result. -->
@@ -10,4 +11,4 @@ Not checked: <!-- what you did not run or could not try, for example another ope
 
 AI assistance: <!-- none / some / most -->
 
-Refs #
+Refs #N when there is an issue.

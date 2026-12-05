@@ -27,7 +27,7 @@ What is checked and what is still open is listed in the [CHANGELOG](CHANGELOG.md
 
 ## Testing IGris on your machine
 
-Only Linux x86_64 is proven end to end. macOS, Windows and Linux arm64 build and pass the tests in CI, but a person has not run them through yet ([#96](https://github.com/JlassiRafet/IGris/issues/96)). A run from you is worth a lot, even a short one:
+Only Linux x86_64 is proven end to end. macOS and Windows build and pass the tests in CI; Linux arm64 is built by the release workflow but is not tested in CI. A person has not run these platforms through yet ([#96](https://github.com/JlassiRafet/IGris/issues/96)). A run from you is worth a lot, even a short one:
 
 1. Install: the command for your system from the [README](README.md#install) (to pick a release, set `IGRIS_VERSION` to its tag: `curl ... | IGRIS_VERSION=v0.1.0 sh` on Linux and macOS, `$env:IGRIS_VERSION = 'v0.1.0'` before `irm ... | iex` in PowerShell). Then `igris --version`.
 2. `igris doctor`.
@@ -85,12 +85,14 @@ You may use them. You are responsible for everything you submit: you must be abl
 
 - Branch: `<type>/<area>-<task>`, where type is `feat`, `fix`, `docs` or `chore`.
 - Commit subject, one line, past tense: `<Action>: <what changed>`.
+- A maintainer fixes a branch name or pull request title on merge if needed; these do not block a pull request.
 - Pull requests are squash-merged once CI is green.
 
 ## Pull requests
 
 - One topic per pull request. Say what you checked and, in one line, what you did not.
-- Reference the issue with `Refs #N`. A maintainer closes it after checking the result.
+- Reference the issue with `Refs #N` when there is an issue. A maintainer closes it after checking the result.
+- Do not edit `CHANGELOG.md` in a pull request. Its title is the release note: use the past tense, for example `Fixed: the install error`. When releasing, a maintainer writes the `## [x.y.z]` section, including `### Known limits` with entries; the release page is built from that section.
 - The CI run of a first pull request from a fork waits for a maintainer to approve it. That is normal, not a failure.
 - CodeRabbit reviews every pull request. Every comment gets an answer: a fix, or a reason you left it.
 - On Windows or macOS, say what you ran there. Those platforms are still being proven ([#96](https://github.com/JlassiRafet/IGris/issues/96)).
