@@ -1591,6 +1591,53 @@ mod tests {
         snap(&[("claude", true, LoggedIn), ("codex", true, LoggedIn)])
     }
 
+    #[test]
+    fn question_screens_explain_why_before_asking() {
+        let s = ready_pair();
+        for (step, why, question) in [
+            (
+                Step::Workspace,
+                "Separate panes let you watch each tool and step in.",
+                "Workspace: Herdr runs your agents side by side",
+            ),
+            (
+                Step::Assistant,
+                "A chat assistant lets you send tasks from a chat app; Terminal needs nothing else.",
+                "Assistant: how do you send tasks to IGRIS?",
+            ),
+            (
+                Step::Builder,
+                "The builder works on a separate branch; your own branch changes only when you merge.",
+                "Builder: which agent writes the code?",
+            ),
+            (
+                Step::Reviewer,
+                "A second tool reads the builder's changes, even if it is the same tool in a new session.",
+                "Reviewer: which agent reviews the code?",
+            ),
+            (
+                Step::Decision,
+                "This decides whether a task needs your approval; Jev sends the task text off your machine.",
+                "Decision: what decides how risky a task is?",
+            ),
+            (
+                Step::Pipeline,
+                "Your check command, not the agent's say-so, helps decide when a task is done.",
+                "Checks: which command proves the work is done?",
+            ),
+        ] {
+            let mut u = ChainUi::new();
+            u.step = step;
+            let rows = render(&u, &s, Glyphs::Unicode, 160, 36);
+            let reason = rows.iter().position(|r| r.contains(why)).expect("why line");
+            let ask = rows
+                .iter()
+                .position(|r| r.contains(question))
+                .expect("question");
+            assert!(reason < ask, "{step:?}: {rows:#?}");
+        }
+    }
+
     fn on_pipeline(s: &Snapshot, proposals: &[(&str, &str)]) -> ChainUi {
         let mut u = at_builder(s);
         u.proposals = proposals
@@ -1743,7 +1790,7 @@ mod tests {
         let rows = render(&u, &s, Glyphs::Unicode, 80, 24);
         let explanation = rows
             .iter()
-            .position(|r| r.contains("Checks: The command"))
+            .position(|r| r.contains("Your check command"))
             .unwrap();
         let question = rows
             .iter()
@@ -1769,12 +1816,7 @@ mod tests {
             u.risky = vec!["a-long-risk-path/".repeat(n)];
             let text = render(&u, &s, Glyphs::Unicode, 80, 24).join("\n");
             assert!(
-                !text.contains("A passing check is required")
-                    || text.contains("your repository files."),
-                "n={n}\n{text}"
-            );
-            assert!(
-                !text.contains("Checks: The command") || text.contains("your repository files."),
+                !text.contains("Your check command") || text.contains("done."),
                 "n={n}\n{text}"
             );
         }

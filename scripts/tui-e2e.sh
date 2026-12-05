@@ -187,14 +187,17 @@ chain_wait() { # pattern, seconds
   chain_fail "waited for '$1'"
 }
 chain_wait "Assistant: how do you send tasks" 60
+tmux capture-pane -t "$CH" -p | grep -q "A chat assistant lets you send tasks" || chain_fail "no Assistant reason"
 tmux capture-pane -t "$CH" -p | grep -q "choose" || chain_fail "no hint under the options"
 tmux capture-pane -t "$CH" -p | grep -q "Next:" && chain_fail "the Next banner is back"
 tmux capture-pane -t "$CH" -p | grep -q "Workspace  *Herdr" || chain_fail "Workspace is not one line of history"
 tmux capture-pane -t "$CH" -p | grep -q "Decision" && chain_fail "the Decision line is shown before the agents"
 tmux send-keys -t "$CH" Enter; chain_wait "Builder: which agent" 5
+tmux capture-pane -t "$CH" -p | grep -q "The builder works on a separate branch" || chain_fail "no Builder reason"
 tmux capture-pane -t "$CH" -p | grep -q "Assistant  *Terminal only" || chain_fail "the answered Assistant is not in the history"
 echo "ok  chain: the Assistant question first, the hint under it, no Next banner, Workspace and the answered Assistant as history"
 tmux send-keys -t "$CH" Down Enter; chain_wait "Reviewer: which agent reviews" 5
+tmux capture-pane -t "$CH" -p | grep -q "A second tool reads the builder's changes" || chain_fail "no Reviewer reason"
 tmux capture-pane -t "$CH" -p | grep -q "Builder  " || chain_fail "the answered Builder is not in the history"
 tmux send-keys -t "$CH" Left; chain_wait "Builder: which agent" 5
 tmux send-keys -t "$CH" Enter; chain_wait "Reviewer: which agent reviews" 5
@@ -275,9 +278,11 @@ tmux send-keys -t "$CH" Enter; chain_wait "Connect: make Claude Code ready" 5
 tmux capture-pane -t "$CH" -p | grep -q "Log in" || chain_fail "the Connect question has no Log in"
 tmux send-keys -t "$CH" Down Down Down; chain_wait "Enter  Check Claude Code" 5
 tmux send-keys -t "$CH" Enter; chain_wait "Decision: what decides how risky a task is" 20
+tmux capture-pane -t "$CH" -p | grep -q "This decides whether a task needs your approval" || chain_fail "no Decision reason"
 tmux capture-pane -t "$CH" -p | grep -q "replied in" || chain_fail "no latency line after the live check"
 tmux capture-pane -t "$CH" -p | grep -q "needs TYPESAFE_API_KEY" || chain_fail "Jev does not say it needs its key"
 tmux send-keys -t "$CH" Enter; chain_wait "Checks: which command proves the work is done" 5
+tmux capture-pane -t "$CH" -p | grep -q "Your check command, not the agent's say-so" || chain_fail "no Checks reason"
 tmux capture-pane -t "$CH" -p | grep -q "Decision *Rules" || chain_fail "no Decision line after the question"
 tmux capture-pane -t "$CH" -p | grep -q "Terminal only" || chain_fail "the Assistant answer is not in the history"
 tmux capture-pane -t "$CH" -p | grep -q "These paths need your approval" || chain_fail "the risky paths are not shown on the Checks question"
@@ -371,6 +376,7 @@ printf '#!/bin/sh\nexec /usr/bin/sleep 61234\n' > "$FAKES/c/sh"
 chmod +x "$FAKES/c/sh"
 start_chain "$FAKES/c" ""   # nothing else on PATH: this machine's own herdr must not be found
 chain_wait "Workspace: Herdr runs your agents" 60
+tmux capture-pane -t "$CH" -p | grep -q "Separate panes let you watch each tool and step in" || chain_fail "no Workspace reason"
 tmux capture-pane -t "$CH" -p | grep -q "Install Herdr in the background" || chain_fail "no Herdr install offer"
 tmux send-keys -t "$CH" Enter; chain_wait "Installing Herdr: 00:0" 10
 pgrep -f "^/usr/bin/sleep 61234$" >/dev/null || chain_fail "the install job is not running"
