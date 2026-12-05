@@ -2552,6 +2552,86 @@ fn legacy_stalled_build_rechecks_worktree_after_startup_wait() {
 }
 
 #[test]
+fn legacy_retry_checks_worktree_after_second_startup_wait() {
+    let w = world(false);
+    let mut c = cfg();
+    c.agents.builder = "codex".into();
+    w.fake
+        .queue_fail("agent-prompt", "error-agent-prompt-stalled.txt");
+    let o = w.orch(&c);
+    let mut first = o.run(&w.repo, "fix the cart", false).unwrap();
+    first.build_tag = None;
+    first.build_head = None;
+    igris_core::orchestrate::save_report(&w.home, &first).unwrap();
+    let visible_before = w
+        .fake
+        .calls()
+        .iter()
+        .filter(|c| c[0] == "agent" && c[1] == "read" && c.iter().any(|a| a == "visible"))
+        .count();
+    w.fake
+        .queue_fail("agent-read-visible", "error-agent-missing.txt");
+    w.fake.queue_raw_ok("agent-read-visible", CODEX_STARTING);
+    w.fake.on_raw("agent-read-visible", "› ");
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while w
+                .fake
+                .calls()
+                .iter()
+                .filter(|c| c[0] == "agent" && c[1] == "read" && c.iter().any(|a| a == "visible"))
+                .count()
+                < visible_before + 2
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "second visible read not reached"
+                );
+                std::thread::yield_now();
+            }
+            fs::write(w.wt.join("during-second-startup.txt"), "work").unwrap();
+        });
+        let result = o.resume(&first.id).unwrap();
+        assert_eq!(result.status, Status::Blocked);
+        assert_eq!(w.count("agent", "prompt"), 1);
+    });
+}
+
+#[test]
+fn legacy_startup_block_preserves_baseline_when_base_moves() {
+    let w = world(false);
+    let mut c = cfg();
+    c.agents.builder = "codex".into();
+    w.fake
+        .queue_fail("agent-prompt", "error-agent-prompt-stalled.txt");
+    let o = w.orch(&c);
+    let mut first = o.run(&w.repo, "fix the cart", false).unwrap();
+    first.build_tag = None;
+    first.build_head = None;
+    igris_core::orchestrate::save_report(&w.home, &first).unwrap();
+    w.fake.on_raw("agent-read-visible", CODEX_STARTING);
+    let blocked = o.resume(&first.id).unwrap();
+    assert_eq!(blocked.status, Status::Blocked);
+    git(&w.repo, &["commit", "--allow-empty", "-qm", "base moved"]);
+    w.fake.on_raw("agent-read-visible", "› ");
+    let retried = o.resume(&first.id).unwrap();
+    assert_eq!(w.count("agent", "prompt"), 2, "{}", retried.reason);
+
+    // A later clean builder commit remains valid evidence of completed legacy work.
+    let mut legacy = blocked;
+    legacy.build_tag = None;
+    igris_core::orchestrate::save_report(&w.home, &legacy).unwrap();
+    fs::write(w.wt.join("builder.txt"), "work").unwrap();
+    git(&w.wt, &["add", "."]);
+    git(&w.wt, &["commit", "-qm", "builder work"]);
+    w.fake.on_raw("agent-read", APPROVE);
+    let completed = o.resume(&first.id).unwrap();
+    assert_eq!(completed.status, Status::Done, "{}", completed.reason);
+    assert_eq!(w.count("agent", "prompt"), 3); // initial, retry, review
+}
+
+#[test]
 fn legacy_retry_survives_repeated_codex_startup() {
     let w = world(false);
     let mut c = cfg();
