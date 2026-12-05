@@ -56,6 +56,8 @@ echo "ok  2 opens the Tools step"
 tmux send-keys -t "$S" 3;   wait_for "Check command" 5
 echo "ok  3 opens the Pipeline form"
 tmux send-keys -t "$S" '?'; wait_for "How setup works" 5
+screen | grep -q "Press r after changes outside setup" || fail "help omits the scan key hint"
+screen | grep -q "Press r to scan again, then recheck tools" || fail "help omits the Verify key hint"
 tmux send-keys -t "$S" Escape; gone "How setup works" 5
 echo "ok  ? opens help, Esc closes it"
 tmux send-keys -t "$S" ']'; wait_for "Verify ·" 5

@@ -37,6 +37,7 @@ mod tools_screen;
 mod verify_screen;
 mod widgets;
 mod wordmark;
+mod words;
 
 use action::Action;
 use hit::HitMap;
@@ -1144,6 +1145,27 @@ mod tests {
     }
 
     #[test]
+    fn help_filter_shows_matching_keys_at_80x24_after_edit() {
+        let mut s = scanned((80, 24));
+        update(&mut s, Action::Help);
+        s.cursor = 10;
+        for c in "quit".chars() {
+            state::type_key(
+                &mut s,
+                event::KeyEvent::new(event::KeyCode::Char(c), event::KeyModifiers::NONE),
+            );
+        }
+        assert_eq!(s.cursor, 0);
+        let (text, _) = render(80, 24, &s);
+        assert!(text.contains("Keys (type to filter:"), "{text}");
+        assert!(text.contains("Ctrl+C") && text.contains("Quit"), "{text}");
+        assert!(
+            !text.contains("How setup works") && !text.contains("Words used in setup"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn truecolor_paints_black_and_lavender_text_under_everything_and_other_depths_keep_the_terminals()
      {
         let corner = |depth| {
@@ -1233,7 +1255,7 @@ mod tests {
         let mut s = scanned((110, 80));
         update(&mut s, Action::Help);
         let (text, _) = render(110, 80, &s);
-        for end in ["decision layer and", "assistant.", "and the checks."] {
+        for end in ["task text off your machine.", "your repository files."] {
             assert!(text.contains(end), "{end:?} is cut:\n{text}");
         }
     }
