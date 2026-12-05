@@ -639,13 +639,13 @@ fn the_smoke_script_is_valid_sh_and_names_the_trust_step() {
 
 #[cfg(unix)]
 #[test]
-fn smoke_script_preserves_existing_directory_and_cleans_up_on_success_and_failure() {
+fn smoke_script_keeps_each_run_in_its_own_folder_and_never_touches_an_existing_one() {
     let root = tmp("smoke script");
     let existing = root.join("igris-smoke");
     fs::create_dir(&existing).unwrap();
     fs::write(existing.join("sentinel"), "keep").unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/smoke.sh");
-    for (igris, success) in [("true", true), ("false", false)] {
+    for (n, (igris, success)) in [("true", true), ("false", false)].into_iter().enumerate() {
         let out = Command::new("sh")
             .arg(&script)
             .env("TMPDIR", &root)
@@ -657,7 +657,9 @@ fn smoke_script_preserves_existing_directory_and_cleans_up_on_success_and_failur
             fs::read_to_string(existing.join("sentinel")).unwrap(),
             "keep"
         );
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        // The run's repo stays (continue and the report check need it), next to the old folder.
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2 + n);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("== repo: "));
     }
 }
 
