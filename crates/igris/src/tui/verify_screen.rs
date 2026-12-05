@@ -154,6 +154,9 @@ pub fn enter(s: &mut State) {
 pub fn recheck_all(s: &mut State) -> Effect {
     s.verify.pending = true;
     s.verify.recheck_all = true;
+    if let Some((_, scanned)) = &mut s.tools.store_check {
+        *scanned = false;
+    }
     // Leave the request queued if another scan is still running.
     s.rescan_wanted = true;
     s.start_scan()
@@ -569,6 +572,42 @@ mod tests {
         s.apply(Msg::Job(job("codex"), ended(Some(0), &[])));
         assert!(verify_ready(&s));
         assert!(drain(&mut s).is_empty());
+    }
+
+    #[test]
+    fn rescan_defers_stored_check_until_the_new_scan_finishes() {
+        use super::super::connect::{Connect, STORE_JOB, Step};
+        for old_finishes_first in [true, false] {
+            let mut s = settled();
+            clear_all(&mut s);
+            s.screen = Screen::Verify;
+            assert_eq!(
+                super::super::connect::start_check(&mut s, "codex"),
+                Effect::Check("codex")
+            );
+            s.tools.storing = Some(Connect {
+                tool: "codex",
+                step: Step::Storing,
+                cursor: 0,
+            });
+            s.apply(Msg::Job(STORE_JOB, ended(Some(0), &[])));
+            assert_eq!(s.start_requested_scan(), Effect::Rescan);
+            s.apply(Msg::Detected(Box::new(both())));
+            assert_eq!(step(&mut s, Action::Rescan), Effect::Rescan);
+            if old_finishes_first {
+                s.apply(Msg::Job(job("codex"), ended(Some(0), &[])));
+                assert!(
+                    drain(&mut s).is_empty(),
+                    "check started before the new scan"
+                );
+            }
+            s.apply(Msg::Detected(Box::new(both())));
+            if !old_finishes_first {
+                assert!(!drain(&mut s).contains(&"codex"));
+                s.apply(Msg::Job(job("codex"), ended(Some(0), &[])));
+            }
+            assert!(drain(&mut s).contains(&"codex"));
+        }
     }
 
     #[test]

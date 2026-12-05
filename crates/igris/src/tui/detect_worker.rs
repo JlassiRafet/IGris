@@ -17,6 +17,8 @@ pub enum Msg {
     SampleBlocked(String, String),
     /// Which local models fit this machine (the fit adapter's answer, after the scan).
     Fit(Box<igris_detect::fit::Report>),
+    /// A stopped key store has not exited yet; its slot remains occupied.
+    StoreWaiting(bool),
     /// A background job (install, live check, or key store) ended.
     Job(crate::job::JobId, crate::job::JobEnd),
 }

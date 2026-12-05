@@ -38,6 +38,7 @@ pub enum Step {
     Entry(&'static [&'static str]),
     Storing,
     Cancelling,
+    WaitingExit(bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,6 +262,15 @@ pub fn overlay_text(s: &State, c: &Connect, ascii: bool) -> (String, Vec<String>
             "Esc cancels. Ctrl+C quits.".into(),
         ],
         (Step::Cancelling, _) => vec!["Cancelling key storage…".into()],
+        (Step::WaitingExit(timed_out), _) => vec![
+            if timed_out {
+                "Key storage timed out."
+            } else {
+                "Key storage cancelled."
+            }
+            .into(),
+            "The process has not exited; key storage remains busy.".into(),
+        ],
         _ => {
             let mut v = vec![format!("How should {} connect?", t.name), String::new()];
             v.extend(rows.iter().enumerate().map(|(i, r)| {
@@ -531,7 +541,7 @@ pub fn entering(s: &State) -> bool {
 
 /// The guided setup uses the shared overlay while entering or storing a key.
 pub fn key_overlay(s: &State) -> bool {
-    matches!(&s.overlay, Some(Overlay::Connect(c)) if matches!(c.step, Step::Entry(_) | Step::Storing | Step::Cancelling))
+    matches!(&s.overlay, Some(Overlay::Connect(c)) if matches!(c.step, Step::Entry(_) | Step::Storing | Step::Cancelling | Step::WaitingExit(_)))
 }
 
 /// A key typed in the entry step. Enter and Esc become actions.
@@ -568,6 +578,13 @@ pub fn spawn_store(
     );
 }
 
+pub fn store_waiting(s: &mut State, timed_out: bool) {
+    if let Some(store) = &mut s.tools.storing {
+        store.step = Step::WaitingExit(timed_out);
+        s.overlay = Some(Overlay::Connect(store.clone()));
+    }
+}
+
 pub fn on_store(s: &mut State, end: JobEnd) {
     let Some(store) = s.tools.storing.take() else {
         return;
@@ -577,7 +594,7 @@ pub fn on_store(s: &mut State, end: JobEnd) {
     }
     let id = store.tool;
     let name = tool(id).map_or(id, |t| t.name);
-    let cancelled = store.step == Step::Cancelling;
+    let cancelled = matches!(store.step, Step::Cancelling | Step::WaitingExit(false));
     let message = match end.code {
         Some(0) => {
             if s.tools.checks.get(id) != Some(&CheckState::Running) {
@@ -880,6 +897,25 @@ mod tests {
             let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
             assert_eq!(event_key(&mut s, ctrl_c), Some(Action::Quit));
             assert_eq!(step(&mut s, Action::Quit), Effect::Quit);
+        }
+    }
+
+    #[test]
+    fn a_store_waiting_for_exit_remains_busy_and_explains_why() {
+        for timed_out in [false, true] {
+            let mut s = app(both(), None);
+            open_entry(&mut s, "codex", 0, &["codex"]);
+            s.tools.key.insert('k');
+            step(&mut s, Action::Activate);
+            s.apply(Msg::StoreWaiting(timed_out));
+            assert!(s.tools.storing.is_some());
+            assert!(key_overlay(&s));
+            let Some(Overlay::Connect(c)) = &s.overlay else {
+                panic!()
+            };
+            let (_, lines) = overlay_text(&s, c, false);
+            assert!(lines.join(" ").contains("process has not exited"));
+            assert_eq!(step(&mut s, Action::Activate), Effect::None);
         }
     }
 

@@ -198,6 +198,10 @@ impl State {
                 self.show_fit();
                 return;
             }
+            Msg::StoreWaiting(timed_out) => {
+                super::connect::store_waiting(self, timed_out);
+                return;
+            }
             Msg::Job(id, end) => {
                 if id == super::connect::STORE_JOB {
                     super::connect::on_store(self, end);
