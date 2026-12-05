@@ -2563,34 +2563,82 @@ fn legacy_retry_checks_worktree_after_second_startup_wait() {
     first.build_tag = None;
     first.build_head = None;
     igris_core::orchestrate::save_report(&w.home, &first).unwrap();
-    let visible_before = w
-        .fake
-        .calls()
-        .iter()
-        .filter(|c| c[0] == "agent" && c[1] == "read" && c.iter().any(|a| a == "visible"))
-        .count();
+    // Hold the first failed read in its error fixture until the pause is armed.
+    // The fake checks for the pause before opening this FIFO.
     w.fake
         .queue_fail("agent-read-visible", "error-agent-missing.txt");
+    let first_read = fs::read_dir(w.fake.dir.join("queue"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("agent-read-visible.")
+        })
+        .unwrap();
+    let error = fs::read(&first_read).unwrap();
+    fs::remove_file(&first_read).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&first_read)
+            .status()
+            .unwrap()
+            .success()
+    );
     w.fake.queue_raw_ok("agent-read-visible", CODEX_STARTING);
     w.fake.on_raw("agent-read-visible", "› ");
     std::thread::scope(|s| {
         s.spawn(|| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while w
-                .fake
-                .calls()
-                .iter()
-                .filter(|c| c[0] == "agent" && c[1] == "read" && c.iter().any(|a| a == "visible"))
-                .count()
-                < visible_before + 2
-            {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "second visible read not reached"
-                );
-                std::thread::yield_now();
-            }
-            fs::write(w.wt.join("during-second-startup.txt"), "work").unwrap();
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let result = (|| -> Result<(), String> {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let mut first = loop {
+                    match fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&first_read)
+                    {
+                        Ok(file) => break file,
+                        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                            if std::time::Instant::now() >= deadline {
+                                // Unblock a reader that arrives as the deadline expires,
+                                // and make later readers see an ordinary error fixture.
+                                let guard = fs::OpenOptions::new()
+                                    .read(true)
+                                    .write(true)
+                                    .custom_flags(libc::O_NONBLOCK)
+                                    .open(&first_read)
+                                    .map_err(|e| e.to_string())?;
+                                fs::remove_file(&first_read).map_err(|e| e.to_string())?;
+                                fs::write(&first_read, &error).map_err(|e| e.to_string())?;
+                                drop(guard);
+                                return Err("first visible read not reached".into());
+                            }
+                            std::thread::yield_now();
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                };
+                fs::write(w.fake.dir.join("pause-visible-read"), "").map_err(|e| e.to_string())?;
+                first.write_all(&error).map_err(|e| e.to_string())?;
+                drop(first);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !w.fake.dir.join("visible-read-reached").exists() {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("second visible read not reached".into());
+                    }
+                    std::thread::yield_now();
+                }
+                fs::write(w.wt.join("during-second-startup.txt"), "work")
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            // Also release the fake on failure so the test cannot hang.
+            fs::write(w.fake.dir.join("visible-read-release"), "").unwrap();
+            result.unwrap();
         });
         let result = o.resume(&first.id).unwrap();
         assert_eq!(result.status, Status::Blocked);
