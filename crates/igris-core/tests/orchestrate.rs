@@ -248,7 +248,7 @@ fn a_prompt_herdr_reports_as_stalled_blocks_the_task_instead_of_leaving_it_runni
 }
 
 #[test]
-fn a_stall_saves_its_recovery_state_without_checking_for_a_dialog() {
+fn a_stall_saves_its_recovery_state_and_checks_the_visible_screen() {
     let w = world(true);
     w.fake
         .queue_fail("agent-prompt", "error-agent-prompt-stalled.txt");
@@ -264,11 +264,11 @@ fn a_stall_saves_its_recovery_state_without_checking_for_a_dialog() {
     assert!(saved.prompt_stalled);
     assert!(saved.reason.contains("did not start working"));
     assert!(
-        !w.fake
+        w.fake
             .calls()
             .iter()
             .any(|call| call.iter().any(|arg| arg == "visible")),
-        "stalls have their own report and do not go through the dialog path"
+        "stalls check the visible screen for an update prompt"
     );
 }
 
@@ -1024,6 +1024,111 @@ fn parse_verdict_drops_the_agents_screen_chrome_after_the_findings() {
 }
 
 #[test]
+fn a_blocked_reviewer_uses_the_visible_screen_when_scrollback_is_empty() {
+    let w = world(true);
+    w.fake.queue_ok("agent-start", "agent-start-ok.json");
+    w.fake
+        .queue_fail("agent-start", "error-agent-not-ready.txt");
+    w.fake.on_raw("agent-read", UNKNOWN_DIALOG);
+    w.fake.on_raw("agent-read-visible", UNKNOWN_DIALOG);
+    let c = cfg();
+    let mut o = w.orch(&c);
+    o.herdr.bin = herdr_with_side_effect_on(
+        &w,
+        ("agent", "read", "ir-*"),
+        "--source",
+        "if [ \"$5\" = recent-unwrapped ]; then exit 0; fi",
+    );
+    let r = o.run(&w.repo, "add a login page", false).unwrap();
+    assert_eq!((r.status, r.stage), (Status::Blocked, Stage::Review));
+    assert!(
+        r.reason.contains("; on screen: Do you want to run"),
+        "{}",
+        r.reason
+    );
+    assert_eq!(r.checks.tail, UNKNOWN_DIALOG);
+}
+
+#[test]
+fn a_blocked_reviewer_reads_its_pane_when_the_agent_read_fails() {
+    let w = world(true);
+    w.fake.queue_ok("agent-start", "agent-start-ok.json");
+    w.fake
+        .queue_fail("agent-start", "error-agent-not-ready.txt");
+    w.fake.fail("agent-read", "error-pane-missing.txt");
+    w.fake.on_raw("pane-read", UNKNOWN_DIALOG);
+    let r = w
+        .orch(&cfg())
+        .run(&w.repo, "add a login page", false)
+        .unwrap();
+    assert_eq!((r.status, r.stage), (Status::Blocked, Stage::Review));
+    assert!(
+        r.reason.contains("; on screen: Do you want to run"),
+        "{}",
+        r.reason
+    );
+    let pane = r.panes.reviewer.unwrap();
+    assert!(w.fake.calls().iter().any(|call| {
+        call.iter()
+            .map(String::as_str)
+            .take(5)
+            .eq(["pane", "read", &pane, "--source", "visible"])
+    }));
+}
+
+#[test]
+fn a_pane_read_can_identify_a_visible_codex_update() {
+    let w = world(true);
+    w.fake.queue_ok("agent-start", "agent-start-ok.json");
+    w.fake
+        .queue_fail("agent-start", "error-agent-not-ready.txt");
+    w.fake.fail("agent-read", "error-pane-missing.txt");
+    w.fake.on("pane-read", "codex-update.txt");
+    let r = w
+        .orch(&cfg())
+        .run(&w.repo, "add a login page", false)
+        .unwrap();
+    assert!(r.reason.contains("Codex asks to update"), "{}", r.reason);
+    assert!(r.next.contains("pick Skip"), "{}", r.next);
+}
+
+#[test]
+fn a_stalled_reviewer_with_the_codex_update_menu_gets_update_guidance() {
+    let w = world(true);
+    w.fake.queue_ok("agent-prompt", "agent-prompt-ok.json");
+    w.fake
+        .queue_fail("agent-prompt", "error-agent-prompt-stalled.txt");
+    w.fake.on("agent-read", "codex-update.txt");
+    w.fake.on("agent-read-visible", "codex-update.txt");
+    let r = w
+        .orch(&cfg())
+        .run(&w.repo, "add a login page", false)
+        .unwrap();
+    assert_eq!((r.status, r.stage), (Status::Blocked, Stage::Review));
+    assert_eq!(r.pending, None);
+    assert!(r.reason.contains("Codex asks to update"), "{}", r.reason);
+    assert!(r.next.contains("pick Skip in its pane"), "{}", r.next);
+    assert!(keys_sent(&w).is_empty());
+}
+
+#[test]
+fn an_old_codex_update_in_scrollback_is_not_a_current_prompt() {
+    let w = world(true);
+    w.fake.queue_ok("agent-start", "agent-start-ok.json");
+    w.fake
+        .queue_fail("agent-start", "error-agent-not-ready.txt");
+    w.fake.on("agent-read", "codex-update.txt");
+    w.fake.on_raw("agent-read-visible", UNKNOWN_DIALOG);
+    let r = w
+        .orch(&cfg())
+        .run(&w.repo, "add a login page", false)
+        .unwrap();
+    assert_eq!((r.status, r.stage), (Status::Blocked, Stage::Review));
+    assert!(!r.reason.contains("asks to update"), "{}", r.reason);
+    assert!(r.checks.tail.contains("Update available"));
+}
+
+#[test]
 fn a_codex_update_prompt_is_reported_as_codex_with_the_screen() {
     let w = world(true);
     w.fake.queue_ok("agent-start", "agent-start-ok.json"); // the builder starts
@@ -1031,24 +1136,28 @@ fn a_codex_update_prompt_is_reported_as_codex_with_the_screen() {
         .queue_fail("agent-start", "error-agent-not-ready.txt"); // the reviewer is blocked
     w.fake.on("agent-get", "agent-get-codex-blocked.json");
     w.fake.on("agent-read", "codex-update.txt");
+    w.fake.on("agent-read-visible", "codex-update.txt");
     let r = w
         .orch(&cfg())
         .run(&w.repo, "add a login page", false)
         .unwrap();
     assert_eq!((r.status, r.stage), (Status::Blocked, Stage::Review));
     assert!(r.reason.contains("reviewer (codex)"), "{}", r.reason);
+    assert!(
+        r.reason.contains("Codex asks to update; on screen:"),
+        "{}",
+        r.reason
+    );
     assert!(r.reason.contains("Update now"), "{}", r.reason);
     assert!(!r.reason.contains("Claude Code"), "{}", r.reason);
-    assert!(
-        r.next.contains("key presses in the Herdr pane"),
-        "{}",
-        r.next
+    assert_eq!(
+        r.next,
+        format!(
+            "Codex asks to update; pick Skip in its pane, or update it yourself, then run `igris continue {}`",
+            r.id
+        )
     );
-    assert!(
-        r.next.contains(&format!("igris continue {}", r.id)),
-        "{}",
-        r.next
-    );
+    assert!(keys_sent(&w).is_empty());
 }
 
 #[test]
@@ -1276,18 +1385,40 @@ fn yes_presses_enter_for_codex_and_the_sentence_names_the_repository_root() {
 }
 
 #[test]
-fn yes_refuses_on_an_update_prompt_and_sends_nothing() {
+fn yes_skips_a_codex_update_prompt() {
     let w = world(true);
-    let r = reviewer_blocked(&w, &fixture("codex-update.txt"));
+    let update = fixture("codex-update.txt");
+    let r = reviewer_blocked(&w, &update);
+    dialog_then_ready(&w, &update);
+    let r = w.orch(&cfg()).resume_with(&r.id, true).unwrap();
+    assert_eq!(r.status, Status::Done, "{}", r.reason);
+    assert_eq!(keys_sent(&w), ["down", "enter"]);
+}
+
+#[test]
+fn yes_refuses_an_update_menu_followed_by_another_question() {
+    let w = world(true);
+    let screen = format!("{}\n{}", fixture("codex-update.txt"), UNKNOWN_DIALOG);
+    let r = reviewer_blocked(&w, &screen);
     w.fake.on_raw("agent-send-keys", KEYS_OK);
     let r = w.orch(&cfg()).resume_with(&r.id, true).unwrap();
     assert_eq!(r.status, Status::Blocked);
-    assert!(
-        r.reason.contains("not a recorded folder-trust dialog"),
-        "{}",
-        r.reason
-    );
-    assert!(r.reason.contains("Update now"), "{}", r.reason);
+    assert!(keys_sent(&w).is_empty());
+}
+
+#[test]
+fn yes_refuses_update_when_skip_until_next_version_is_selected() {
+    let w = world(true);
+    let screen = fixture("codex-update.txt")
+        .replace("› 1. Update now", "  1. Update now")
+        .replace(
+            "  3. Skip until next version",
+            "› 3. Skip until next version",
+        );
+    let r = reviewer_blocked(&w, &screen);
+    w.fake.on_raw("agent-send-keys", KEYS_OK);
+    let r = w.orch(&cfg()).resume_with(&r.id, true).unwrap();
+    assert_eq!(r.status, Status::Blocked);
     assert!(keys_sent(&w).is_empty());
 }
 

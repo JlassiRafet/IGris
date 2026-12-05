@@ -212,6 +212,27 @@ fn continue_command(r: &Report) -> String {
     c
 }
 
+fn shows_codex_update(screen: &str) -> bool {
+    let clean = strip_controls(screen);
+    let text = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut lines = clean.lines();
+    let last_option = lines.find(|line| {
+        line.trim().trim_start_matches('›').trim_start() == "3. Skip until next version"
+    });
+    ["Update available", "Update now", "Skip until next version"]
+        .iter()
+        .all(|label| text.contains(label))
+        && clean.lines().any(|line| {
+            let line = line.trim().trim_start_matches('›').trim_start();
+            matches!(line, "2. Skip" | "Skip")
+        })
+        && last_option.is_some()
+        && lines.all(|line| {
+            let line = line.trim();
+            line.is_empty() || line == "enter continue · esc skip"
+        })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Approve,
@@ -690,14 +711,30 @@ impl Orchestrator<'_> {
             Ok(s) => s,
             Err(e) => return Ok(Some(format!("cannot read the {who}'s screen: {e}"))),
         };
-        let Some(dialog) = trust::match_dialog(&info.kind, &screen) else {
+        let update = info.kind == "codex" && shows_codex_update(&screen);
+        let update_screen = strip_controls(&screen);
+        let keys: &[&str] = if update
+            && update_screen
+                .lines()
+                .any(|line| line.trim_start().starts_with("› 1. Update now"))
+        {
+            &["down", "enter"]
+        } else if update
+            && update_screen
+                .lines()
+                .any(|line| line.trim_start() == "› 2. Skip")
+        {
+            &["enter"]
+        } else if let Some(dialog) = trust::match_dialog(&info.kind, &screen) {
+            dialog.keys
+        } else {
             return Ok(Some(format!(
                 "what the {who} ({}) shows is not a recorded folder-trust dialog; on screen: {}",
                 info.kind,
                 sanitize(&screen)
             )));
         };
-        for key in dialog.keys {
+        for key in keys {
             if let Err(e) = self.herdr.send_key(&name, key) {
                 return Ok(Some(format!(
                     "pressing {key} in the {who}'s pane failed ({e}); check the pane before retrying"
@@ -706,15 +743,18 @@ impl Orchestrator<'_> {
             std::thread::sleep(KEY_GAP);
         }
         std::thread::sleep(TRUST_SETTLE);
-        let still = self
-            .herdr
-            .read_visible(&name, 40)
-            .is_ok_and(|s| trust::match_dialog(&info.kind, &s).is_some());
+        let still = self.herdr.read_visible(&name, 40).is_ok_and(|s| {
+            trust::match_dialog(&info.kind, &s).is_some() || (update && shows_codex_update(&s))
+        });
         Ok(still.then(|| {
             format!(
                 "the {} dialog is still on screen after pressing {}; nothing more was sent",
-                dialog.label,
-                dialog.keys.join(", ")
+                if update {
+                    "Codex update"
+                } else {
+                    "folder-trust"
+                },
+                keys.join(", ")
             )
         }))
     }
@@ -815,10 +855,7 @@ impl Orchestrator<'_> {
             self.herdr.prompt(&name, text, ms)
         };
         match res {
-            Ok(AgentState::Blocked) => {
-                self.blocked(r, who)?;
-                Ok(false)
-            }
+            Ok(AgentState::Blocked) => self.blocked(r, who, false),
             Ok(AgentState::Working | AgentState::Unknown) if resuming => {
                 r.status = Status::Blocked;
                 r.reason = format!("Herdr has not reported the {who} settled");
@@ -840,30 +877,12 @@ impl Orchestrator<'_> {
                 if !resuming && matches!(e.code.as_str(), "agent_blocked" | "agent_not_ready") =>
             {
                 r.pending = None;
-                self.blocked(r, who)?;
-                Ok(false)
+                self.blocked(r, who, false)
             }
             // Herdr took the prompt but saw no work within 5 s. It may still produce an answer.
             Err(e) if !resuming && e.code == "agent_prompt_stalled" => {
                 r.pending = None;
-                r.checks.tail = self.herdr.read(&name, 40).unwrap_or_default();
-                r.status = Status::Blocked;
-                r.waiting = Some(who.into());
-                r.prompt_stalled = true;
-                let seen = sanitize(&r.checks.tail);
-                r.reason = stalled_reason(who);
-                if !seen.is_empty() {
-                    r.reason.push_str(&format!("; on screen: {seen}"));
-                }
-                r.next = format!(
-                    "look at the pane in Herdr, then run `{}`",
-                    continue_command(r)
-                );
-                if who == "reviewer" || r.build_tag.is_some() || r.fix_tag.is_some() {
-                    r.next.push_str(": it checks for a reply before retrying");
-                }
-                self.save(r)?;
-                Ok(false)
+                self.blocked(r, who, true)
             }
             Err(e) if e.code == "timeout" => {
                 let why = format!(
@@ -884,7 +903,7 @@ impl Orchestrator<'_> {
             .wait(&name, self.cfg.policy.build_timeout_s * 1000)
         {
             Ok(AgentState::Idle | AgentState::Done) => return Ok(true),
-            Ok(AgentState::Blocked) => return self.blocked(r, who),
+            Ok(AgentState::Blocked) => return self.blocked(r, who, false),
             Ok(AgentState::Working | AgentState::Unknown) => {}
             Err(e) if e.code == "timeout" => {}
             Err(e) => return Err(e.into()),
@@ -943,8 +962,8 @@ impl Orchestrator<'_> {
             .unwrap_or_else(|| configured.clone())
     }
 
-    fn blocked(&self, r: &mut Report, who: &str) -> Result<bool, OrchError> {
-        self.blocked_with_startup(r, who, false)
+    fn blocked(&self, r: &mut Report, who: &str, prompt_stalled: bool) -> Result<bool, OrchError> {
+        self.blocked_with_state(r, who, false, prompt_stalled)
     }
 
     fn blocked_with_startup(
@@ -953,45 +972,94 @@ impl Orchestrator<'_> {
         who: &str,
         startup: bool,
     ) -> Result<bool, OrchError> {
+        self.blocked_with_state(r, who, startup, false)
+    }
+
+    fn blocked_with_state(
+        &self,
+        r: &mut Report,
+        who: &str,
+        startup: bool,
+        prompt_stalled: bool,
+    ) -> Result<bool, OrchError> {
         let name = Self::agent_name(r, who);
-        let screen = self.herdr.read(&name, 40).unwrap_or_default();
+        let pane = if who == "builder" {
+            r.panes.builder.as_deref()
+        } else {
+            r.panes.reviewer.as_deref()
+        };
+        let recent = self
+            .herdr
+            .read(&name, 40)
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let mut visible = self.herdr.read_visible(&name, 40).unwrap_or_default();
+        if recent.is_none() && visible.trim().is_empty() {
+            visible = pane
+                .and_then(|pane| {
+                    self.herdr
+                        .call_text(&["pane", "read", pane, "--source", "visible", "--lines", "40"])
+                        .ok()
+                })
+                .unwrap_or_default();
+        }
+        let screen = recent.unwrap_or_else(|| visible.clone());
         let kind = self.agent_kind(r, who);
         let seen = sanitize(&screen);
-        let visible = self.herdr.read_visible(&name, 40).unwrap_or_default();
-        r.checks.tail = screen;
+        let seen = if seen.is_empty() {
+            "pane contents unavailable"
+        } else {
+            &seen
+        };
+        let command = continue_command(r);
         r.status = Status::Blocked;
         if r.waiting.as_deref() != Some(who) {
             r.prompt_stalled = false;
         }
+        if prompt_stalled {
+            r.prompt_stalled = true;
+        }
         r.waiting = Some(who.into());
-        r.reason = if seen.is_empty() {
-            format!("the {who} ({kind}) is waiting for input")
-        } else {
-            format!("the {who} ({kind}) is waiting for input; on screen: {seen}")
-        };
-        r.next = match trust::match_dialog(&kind, &visible) {
-            // Built from fixed fields, never from the screen text.
-            Some(d) => {
-                let target = if trust::names_repo_root(&visible) {
-                    format!("the repository root {}", r.repo.display())
-                } else {
-                    r.worktree.display().to_string()
-                };
-                format!(
-                    "{} asks to trust {target}. Answer it in the Herdr pane, or, if the user agrees, run `{} --yes`",
-                    d.label,
-                    continue_command(r)
-                )
+        let reason = if kind == "codex" && shows_codex_update(&visible) {
+            r.next = format!(
+                "Codex asks to update; pick Skip in its pane, or update it yourself, then run `{command}`"
+            );
+            format!("the {who} ({kind}) is waiting for input: Codex asks to update")
+        } else if prompt_stalled {
+            r.next = format!("look at the pane in Herdr, then run `{command}`");
+            if who == "reviewer" || r.build_tag.is_some() || r.fix_tag.is_some() {
+                r.next.push_str(": it checks for a reply before retrying");
             }
-            None => format!(
-                "answer it with key presses in the Herdr pane (not a shell command), then run `{}`",
-                continue_command(r)
-            ),
+            stalled_reason(who)
+        } else {
+            r.next = match trust::match_dialog(&kind, &visible) {
+                // Built from fixed fields, never from the screen text.
+                Some(d) => {
+                    let target = if trust::names_repo_root(&visible) {
+                        format!("the repository root {}", r.repo.display())
+                    } else {
+                        r.worktree.display().to_string()
+                    };
+                    format!(
+                        "{} asks to trust {target}. Answer it in the Herdr pane, or, if the user agrees, run `{command} --yes`",
+                        d.label
+                    )
+                }
+                None => format!(
+                    "answer it with key presses in the Herdr pane (not a shell command), then run `{command}`"
+                ),
+            };
+            format!("the {who} ({kind}) is waiting for input")
         };
         if startup {
-            r.reason = format!("the {who} (Codex) showed Waiting for startup");
             r.next = format!("wait for the input box, then run `{}`", continue_command(r));
         }
+        r.reason = if startup {
+            format!("the {who} (Codex) showed Waiting for startup")
+        } else {
+            format!("{reason}; on screen: {seen}")
+        };
+        r.checks.tail = screen;
         self.save(r)?;
         Ok(false)
     }
@@ -1047,7 +1115,7 @@ impl Orchestrator<'_> {
             // The agent is registered but waiting for input; once the user answers, it is ready.
             Err(e) if e.code == "agent_not_ready" => {
                 self.mark_started(r, who);
-                return self.blocked(r, who);
+                return self.blocked(r, who, false);
             }
             Err(e) => return Err(e.into()),
         }
