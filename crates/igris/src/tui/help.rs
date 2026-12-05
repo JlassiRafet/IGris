@@ -62,16 +62,19 @@ const ABOUT: [&str; 3] = [
 /// All lines of the overlay for the current filter.
 pub fn lines(query: &str) -> Vec<Line<'static>> {
     let all = help_entries();
-    let mut out: Vec<Line<'static>> = vec![Line::from("How setup works").bold()];
-    out.extend(HOW.iter().map(|l| Line::from(format!("  {l}"))));
-    out.push(Line::from(""));
-    out.push(Line::from("Words used in setup").bold());
-    out.extend(
-        super::words::ROLES
-            .iter()
-            .map(|l| Line::from(format!("  {l}"))),
-    );
-    out.push(Line::from(""));
+    let mut out: Vec<Line<'static>> = Vec::new();
+    if query.is_empty() {
+        out.push(Line::from("How setup works").bold());
+        out.extend(HOW.iter().map(|l| Line::from(format!("  {l}"))));
+        out.push(Line::from(""));
+        out.push(Line::from("Words used in setup").bold());
+        out.extend(
+            super::words::ROLES
+                .iter()
+                .map(|l| Line::from(format!("  {l}"))),
+        );
+        out.push(Line::from(""));
+    }
     let shown = filter(&all, query);
     out.push(Line::from(format!("Keys (type to filter: \"{query}\")")).bold());
     if shown.is_empty() {

@@ -151,25 +151,27 @@ pub fn draw_with(
     // keeps at least its first row.
     let room_for = (body.height as usize).saturating_sub(lines.len() + FIXED_ROWS + 3);
     let notes = fit_notes(&raw, room_for, note_room);
-    let explanation_room = room_for.saturating_sub(notes.len());
-    let explanation: Vec<String> = ui
-        .explanation()
-        .iter()
-        .map(|n| ascii_safe(n, t).to_string())
-        .collect();
-    let explanation = if explanation_room >= explanation.len() {
-        fit_notes(&explanation, explanation_room, note_room)
-    } else {
-        vec![]
-    };
-    let fixed = FIXED_ROWS + notes.len() + explanation.len();
-    // The box is as tall as its wrapped text, but leaves the question and two options on screen.
+    // Reserve the failure box before giving any remaining rows to the explanation.
+    let fixed = FIXED_ROWS + notes.len();
     let box_rows = blocker.as_deref().map_or(0, |text| {
         let wanted = wrapped_rows(text, body.width.saturating_sub(BOX_SIDES)) + BOX_FRAME;
         let cap = (body.height as usize).saturating_sub(lines.len() + fixed + 2);
         wanted.min(cap.max(BOX_FRAME + 1)) as u16
     });
-    let used = lines.len() + fixed + usize::from(box_rows);
+    let explanation_room = room_for.saturating_sub(notes.len()).min(
+        (body.height as usize).saturating_sub(lines.len() + fixed + usize::from(box_rows) + 2),
+    );
+    let explanation: Vec<String> = ui
+        .explanation()
+        .iter()
+        .flat_map(|n| wrap(&ascii_safe(n, t), note_room))
+        .collect();
+    let explanation = if explanation_room >= explanation.len() {
+        explanation
+    } else {
+        vec![]
+    };
+    let used = lines.len() + fixed + explanation.len() + usize::from(box_rows);
     let room = (body.height as usize).saturating_sub(used).max(1);
     match ui.step {
         Step::End => {
@@ -1300,6 +1302,19 @@ mod tests {
     }
 
     #[test]
+    fn connect_failure_box_takes_priority_over_explanation_at_80x24() {
+        let (s, mut u) = connecting("claude");
+        u.work.insert("claude".into(), Work::CheckFailed {
+            reason: format!("{} and requires attention before the next attempt", "the agent answered with a very long message about its account, its plan and its limits, which wraps over several rows of the box ".repeat(3)),
+            fix: Some("claude auth login".into()),
+        });
+        u.settle(&s);
+        assert_eq!(u.history(&s).len(), 5);
+        let text = render(&u, &s, Glyphs::Unicode, 80, 24).join("\n");
+        assert!(text.contains("Fix: claude auth login"), "{text}");
+    }
+
+    #[test]
     fn the_row_count_of_a_wrapped_text_matches_what_the_paragraph_really_draws() {
         let texts = [
             "short",
@@ -1744,6 +1759,25 @@ mod tests {
             rows.iter().any(|r| r.contains("edit them in igris.toml")),
             "{rows:#?}"
         );
+    }
+
+    #[test]
+    fn pipeline_explanation_is_complete_or_omitted_at_80x24() {
+        let s = ready_pair();
+        let mut u = on_pipeline(&s, &[("cargo test", "found Cargo.toml")]);
+        for n in 1..=35 {
+            u.risky = vec!["a-long-risk-path/".repeat(n)];
+            let text = render(&u, &s, Glyphs::Unicode, 80, 24).join("\n");
+            assert!(
+                !text.contains("A passing check is required")
+                    || text.contains("your repository files."),
+                "n={n}\n{text}"
+            );
+            assert!(
+                !text.contains("Checks: The command") || text.contains("your repository files."),
+                "n={n}\n{text}"
+            );
+        }
     }
 
     use crate::tui::apply::DiffLine;
