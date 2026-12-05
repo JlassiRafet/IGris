@@ -53,7 +53,7 @@ struct Cli {
     /// Do not capture the mouse (keeps your terminal's own text selection).
     #[arg(long)]
     no_mouse: bool,
-    /// Open the dashboard (Scan, Tools, Pipeline, Verify, Review, Test) instead of the guided setup.
+    /// Open Home (this repository's tasks) and the dashboard (Scan, Tools, Pipeline, Verify, Review, Test) instead of the guided setup.
     #[arg(long)]
     home: bool,
     /// Start the program a repository's igris.toml names as `herdr.bin` without asking. Read that

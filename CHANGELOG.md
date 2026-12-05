@@ -6,13 +6,14 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 
 ## [0.1.1] - 2026-12-05
 
-Fixes and small additions since 0.1.0: Windows can start `claude` and `codex` by their `.cmd` files (a tester ran it on Windows 11), a task that stops for a prompt says why and quotes what its pane shows, recovery after a stalled prompt reuses a reply that is already there, setup can store a Codex API key behind a mask, and setup and help say in plain words what each step is for. `igris status` and `igris log` show what a run did without any agent screen text.
+Fixes and small additions since 0.1.0: a Home screen lists the tasks of your repository, Windows can start `claude` and `codex` by their `.cmd` files (a tester ran it on Windows 11), a task that stops for a prompt says why and quotes what its pane shows, recovery after a stalled prompt reuses a reply that is already there, setup can store a Codex API key behind a mask, and setup and help say in plain words what each step is for. `igris status` and `igris log` show what a run did without any agent screen text.
 
 ### Added
 - `igris status` lists each task with its builder and reviewer agents, how long it ran (from its events) and why it stopped, without any agent screen text. The list shows `seconds` as `null` when timing is unavailable, including when the report ID disagrees with its filename or the event file exceeds 1 MiB. `igris status <id>` shows the full report (#120).
 - A run writes its steps to `~/.igris/runs/<id>/events.jsonl` as it goes (decided, build started, files changed, review verdict, checks result, needs approval, blocked, done, failed, merged), and `igris log <id>` prints them; `--follow` keeps printing until the run ends or waits for you. The events never hold an agent's screen text. A task from an older build has no events (#184).
 - Guided setup can store a Codex API key: choose **Store a key** or **API key** under Tools, type or paste into a masked field, press Enter. The key goes to `codex login --with-api-key` on stdin; IGris does not keep it, and it never shows in the history or on screen (#227).
 - `igris doctor` and the setup's Test step check that git has a user name and email, because the builder cannot commit without them (#223).
+- Home: `igris --home` and Enter on the last setup screen open a list of this repository's tasks (newest first, with status, files changed and task text) and, for the selected task, its status, next step and reason. Text from reports is shown without escape sequences; other repositories' tasks and unreadable task files never hide the list (#185, first part).
 
 ### Fixed
 - On Windows `igris doctor` names the file that runs (`claude.cmd`), not the shell script npm puts beside it, and paths no longer mix `/` and `\` (`C:/…/repo\igris.toml`) (#218).
@@ -42,6 +43,7 @@ Fixes and small additions since 0.1.0: Windows can start `claude` and `codex` by
 - `igris --help` and the package description say what the README says: a decision layer judges risk, one agent builds, another reviews, your own tests decide. They named Hermes and said the decision layer "picks".
 - A repository's `herdr.bin` is no longer started without your yes (#174). When `igris.toml` names anything other than plain `herdr`, `run`, `continue`, `merge` and `doctor` ask in a terminal, and refuse when nobody can answer (a script or an assistant). `--trust-herdr-bin` after the command is the yes. `doctor` shows the refusal as a failing `herdr` row. Plain `herdr` is unchanged.
 - Setup, the help screen and the README explain the six roles (Workspace, Assistant, Decision, Builder, Reviewer, Checks) in plain words, from one place in the code; each setup question shows a line saying why the step matters, and the README screenshots show it (#181).
+- `igris --home` now opens Home first; the six dashboard screens (Scan, Tools, Pipeline, Verify, Review, Test) are keys 1 to 6, and Home is key 0.
 
 ### Known limits
 - Live-proven on Linux x86_64 only (#96). macOS and Linux arm64 build, and macOS passes the tests in CI; their installs and key presses are not proven.
