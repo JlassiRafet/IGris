@@ -40,6 +40,21 @@ pub struct TaskJob {
     pub run_id: String,
 }
 
+pub(crate) fn task_args(
+    task: &str,
+    repo: &std::path::Path,
+    run_id: &str,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        "run".into(),
+        format!("--task={task}").into(),
+        "--repo".into(),
+        repo.into(),
+        "--run-id".into(),
+        run_id.into(),
+    ]
+}
+
 #[derive(Default)]
 struct Slot {
     child: Mutex<Option<Child>>,
@@ -144,13 +159,7 @@ impl JobSet {
                 failed_to_start("task contains a NUL byte".into())
             } else {
                 let mut cmd = Command::new(exe);
-                cmd.arg("run")
-                    .arg("--task")
-                    .arg(task)
-                    .arg("--repo")
-                    .arg(repo)
-                    .arg("--run-id")
-                    .arg(run_id);
+                cmd.args(task_args(&task, &repo, &run_id));
                 run(cmd, None, &slot, None, |_| {})
             };
             slot.done.store(true, Ordering::SeqCst);
@@ -518,8 +527,7 @@ mod tests {
                 args,
                 [
                     b"run".as_slice(),
-                    b"--task",
-                    task.as_bytes(),
+                    format!("--task={task}").as_bytes(),
                     b"--repo",
                     dir.as_os_str().as_encoded_bytes(),
                     b"--run-id",

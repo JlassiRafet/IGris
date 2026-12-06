@@ -392,6 +392,26 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn task_job_arguments_parse_task_text_exactly() {
+        use clap::Parser;
+        for task in [
+            "-fix the bug",
+            "--repo x",
+            "; rm -rf x",
+            "$(x)",
+            "first\nsecond",
+            "a\x1b[31mb",
+        ] {
+            let args = std::iter::once(std::ffi::OsString::from("igris"))
+                .chain(crate::job::task_args(task, Path::new("."), "run-1"));
+            let cli = super::Cli::try_parse_from(args).unwrap();
+            assert!(
+                matches!(cli.cmd, Some(super::Cmd::Run { task: parsed, .. }) if parsed == task)
+            );
+        }
+    }
+
+    #[test]
     fn run_id_is_accepted_but_hidden_from_help() {
         use clap::{CommandFactory, Parser};
         let cli =
