@@ -80,8 +80,13 @@ fn mark_interrupted(path: &std::path::Path) {
         path.parent(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH),
     ) {
-        let _ = std::fs::create_dir_all(parent)
-            .and_then(|()| std::fs::write(path, now.as_secs().to_string()));
+        let _ = igris_core::private::create_dir_all(parent).and_then(|()| {
+            igris_core::private::file_options()
+                .write(true)
+                .truncate(true)
+                .open(path)?
+                .write_all(now.as_secs().to_string().as_bytes())
+        });
     }
 }
 
@@ -279,12 +284,12 @@ impl JobSet {
             slot.cancelled.store(true, Ordering::SeqCst);
             if let Some(c) = child.as_mut() {
                 if !matches!(c.try_wait(), Ok(Some(_))) {
-                    if let Some(path) = &slot.interruption {
-                        mark_interrupted(path);
-                    }
                     kill_tree(c);
-                    if slot.task {
-                        stopped_task |= c.wait().is_ok();
+                    if slot.task && c.wait().is_ok() {
+                        stopped_task = true;
+                        if let Some(path) = &slot.interruption {
+                            mark_interrupted(path);
+                        }
                     }
                 }
             } else if slot.task
@@ -543,6 +548,91 @@ fn kill_tree(child: &mut Child) {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_marker_follows_last_report_write() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("IGRIS_ORDER_TEST_CHILD").is_none() {
+            let dir = igris_core::testdir::make("marker-order");
+            let kill = dir.join("kill");
+            std::fs::write(&kill, "#!/bin/sh\n/bin/sleep 0.3\nexec /bin/kill \"$@\"\n").unwrap();
+            std::fs::set_permissions(&kill, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "job::tests::shutdown_marker_follows_last_report_write",
+                ])
+                .env("IGRIS_ORDER_TEST_CHILD", &dir)
+                .env("PATH", &dir)
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os("IGRIS_ORDER_TEST_CHILD").unwrap());
+        let report = dir.join("report");
+        let marker = dir.join("run/interrupted");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "while :; do printf report > \"$1\"; done", "task"])
+            .arg(&report);
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        let child = cmd.spawn().unwrap();
+        let slot = Arc::new(Slot {
+            child: Mutex::new(Some(child)),
+            task: true,
+            interruption: Some(marker.clone()),
+            ..Slot::default()
+        });
+        let mut jobs = JobSet {
+            slots: vec![(JobId(1), slot)],
+        };
+        while !report.exists() {
+            std::thread::yield_now();
+        }
+        jobs.kill_all();
+        let marker_time = std::fs::metadata(marker).unwrap().modified().unwrap();
+        let report_time = std::fs::metadata(report).unwrap().modified().unwrap();
+        assert!(
+            marker_time >= report_time,
+            "marker precedes final report write"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interruption_marker_is_private_with_umask_022() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("IGRIS_MODE_TEST_CHILD").is_none() {
+            let dir = igris_core::testdir::make("marker-mode");
+            let status = Command::new("/bin/sh")
+                .args(["-c", "umask 022; exec \"$@\"", "test"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "job::tests::interruption_marker_is_private_with_umask_022",
+                ])
+                .env("IGRIS_MODE_TEST_CHILD", &dir)
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os("IGRIS_MODE_TEST_CHILD").unwrap()).join("runs/id");
+        let marker = dir.join("interrupted");
+        mark_interrupted(&marker);
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     #[cfg(unix)]
     #[test]
