@@ -224,6 +224,14 @@ impl State {
             }
             Msg::Job(id, end) => {
                 if id.0 >= 0x8000_0000 && id != super::connect::STORE_JOB {
+                    #[cfg(test)]
+                    let home = self
+                        .task_home
+                        .clone()
+                        .unwrap_or_else(igris_core::decide::igris_home);
+                    #[cfg(not(test))]
+                    let home = igris_core::decide::igris_home();
+                    self.home_view.refresh_launches(&home, &self.repo);
                     self.home_view.finish_job(id, &end);
                     return;
                 }
@@ -386,6 +394,10 @@ pub fn update(s: &mut State, a: Action) -> Effect {
 fn update_inner(s: &mut State, a: Action) -> Effect {
     let discard = Some(Overlay::Confirm(Confirm::Discard));
     match a {
+        Action::FocusTask if s.screen == Screen::Home && s.overlay.is_none() => {
+            s.home_view.focused = true;
+            Effect::None
+        }
         Action::SubmitTask if s.screen == Screen::Home && s.overlay.is_none() => {
             let text = s.home_view.input.value();
             if text.trim().is_empty() {
@@ -397,7 +409,10 @@ fn update_inner(s: &mut State, a: Action) -> Effect {
             } else {
                 let text = text.to_owned();
                 s.home_view.input = Default::default();
-                s.home_view.notice = None;
+                s.home_view.notice = igris_core::config::Config::load(&s.repo, None)
+                    .ok()
+                    .filter(|cfg| cfg.decision.backend == "jev")
+                    .map(|_| igris_core::jev::NOTICE.to_owned());
                 s.home_view.focused = false;
                 Effect::SubmitTask(text)
             }

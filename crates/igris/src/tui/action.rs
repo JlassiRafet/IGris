@@ -4,6 +4,7 @@ use super::state::Screen;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     SubmitTask,
+    FocusTask,
     Quit,
     Help,
     Palette,
@@ -83,6 +84,7 @@ impl Action {
     pub fn describe(self) -> String {
         match self {
             Action::SubmitTask => "Submit task",
+            Action::FocusTask => "Focus task",
             Action::Quit => "Quit",
             Action::Help => "Open this help",
             Action::Palette => "Filter and run an action",

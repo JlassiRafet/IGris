@@ -415,11 +415,19 @@ fn new_run_id() -> String {
             |value| value.checked_add(1),
         )
         .expect("run ID counter exhausted");
-    let nanos = std::time::SystemTime::now()
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("t{nanos}-{}-{counter}", std::process::id())
+        .unwrap_or_default();
+    run_id_parts(
+        now.as_secs(),
+        now.subsec_nanos(),
+        std::process::id(),
+        counter,
+    )
+}
+
+fn run_id_parts(secs: u64, nanos: u32, pid: u32, counter: u64) -> String {
+    format!("t{secs}-{pid:08x}{counter:016x}{nanos:08x}")
 }
 
 fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
@@ -1661,6 +1669,46 @@ mod home_slice_tests {
 mod task_box_tests {
     use super::*;
     #[test]
+    fn regression_run_id_suffix_includes_process_identity() {
+        let id = new_run_id();
+        let suffix = id.rsplit('-').next().unwrap();
+        assert!(
+            suffix.starts_with(&format!("{:08x}", std::process::id())),
+            "{id}"
+        );
+        let suffix = |id: String| id.rsplit('-').next().unwrap().to_owned();
+        assert_ne!(
+            suffix(run_id_parts(1, 2, 3, 4)),
+            suffix(run_id_parts(1, 2, 5, 4))
+        );
+        assert_ne!(
+            suffix(run_id_parts(1, 2, 3, 4)),
+            suffix(run_id_parts(1, 2, 3, 5))
+        );
+    }
+
+    #[test]
+    fn regression_submit_discloses_jev() {
+        let repo = std::env::temp_dir().join(format!("igris-jev-home-{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("igris.toml"),
+            "[decision]\nbackend = \"jev\"\n[checks]\ncommand = \"true\"\n",
+        )
+        .unwrap();
+        let mut s = State::new((80, 24));
+        s.repo = repo.clone();
+        s.screen = Screen::Home;
+        s.home_view.input = input::Input::new("task");
+        assert_eq!(
+            update(&mut s, Action::SubmitTask),
+            Effect::SubmitTask("task".into())
+        );
+        assert_eq!(s.home_view.notice.as_deref(), Some(igris_core::jev::NOTICE));
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn generated_run_ids_are_distinct_and_valid() {
         let first = new_run_id();
         let second = new_run_id();
@@ -1712,6 +1760,20 @@ mod task_box_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clicking_task_input_focuses_without_submitting() {
+        let mut s = State::new((80, 24));
+        s.screen = Screen::Home;
+        s.home_view.input = input::Input::new("keep me");
+        assert_eq!(update(&mut s, Action::FocusTask), Effect::None);
+        assert!(s.home_view.focused);
+        assert_eq!(s.home_view.input.value(), "keep me");
+        assert_eq!(
+            update(&mut s, Action::SubmitTask),
+            Effect::SubmitTask("keep me".into())
+        );
     }
 
     #[test]

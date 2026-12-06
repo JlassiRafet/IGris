@@ -20,6 +20,7 @@ pub struct HomeUi {
     error: Option<String>,
     skipped: usize,
     log: Option<LogView>,
+    stopped: std::collections::HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +29,7 @@ struct Launch {
     id: String,
     task: String,
     failed: bool,
+    started: bool,
 }
 
 fn normalized(path: &Path) -> PathBuf {
@@ -155,21 +157,39 @@ impl HomeUi {
                 id,
                 task,
                 failed: false,
+                started: false,
             },
         );
     }
 
     pub fn finish_job(&mut self, job: crate::job::JobId, end: &crate::job::JobEnd) -> bool {
-        if let Some(launch) = self.launches.iter_mut().find(|l| l.job == job) {
-            launch.failed = true;
-            if let Some(line) = end.tail.iter().rev().find(|line| !line.trim().is_empty()) {
-                let json = serde_json::from_str::<serde_json::Value>(line).ok();
-                let reason = json
-                    .as_ref()
-                    .and_then(|value| value.get("error"))
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_else(|| line.trim().strip_prefix("igris: ").unwrap_or(line.trim()));
-                self.notice = Some(format!("Start error: {}", clean(reason)));
+        if let Some(index) = self.launches.iter().position(|l| l.job == job) {
+            if self.launches[index].started {
+                let launch = self.launches.remove(index);
+                if let Some(code) = end.code.filter(|code| *code != 0)
+                    && self
+                        .reports
+                        .iter()
+                        .any(|r| r.id == launch.id && r.status == Status::Running)
+                {
+                    self.stopped.insert(
+                        launch.id,
+                        format!("igris run stopped (code {code}); see igris status"),
+                    );
+                }
+            } else {
+                self.launches[index].failed = true;
+                if let Some(line) = end.tail.iter().rev().find(|line| !line.trim().is_empty()) {
+                    let json = serde_json::from_str::<serde_json::Value>(line).ok();
+                    let reason = json
+                        .as_ref()
+                        .and_then(|value| value.get("error"))
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_else(|| {
+                            line.trim().strip_prefix("igris: ").unwrap_or(line.trim())
+                        });
+                    self.notice = Some(format!("Start error: {}", clean(reason)));
+                }
             }
             true
         } else {
@@ -178,27 +198,40 @@ impl HomeUi {
     }
 
     pub fn refresh_launches(&mut self, home: &Path, repo: &Path) {
-        self.launches.retain(|launch| {
+        let selected = self.selected_id().map(str::to_owned);
+        for launch in &mut self.launches {
             if let Ok(report) = load_report(home, &launch.id)
                 && report.id == launch.id
                 && normalized(&report.repo) == normalized(repo)
             {
-                if !self.reports.iter().any(|r| r.id == report.id) {
+                launch.started = true;
+                if let Some(existing) = self.reports.iter_mut().find(|r| r.id == report.id) {
+                    *existing = report;
+                } else {
                     self.reports.insert(0, report);
                 }
-                return false;
             }
-            true
-        });
+        }
+        if let Some(id) = selected {
+            self.selected = self.reports.iter().position(|r| r.id == id).unwrap_or(0);
+        }
     }
 
     pub fn reload(&mut self, home: &Path, repo: &Path) {
+        let selected = self.selected_id().map(str::to_owned);
+        let log = self.log.take();
+        let stopped = std::mem::take(&mut self.stopped);
         let launches = std::mem::take(&mut self.launches);
         let input = std::mem::take(&mut self.input);
         let focused = self.focused;
         let notice = self.notice.take();
         *self = Self::load(home, repo);
         self.launches = launches;
+        self.stopped = stopped;
+        if let Some(index) = selected.and_then(|id| self.reports.iter().position(|r| r.id == id)) {
+            self.selected = index;
+            self.log = log;
+        }
         self.input = input;
         self.focused = focused;
         self.notice = notice;
@@ -249,18 +282,35 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         let button_width = 10.min(area.width);
         let input_area = Rect::new(area.x, input_y, area.width.saturating_sub(button_width), 1);
         let button = Rect::new(input_area.right(), input_y, button_width, 1);
+        use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
         let preview = task_preview(ui.input.value());
+        let prefix: String = ui.input.value().chars().take(ui.input.cursor()).collect();
+        let cursor_width = UnicodeWidthStr::width(task_preview(&prefix).as_str());
         let label = if ui.focused { "Task > " } else { "n: Task > " };
-        f.render_widget(
-            Paragraph::new(widgets::fit(
-                t,
-                &format!("{label}{preview}"),
-                input_area.width as usize,
-            )),
-            input_area,
-        );
+        let width = (input_area.width as usize).saturating_sub(label.len());
+        let start = cursor_width.saturating_sub(width.saturating_sub(1));
+        let mut column = 0;
+        let mut visible = String::new();
+        let mut skipped = 0;
+        for c in preview.chars() {
+            let w = UnicodeWidthChar::width(c).unwrap_or(0);
+            if column < start {
+                skipped += w;
+            } else {
+                visible.push(c);
+            }
+            column += w;
+        }
+        f.render_widget(Paragraph::new(format!("{label}{visible}")), input_area);
+        if ui.focused && width > 0 {
+            let x = input_area.x
+                + label.len() as u16
+                + cursor_width.saturating_sub(skipped).min(width - 1) as u16;
+            f.set_cursor_position((x, input_y));
+        }
         f.render_widget(Paragraph::new("[ Submit ]"), button);
         if clickable {
+            hits.add(input_area, Action::FocusTask);
             hits.add(button, Action::SubmitTask);
         }
         area.height -= 1;
@@ -273,8 +323,9 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
             area.height -= 1;
         }
     }
-    for launch in &ui.launches {
-        if area.height == 0 {
+    let reserve_report = u16::from(!ui.reports.is_empty());
+    for launch in ui.launches.iter().filter(|launch| !launch.started) {
+        if area.height <= reserve_report {
             break;
         }
         let row = Rect::new(area.x, area.y, area.width, 1);
@@ -294,7 +345,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         area.y += 1;
         area.height -= 1;
     }
-    if ui.skipped > 0 && area.height > 0 {
+    if ui.skipped > 0 && area.height > reserve_report {
         f.render_widget(
             Paragraph::new(format!("{} task file(s) could not be read", ui.skipped))
                 .style(t.style(Role::Dim)),
@@ -320,7 +371,11 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
     }
     // Reserve half the panel for details even at the minimum terminal size.
     let reserved_log = if ui.log.is_some() { 4 } else { 0 };
-    let list_height = area.height.saturating_sub(reserved_log + 9).max(1);
+    let list_height = area
+        .height
+        .saturating_sub(reserved_log + 9)
+        .max(1)
+        .min(area.height);
     if let Some(log) = &ui.log {
         let detail_space = area.height.saturating_sub(list_height + 1);
         let max_detail = detail_space.saturating_sub(4);
@@ -421,6 +476,18 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         area.width,
         area.bottom().saturating_sub(detail_y),
     );
+    let mut detail = detail;
+    if report.status == Status::Running
+        && let Some(note) = ui.stopped.get(&report.id)
+        && detail.height > 0
+    {
+        f.render_widget(
+            Paragraph::new(widgets::fit(t, note, detail.width as usize)),
+            Rect::new(detail.x, detail.y, detail.width, 1),
+        );
+        detail.y += 1;
+        detail.height -= 1;
+    }
     let heading = [
         widgets::fit(
             t,
@@ -807,6 +874,103 @@ mod tests {
     }
 
     #[test]
+    fn regression_launch_report_selection_and_exit() {
+        let root = std::env::temp_dir().join(format!("igris-regression-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        let mut ui = HomeUi::default();
+        ui.reports.push(fixture("old", &root));
+        ui.log = Some(LogView {
+            id: "old".into(),
+            ..Default::default()
+        });
+        let job = crate::job::JobId(9);
+        ui.starting(job, "new".into(), "task".into());
+        let mut report = fixture("new", &root);
+        report.status = Status::Running;
+        std::fs::write(
+            root.join("tasks/new.json"),
+            serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        ui.refresh_launches(&root, &root);
+        assert_eq!(ui.selected_id(), Some("old"));
+        assert_eq!(ui.log.as_ref().unwrap().id, ui.selected_id().unwrap());
+        assert!(ui.finish_job(
+            job,
+            &crate::job::JobEnd {
+                code: Some(7),
+                tail: vec![],
+                timed_out: false,
+                started: true
+            }
+        ));
+        assert!(ui.notice.is_none());
+        assert!(format!("{ui:?}").contains("igris run stopped (code 7); see igris status"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn report_created_before_exit_is_not_a_start_error() {
+        let root = std::env::temp_dir().join(format!("igris-exit-race-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        let mut s = State::new((80, 24));
+        s.repo = root.clone();
+        s.task_home = Some(root.clone());
+        let job = crate::job::JobId(0x8000_0000);
+        s.home_view.starting(job, "race".into(), "task".into());
+        let mut report = fixture("race", &root);
+        report.status = Status::Running;
+        std::fs::write(
+            root.join("tasks/race.json"),
+            serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        s.apply(super::super::detect_worker::Msg::Job(
+            job,
+            crate::job::JobEnd {
+                code: Some(9),
+                tail: vec!["failure".into()],
+                timed_out: false,
+                started: true,
+            },
+        ));
+        assert!(s.home_view.notice.is_none());
+        assert_eq!(
+            s.home_view.stopped.get("race").map(String::as_str),
+            Some("igris run stopped (code 9); see igris status")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn regression_input_and_report_hits_stay_within_panel() {
+        let mut s = State::new((80, 24));
+        s.screen = super::super::state::Screen::Home;
+        s.home_view.reports.push(fixture("old", Path::new(".")));
+        for i in 0..30 {
+            s.home_view
+                .starting(crate::job::JobId(i), format!("id{i}"), "task".into());
+        }
+        s.home_view.notice = Some("NOTICE".into());
+        s.home_view.input = super::super::input::Input::new(&format!("{}THE-END", "x".repeat(100)));
+        s.home_view.focused = true;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|f| draw(f, &s, &Theme::detect(&Env::default()), &mut hits))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..24)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let y = rows.iter().position(|r| r.contains("Submit")).unwrap();
+        assert!(rows[y].contains("THE-END"), "{}", rows[y]);
+        assert!(!matches!(hits.at(1, y as u16), Some(Action::Select(_))));
+        assert!(!matches!(hits.at(1, y as u16 - 1), Some(Action::Select(_))));
+        assert_eq!(hits.at(3, y as u16), Some(Action::FocusTask));
+    }
+
+    #[test]
     fn start_errors_show_clean_child_messages() {
         for (tail, expected) in [
             (
@@ -856,7 +1020,7 @@ mod tests {
         .unwrap();
         ui.refresh_launches(&root, &root);
         assert_eq!(ui.reports[0].id, "first");
-        assert_eq!(ui.launches.len(), 1);
+        assert_eq!(ui.launches.len(), 2);
         assert_eq!(ui.launches[0].id, "second");
         assert!(ui.finish_job(
             crate::job::JobId(0x8000_0001),
