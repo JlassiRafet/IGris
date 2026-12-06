@@ -136,8 +136,12 @@ impl HomeUi {
         if self.selected_id() == Some(view.id.as_str()) {
             if let Some(report) = &view.report {
                 self.reports[self.selected] = report.clone();
+                self.log = Some(view);
+            } else {
+                self.reports.remove(self.selected);
+                self.selected = self.selected.min(self.reports.len().saturating_sub(1));
+                self.log = None;
             }
-            self.log = Some(view);
         }
     }
 
@@ -985,7 +989,7 @@ mod follower_tests {
     use std::io::Write;
 
     fn report_setup(name: &str) -> (PathBuf, PathBuf, PathBuf, Report) {
-        let root = std::env::temp_dir().join(format!("igris-{name}-{}", std::process::id()));
+        let root = igris_core::testdir::make(name);
         let repo = root.join("repo");
         std::fs::create_dir_all(root.join("tasks")).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
@@ -994,6 +998,32 @@ mod follower_tests {
         let path = root.join("tasks/task.json");
         std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
         (root, repo, path, report)
+    }
+
+    #[test]
+    fn missing_selected_report_removes_cached_task_and_clamps_selection() {
+        for (ids, selected, expected) in [
+            (vec!["first", "middle", "last"], 1, Some("last")),
+            (vec!["first", "last"], 1, Some("first")),
+            (vec!["only"], 0, None),
+        ] {
+            let mut ui = HomeUi {
+                reports: ids
+                    .iter()
+                    .map(|id| super::tests::fixture(id, Path::new(".")))
+                    .collect(),
+                selected,
+                ..Default::default()
+            };
+            let removed = ids[selected];
+            ui.apply_log(LogView {
+                id: removed.into(),
+                ..Default::default()
+            });
+            assert!(ui.reports.iter().all(|report| report.id != removed));
+            assert_eq!(ui.selected_id(), expected);
+            assert!(ui.selected <= ui.reports.len().saturating_sub(1));
+        }
     }
 
     #[test]
@@ -1019,12 +1049,15 @@ mod follower_tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, b"").unwrap();
         let mut follower = Follower::new(root.clone(), "task".into());
+        assert!(follower.poll(&repo).message.is_none());
         for _ in 0..crate::log::GRACE_PASSES - 1 {
             assert!(follower.poll(&repo).message.is_none());
         }
         report.status = Status::Failed;
         std::fs::write(path, serde_json::to_vec(&report).unwrap()).unwrap();
-        assert!(follower.poll(&repo).message.is_none());
+        for _ in 0..crate::log::GRACE_PASSES - 1 {
+            assert!(follower.poll(&repo).message.is_none());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1051,7 +1084,7 @@ mod follower_tests {
 
     #[test]
     fn follows_partial_utf8_and_json_and_skips_bad_lines() {
-        let root = std::env::temp_dir().join(format!("igris-follow-{}", std::process::id()));
+        let root = igris_core::testdir::make("follow");
         let file = igris_core::events::path(&root, "task");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let mut output = std::fs::File::create(&file).unwrap();
@@ -1068,7 +1101,7 @@ mod follower_tests {
     }
     #[test]
     fn replacement_truncation_and_large_logs_keep_following() {
-        let root = std::env::temp_dir().join(format!("igris-follow-large-{}", std::process::id()));
+        let root = igris_core::testdir::make("follow-large");
         let file = igris_core::events::path(&root, "task");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let record = b"{\"event\":\"build_started\"}\n";
@@ -1101,8 +1134,7 @@ mod follower_tests {
 
     #[test]
     fn missing_and_unknown_events_are_explained_without_raw_data() {
-        let root =
-            std::env::temp_dir().join(format!("igris-follow-missing-{}", std::process::id()));
+        let root = igris_core::testdir::make("follow-missing");
         let mut follower = Follower::new(root.clone(), "task".into());
         follower.poll_log();
         assert!(follower.message.as_ref().unwrap().contains("No event log"));
@@ -1115,7 +1147,7 @@ mod follower_tests {
     }
     #[test]
     fn report_status_waits_for_matching_final_event_and_is_repository_scoped() {
-        let root = std::env::temp_dir().join(format!("igris-follow-report-{}", std::process::id()));
+        let root = igris_core::testdir::make("follow-report");
         let repo = root.join("repo");
         std::fs::create_dir_all(root.join("tasks")).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
@@ -1161,6 +1193,7 @@ mod follower_tests {
         state.home_view.reports = vec![super::tests::fixture("task", Path::new("."))];
         state.home_view.apply_log(LogView {
             id: "task".into(),
+            report: Some(super::tests::fixture("task", Path::new("."))),
             lines: [
                 format_event(
                     &serde_json::json!({"event": "decided", "decisions": {"risk": "low"}}),
