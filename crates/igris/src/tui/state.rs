@@ -145,7 +145,7 @@ impl State {
             .unwrap_or_else(igris_core::decide::igris_home);
         #[cfg(not(test))]
         let home = igris_core::decide::igris_home();
-        self.home_view = super::home::HomeUi::load(&home, &self.repo);
+        self.home_view.reload(&home, &self.repo);
         self.screen = Screen::Home;
     }
 
@@ -223,6 +223,10 @@ impl State {
                 return;
             }
             Msg::Job(id, end) => {
+                if id.0 >= 0x8000_0000 && id != super::connect::STORE_JOB {
+                    self.home_view.finish_job(id, &end);
+                    return;
+                }
                 if id == super::connect::STORE_JOB {
                     super::connect::on_store(self, end);
                 } else {
@@ -327,6 +331,7 @@ impl State {
 pub enum Effect {
     None,
     Quit,
+    SubmitTask(String),
     Rescan,
     /// Run this fixed command on the user's terminal, then rescan.
     RunAttached(&'static [&'static str]),
@@ -381,6 +386,22 @@ pub fn update(s: &mut State, a: Action) -> Effect {
 fn update_inner(s: &mut State, a: Action) -> Effect {
     let discard = Some(Overlay::Confirm(Confirm::Discard));
     match a {
+        Action::SubmitTask if s.screen == Screen::Home && s.overlay.is_none() => {
+            let text = s.home_view.input.value();
+            if text.trim().is_empty() {
+                s.home_view.notice = Some("Enter a task first.".into());
+                Effect::None
+            } else if text.contains('\0') {
+                s.home_view.notice = Some("Task contains a NUL byte.".into());
+                Effect::None
+            } else {
+                let text = text.to_owned();
+                s.home_view.input = Default::default();
+                s.home_view.notice = None;
+                s.home_view.focused = false;
+                Effect::SubmitTask(text)
+            }
+        }
         Action::Chain(w) => super::chain::run(s, w),
         Action::ChainPick(_) | Action::ChainConfirm | Action::ChainTo(_) => {
             super::chain::click(s, a)

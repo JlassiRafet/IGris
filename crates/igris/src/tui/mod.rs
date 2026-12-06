@@ -149,7 +149,7 @@ pub fn draw(f: &mut Frame, s: &State, t: &Theme, hits: &mut HitMap) {
         draw_overlay(f, area, o, s, t, hits);
     }
     if s.screen == Screen::Home && s.overlay.is_none() {
-        footer::draw_home_footer(f, a.footer, t, hits);
+        footer::draw_home_footer(f, a.footer, s.home_view.focused, t, hits);
     } else {
         footer::draw_footer(f, a.footer, context(s), t, hits);
     }
@@ -384,6 +384,8 @@ fn route_paste(s: &mut State, text: &mut String) {
         drop(igris_core::secret::Secret::new(std::mem::take(text)));
     } else if let Some(c) = &mut s.chain {
         c.paste(text);
+    } else if s.screen == Screen::Home && s.overlay.is_none() && s.home_view.focused {
+        s.home_view.input.paste_exact(text);
     } else {
         pipeline_screen::paste(s, text);
         tools_screen::paste(s, text);
@@ -404,7 +406,44 @@ fn context(s: &State) -> Context {
     }
 }
 
+fn new_run_id() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = COUNTER
+        .try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |value| value.checked_add(1),
+        )
+        .expect("run ID counter exhausted");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("t{nanos}-{}-{counter}", std::process::id())
+}
+
 fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
+    if s.screen == Screen::Home && s.overlay.is_none() && s.chain.is_none() {
+        if s.home_view.focused {
+            if k.code == event::KeyCode::Char('c')
+                && k.modifiers.contains(event::KeyModifiers::CONTROL)
+            {
+                return Some(Action::Quit);
+            }
+            return match s.home_view.input.handle(k) {
+                input::InputEvent::Commit => Some(Action::SubmitTask),
+                input::InputEvent::Cancel => {
+                    s.home_view.focused = false;
+                    None
+                }
+                _ => None,
+            };
+        }
+        if k.code == event::KeyCode::Char('n') && k.modifiers == event::KeyModifiers::NONE {
+            s.home_view.focused = true;
+            return None;
+        }
+    }
     if s.overlay.is_none()
         && s.chain
             .as_ref()
@@ -468,7 +507,15 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
     detect_worker::spawn_real(tx.clone());
     let log_worker = home::LogWorker::start(igris_core::decide::igris_home(), state.repo.clone());
     let mut selected_log = None;
+    let mut next_task_job = 0x8000_0000u32;
+    let mut last_launch_poll = std::time::Instant::now() - Duration::from_secs(1);
     loop {
+        if last_launch_poll.elapsed() >= Duration::from_millis(300) {
+            state
+                .home_view
+                .refresh_launches(&igris_core::decide::igris_home(), &state.repo);
+            last_launch_poll = std::time::Instant::now();
+        }
         let selected = if state.screen == Screen::Home {
             state.home_view.selected_id().map(str::to_owned)
         } else {
@@ -539,6 +586,40 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
         }
         match action.map(|a| update(&mut state, a)) {
             Some(Effect::Quit) => break,
+            Some(Effect::SubmitTask(task)) => {
+                let result = std::env::current_exe();
+                match result {
+                    Ok(exe) => {
+                        let run_id = new_run_id();
+                        let id = crate::job::JobId(next_task_job);
+                        next_task_job = if next_task_job == u32::MAX - 1 {
+                            0x8000_0000
+                        } else {
+                            next_task_job + 1
+                        };
+                        state.home_view.starting(id, run_id.clone(), task.clone());
+                        jobs.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .spawn_task(
+                                tx.clone(),
+                                id,
+                                crate::job::TaskJob {
+                                    exe,
+                                    task,
+                                    repo: state.repo.clone(),
+                                    run_id,
+                                },
+                                activity.clone(),
+                            );
+                    }
+                    Err(e) => {
+                        state.home_view.notice = Some(format!(
+                            "Could not start task: {}",
+                            crate::clean::strip_escapes(&e.to_string())
+                        ))
+                    }
+                }
+            }
             Some(Effect::Rescan) => detect_worker::spawn_real(tx.clone()),
             Some(Effect::RunAttached(argv)) => {
                 let result = attached::run_attached(argv, mouse);
@@ -1573,5 +1654,81 @@ mod home_slice_tests {
         assert_eq!(s.screen, Screen::Home);
         assert!(s.chain.is_none());
         std::fs::remove_dir_all(tmp_home).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod task_box_tests {
+    use super::*;
+    #[test]
+    fn generated_run_ids_are_distinct_and_valid() {
+        let first = new_run_id();
+        let second = new_run_id();
+        assert_ne!(first, second);
+        assert!(igris_core::orchestrate::valid_id(&first));
+        assert!(igris_core::orchestrate::valid_id(&second));
+    }
+
+    fn key(c: event::KeyCode) -> event::KeyEvent {
+        event::KeyEvent::new(c, event::KeyModifiers::NONE)
+    }
+    #[test]
+    fn task_input_routes_keys_paste_and_validates() {
+        let mut s = State::new((80, 24));
+        s.screen = Screen::Home;
+        event_key(&mut s, key(event::KeyCode::Char('n')));
+        for c in "q123".chars() {
+            assert_eq!(event_key(&mut s, key(event::KeyCode::Char(c))), None);
+        }
+        let mut text = "\n\x1b[31mhello\0".to_owned();
+        route_paste(&mut s, &mut text);
+        assert_eq!(s.home_view.input.value(), "q123\n\x1b[31mhello\0");
+        let action = event_key(&mut s, key(event::KeyCode::Enter)).unwrap();
+        assert_eq!(update(&mut s, action), Effect::None);
+        assert!(s.home_view.notice.as_ref().unwrap().contains("NUL"));
+        event_key(&mut s, key(event::KeyCode::Esc));
+        assert!(!s.home_view.focused);
+    }
+    #[test]
+    fn home_footer_reflects_task_focus_at_minimum_size() {
+        let mut s = State::new((80, 24));
+        s.screen = Screen::Home;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        for focused in [false, true] {
+            s.home_view.focused = focused;
+            let mut hits = HitMap::default();
+            terminal
+                .draw(|f| draw(f, &s, &Theme::detect(&Env::default()), &mut hits))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let row: String = (0..80).map(|x| buf[(x, 23)].symbol()).collect();
+            if focused {
+                assert!(row.contains("Enter start task   Esc leave"), "{row}");
+                assert!(!row.contains("q quit"), "{row}");
+            } else {
+                assert!(
+                    row.contains("n new task") && row.contains("q quit"),
+                    "{row}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn home_task_box_is_visible_and_clickable_at_minimum_size() {
+        let mut s = State::new((80, 24));
+        s.screen = Screen::Home;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|f| draw(f, &s, &Theme::detect(&Env::default()), &mut hits))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..24)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let y = rows.iter().position(|r| r.contains("Submit")).unwrap();
+        let x = rows[y].find("Submit").unwrap();
+        assert_eq!(hits.at(x as u16, y as u16), Some(Action::SubmitTask));
     }
 }

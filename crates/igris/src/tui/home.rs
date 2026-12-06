@@ -11,11 +11,23 @@ use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HomeUi {
+    pub(super) input: super::input::Input,
+    pub(super) focused: bool,
+    pub(super) notice: Option<String>,
+    launches: Vec<Launch>,
     reports: Vec<Report>,
     selected: usize,
     error: Option<String>,
     skipped: usize,
     log: Option<LogView>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Launch {
+    job: crate::job::JobId,
+    id: String,
+    task: String,
+    failed: bool,
 }
 
 fn normalized(path: &Path) -> PathBuf {
@@ -46,6 +58,13 @@ fn clean(text: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn task_preview(text: &str) -> String {
+    crate::clean::strip_escapes(text)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 fn clean_command(text: &str) -> String {
@@ -128,6 +147,64 @@ impl HomeUi {
         ui
     }
 
+    pub fn starting(&mut self, job: crate::job::JobId, id: String, task: String) {
+        self.launches.insert(
+            0,
+            Launch {
+                job,
+                id,
+                task,
+                failed: false,
+            },
+        );
+    }
+
+    pub fn finish_job(&mut self, job: crate::job::JobId, end: &crate::job::JobEnd) -> bool {
+        if let Some(launch) = self.launches.iter_mut().find(|l| l.job == job) {
+            launch.failed = true;
+            if let Some(line) = end.tail.iter().rev().find(|line| !line.trim().is_empty()) {
+                let json = serde_json::from_str::<serde_json::Value>(line).ok();
+                let reason = json
+                    .as_ref()
+                    .and_then(|value| value.get("error"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_else(|| line.trim().strip_prefix("igris: ").unwrap_or(line.trim()));
+                self.notice = Some(format!("Start error: {}", clean(reason)));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn refresh_launches(&mut self, home: &Path, repo: &Path) {
+        self.launches.retain(|launch| {
+            if let Ok(report) = load_report(home, &launch.id)
+                && report.id == launch.id
+                && normalized(&report.repo) == normalized(repo)
+            {
+                if !self.reports.iter().any(|r| r.id == report.id) {
+                    self.reports.insert(0, report);
+                }
+                return false;
+            }
+            true
+        });
+    }
+
+    pub fn reload(&mut self, home: &Path, repo: &Path) {
+        let launches = std::mem::take(&mut self.launches);
+        let input = std::mem::take(&mut self.input);
+        let focused = self.focused;
+        let notice = self.notice.take();
+        *self = Self::load(home, repo);
+        self.launches = launches;
+        self.input = input;
+        self.focused = focused;
+        self.notice = notice;
+        self.refresh_launches(home, repo);
+    }
+
     pub fn selected_id(&self) -> Option<&str> {
         self.reports.get(self.selected).map(|r| r.id.as_str())
     }
@@ -167,6 +244,56 @@ impl HomeUi {
 pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, clickable: bool) {
     let ui = &s.home_view;
     let mut area = area;
+    if area.height >= 2 {
+        let input_y = area.bottom() - 1;
+        let button_width = 10.min(area.width);
+        let input_area = Rect::new(area.x, input_y, area.width.saturating_sub(button_width), 1);
+        let button = Rect::new(input_area.right(), input_y, button_width, 1);
+        let preview = task_preview(ui.input.value());
+        let label = if ui.focused { "Task > " } else { "n: Task > " };
+        f.render_widget(
+            Paragraph::new(widgets::fit(
+                t,
+                &format!("{label}{preview}"),
+                input_area.width as usize,
+            )),
+            input_area,
+        );
+        f.render_widget(Paragraph::new("[ Submit ]"), button);
+        if clickable {
+            hits.add(button, Action::SubmitTask);
+        }
+        area.height -= 1;
+        if let Some(notice) = &ui.notice {
+            let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            f.render_widget(
+                Paragraph::new(widgets::fit(t, notice, row.width as usize)),
+                row,
+            );
+            area.height -= 1;
+        }
+    }
+    for launch in &ui.launches {
+        if area.height == 0 {
+            break;
+        }
+        let row = Rect::new(area.x, area.y, area.width, 1);
+        let state = if launch.failed {
+            "Start error: child exited before report"
+        } else {
+            "Starting"
+        };
+        f.render_widget(
+            Paragraph::new(widgets::fit(
+                t,
+                &format!("{state} | {} | {}", task_preview(&launch.task), launch.id),
+                row.width as usize,
+            )),
+            row,
+        );
+        area.y += 1;
+        area.height -= 1;
+    }
     if ui.skipped > 0 && area.height > 0 {
         f.render_widget(
             Paragraph::new(format!("{} task file(s) could not be read", ui.skipped))
@@ -677,6 +804,71 @@ mod tests {
             "reason": "bad\n\u{1b}[31mreason\u{1b}[0m; on screen: secret", "next": "try\nagain",
             "builder_started": false, "reviewer_started": false, "pending": null, "review_tag": null
         })).unwrap()
+    }
+
+    #[test]
+    fn start_errors_show_clean_child_messages() {
+        for (tail, expected) in [
+            (
+                vec![r#"{"error":"bad\n\u001b[31mconfig\u001b[0m"}"#, ""],
+                "Start error: bad config",
+            ),
+            (
+                vec!["older", "igris: bad\tconfig", "  "],
+                "Start error: bad config",
+            ),
+        ] {
+            let mut ui = HomeUi::default();
+            let id = crate::job::JobId(1);
+            ui.starting(id, "id".into(), "task".into());
+            ui.finish_job(
+                id,
+                &crate::job::JobEnd {
+                    code: Some(1),
+                    tail: tail.into_iter().map(str::to_owned).collect(),
+                    timed_out: false,
+                    started: true,
+                },
+            );
+            assert_eq!(ui.notice.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn launches_are_reconciled_by_id_and_failed_starts_remain_visible() {
+        let root = std::env::temp_dir().join(format!("igris-launches-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        let mut ui = HomeUi::default();
+        ui.starting(
+            crate::job::JobId(0x8000_0000),
+            "first".into(),
+            "same".into(),
+        );
+        ui.starting(
+            crate::job::JobId(0x8000_0001),
+            "second".into(),
+            "same".into(),
+        );
+        std::fs::write(
+            root.join("tasks/first.json"),
+            serde_json::to_vec(&fixture("first", &root)).unwrap(),
+        )
+        .unwrap();
+        ui.refresh_launches(&root, &root);
+        assert_eq!(ui.reports[0].id, "first");
+        assert_eq!(ui.launches.len(), 1);
+        assert_eq!(ui.launches[0].id, "second");
+        assert!(ui.finish_job(
+            crate::job::JobId(0x8000_0001),
+            &crate::job::JobEnd {
+                code: Some(1),
+                tail: vec!["refused".into()],
+                timed_out: false,
+                started: true
+            }
+        ));
+        assert!(ui.launches[0].failed);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

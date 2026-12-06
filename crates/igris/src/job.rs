@@ -50,8 +50,7 @@ pub(crate) fn task_args(
         format!("--task={task}").into(),
         "--repo".into(),
         repo.into(),
-        "--run-id".into(),
-        run_id.into(),
+        format!("--run-id={run_id}").into(),
     ]
 }
 
@@ -530,8 +529,7 @@ mod tests {
                     format!("--task={task}").as_bytes(),
                     b"--repo",
                     dir.as_os_str().as_encoded_bytes(),
-                    b"--run-id",
-                    b"run-1",
+                    b"--run-id=run-1",
                     b""
                 ]
             );
