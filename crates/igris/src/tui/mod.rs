@@ -725,24 +725,18 @@ fn resolve_repo(repo: &std::path::Path) -> PathBuf {
 mod tests {
     #[cfg(unix)]
     fn task_shutdown_fixture(dir: &std::path::Path, mode: &str) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let exe = dir.join("fake-task");
-        std::fs::write(
-            &exe,
-            format!(
-                "#!/bin/sh\necho $$ > '{0}/pid'\nsleep 300 &\necho $! > '{0}/grandchild'\nwait\n",
-                dir.display()
-            ),
-        )?;
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
+        let script = format!(
+            "#!/bin/sh\necho $$ > '{0}/pid'\nsleep 300 &\necho $! > '{0}/grandchild'\nwait\n",
+            dir.display()
+        );
         let jobs = Arc::new(Mutex::new(crate::job::JobSet::default()));
         let _guard = JobGuard(jobs.clone());
         if mode == "hup" {
             watch_signals(&jobs)?;
         }
-        let (tx, _rx) = std::sync::mpsc::channel();
-        jobs.lock().unwrap().spawn_task(
-            tx,
+        let _rx = crate::job::spawn_test_script(
+            &mut jobs.lock().unwrap(),
             crate::job::JobId(42),
             crate::job::TaskJob {
                 exe,
@@ -750,6 +744,7 @@ mod tests {
                 repo: dir.into(),
                 run_id: "id".into(),
             },
+            &script,
             Arc::new(Mutex::new(crate::activity::Activity::default())),
         );
         for _ in 0..300 {

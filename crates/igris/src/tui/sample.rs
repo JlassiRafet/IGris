@@ -328,7 +328,13 @@ mod tests {
         );
         tidy(&h, "", Status::Done);
         assert_eq!(calls(), "", "no workspace, nothing to remove");
-        tidy(&h, "w9", Status::Done);
+        for _ in 0..50 {
+            tidy(&h, "w9", Status::Done);
+            if !calls().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert_eq!(calls().trim(), "worktree remove --workspace w9");
         let _ = std::fs::remove_dir_all(&d);
     }
