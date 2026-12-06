@@ -466,7 +466,21 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
     let activity = Arc::new(Mutex::new(crate::activity::Activity::default()));
     state.detecting = true;
     detect_worker::spawn_real(tx.clone());
+    let log_worker = home::LogWorker::start(igris_core::decide::igris_home(), state.repo.clone());
+    let mut selected_log = None;
     loop {
+        let selected = if state.screen == Screen::Home {
+            state.home_view.selected_id().map(str::to_owned)
+        } else {
+            None
+        };
+        if selected != selected_log {
+            log_worker.select(selected.clone());
+            selected_log = selected;
+        }
+        while let Some(view) = log_worker.receive() {
+            state.home_view.apply_log(view);
+        }
         while let Ok(m) = rx.try_recv() {
             state.apply(m);
         }

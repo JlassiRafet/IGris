@@ -141,7 +141,7 @@ pub fn seconds(home: &Path, id: &str) -> Option<u64> {
 
     const MAX_TIMING_BYTES: u64 = 1024 * 1024;
     // Check the opened handle, not the path: a file swapped in after a path check would escape it.
-    let file = open_regular(&path(home, id))?;
+    let file = open_regular(&path(home, id)).ok()?;
     if file.metadata().ok()?.len() > MAX_TIMING_BYTES {
         return None;
     }
@@ -164,13 +164,20 @@ pub fn seconds(home: &Path, id: &str) -> Option<u64> {
 
 /// Open a regular file for reading, or `None` for anything else (a directory, a FIFO, a device).
 /// On Unix the open does not block, so a FIFO put in the event file's place cannot stall a caller.
-fn open_regular(path: &Path) -> Option<std::fs::File> {
+pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = options.open(path).ok()?;
-    file.metadata().ok()?.is_file().then_some(file)
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ))
+    }
 }
 
 /// The event lines of a run, or `None` when it has none (a run from a build before events).
@@ -230,7 +237,7 @@ mod tests {
         );
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send((open_regular(&fifo).is_none(), open_regular(&home).is_none()));
+            let _ = tx.send((open_regular(&fifo).is_err(), open_regular(&home).is_err()));
         });
         // Before the fix this open waits for a writer forever, so the answer never comes.
         let answer = rx.recv_timeout(std::time::Duration::from_secs(5));
