@@ -90,6 +90,8 @@ pub struct Report {
     pub worktree: PathBuf,
     pub panes: Panes,
     pub files_changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risky_paths: Vec<String>,
     pub checks: CheckResult,
     pub verdict: Option<String>,
     pub findings: String,
@@ -627,6 +629,7 @@ impl Orchestrator<'_> {
             worktree: PathBuf::new(),
             panes: Panes::default(),
             files_changed: vec![],
+            risky_paths: vec![],
             checks: CheckResult::default(),
             verdict: None,
             findings: String::new(),
@@ -1721,6 +1724,7 @@ impl Orchestrator<'_> {
             // The work is finished and checked, but the owner never said yes to a risky change:
             // the yes is the merge flag.
             let files = decide::risky_files(self.cfg, &r.files_changed);
+            r.risky_paths = files.clone();
             r.status = Status::NeedsApproval;
             r.reason = if files.is_empty() {
                 self.risk_reason(&r.task, &r.files_changed, r.judged.as_ref())
