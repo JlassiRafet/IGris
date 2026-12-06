@@ -60,6 +60,8 @@ struct Slot {
     /// Cancellation also prevents a queued job from starting.
     cancelled: AtomicBool,
     done: AtomicBool,
+    started: AtomicBool,
+    task: bool,
 }
 
 /// The running jobs. Dropping the set kills them all, so no path out of the app leaves one behind.
@@ -150,7 +152,10 @@ impl JobSet {
             run_id,
         } = job;
         self.slots.retain(|(_, s)| !s.done.load(Ordering::SeqCst));
-        let slot = Arc::new(Slot::default());
+        let slot = Arc::new(Slot {
+            task: true,
+            ..Slot::default()
+        });
         self.slots.push((id, slot.clone()));
         std::thread::spawn(move || {
             let started = Instant::now();
@@ -181,20 +186,32 @@ impl JobSet {
     }
 
     /// Kill every running job and what it started; jobs that have not started yet never will.
-    pub fn kill_all(&mut self) {
+    pub fn kill_all(&mut self) -> bool {
+        let mut stopped_task = false;
         for (_, slot) in &self.slots {
             slot.cancelled.store(true, Ordering::SeqCst);
             let mut child = slot.child.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(c) = child.as_mut() {
-                kill_tree(c);
+                if !matches!(c.try_wait(), Ok(Some(_))) {
+                    kill_tree(c);
+                    if slot.task {
+                        stopped_task |= c.wait().is_ok();
+                    }
+                }
+            } else if slot.task
+                && !slot.started.load(Ordering::SeqCst)
+                && !slot.done.load(Ordering::SeqCst)
+            {
+                stopped_task = true;
             }
         }
+        stopped_task
     }
 }
 
 impl Drop for JobSet {
     fn drop(&mut self) {
-        self.kill_all();
+        let _ = self.kill_all();
     }
 }
 
@@ -205,6 +222,48 @@ fn failed_to_start(what: String) -> JobEnd {
         timed_out: false,
         started: false,
     }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn spawn_test_script(
+    jobs: &mut JobSet,
+    id: JobId,
+    job: TaskJob,
+    script: &str,
+    log: Arc<Mutex<Activity>>,
+) -> mpsc::Receiver<Msg> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(&job.exe, script).unwrap();
+    std::fs::set_permissions(&job.exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for attempt in 0..50 {
+        let (tx, rx) = mpsc::channel();
+        jobs.spawn_task(
+            tx,
+            id,
+            TaskJob {
+                exe: job.exe.clone(),
+                task: job.task.clone(),
+                repo: job.repo.clone(),
+                run_id: job.run_id.clone(),
+            },
+            log.clone(),
+        );
+        let slot = jobs.slots.last().unwrap().1.clone();
+        while !slot.started.load(Ordering::SeqCst) && !slot.done.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if slot.started.load(Ordering::SeqCst) {
+            return rx;
+        }
+        let result = rx.recv().unwrap();
+        match result {
+            Msg::Job(_, end) if end.tail.join(" ").contains("Text file busy") && attempt < 49 => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => panic!("task script failed to start: {other:?}"),
+        }
+    }
+    unreachable!()
 }
 
 fn run(
@@ -243,6 +302,7 @@ fn run(
         };
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         *held = Some(child);
+        slot.started.store(true, Ordering::SeqCst);
         pipes
     };
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
@@ -377,6 +437,7 @@ fn kill_tree(child: &mut Child) {
     }
     #[cfg(windows)]
     {
+        // taskkill /T is best effort; detached descendants or a missing taskkill can escape it.
         let _ = Command::new("taskkill")
             .args(["/PID", &child.id().to_string(), "/T", "/F"])
             .stdout(Stdio::null())
@@ -390,6 +451,33 @@ fn kill_tree(child: &mut Child) {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[cfg(unix)]
+    #[test]
+    fn task_script_retries_a_busy_executable() {
+        let dir = igris_core::testdir::make("task-script-busy");
+        let exe = dir.join("fake");
+        let file = std::fs::File::create(&exe).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(file);
+        });
+        let mut jobs = JobSet::default();
+        let rx = spawn_test_script(
+            &mut jobs,
+            JobId(7),
+            TaskJob {
+                exe,
+                task: "task".into(),
+                repo: dir,
+                run_id: "id".into(),
+            },
+            "#!/bin/sh\nexit 0\n",
+            Arc::new(Mutex::new(Activity::default())),
+        );
+        assert_eq!(finished(&rx).code, Some(0));
+        release.join().unwrap();
+    }
 
     // The commands below need `sh`, so they and their tests are Unix-only.
     #[cfg(unix)]
@@ -491,25 +579,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn task_arguments_are_exact_and_nul_is_rejected() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = igris_core::testdir::make("task-argv");
         let exe = dir.join("fake");
         let output = dir.join("args");
-        std::fs::write(
-            &exe,
-            format!(
-                "#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}'\n",
-                output.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}'\n",
+            output.display()
+        );
         for task in ["; rm -rf x", "$(x)", "first\nsecond", "a\x1b[31mb"] {
-            let (tx, rx) = mpsc::channel();
             let log = Arc::new(Mutex::new(Activity::default()));
             let mut jobs = JobSet::default();
-            jobs.spawn_task(
-                tx,
+            let rx = spawn_test_script(
+                &mut jobs,
                 JobId(7),
                 TaskJob {
                     exe: exe.clone(),
@@ -517,6 +598,7 @@ mod tests {
                     repo: dir.clone(),
                     run_id: "run-1".into(),
                 },
+                &script,
                 log.clone(),
             );
             assert_eq!(finished(&rx).code, Some(0));

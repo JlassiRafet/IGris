@@ -318,8 +318,8 @@ fn draw_overlay(f: &mut Frame, area: Rect, o: &Overlay, s: &State, t: &Theme, hi
 }
 
 /// Stop every background command and what it started (the one place the loop's exits share).
-pub fn shutdown(jobs: &mut crate::job::JobSet) {
-    jobs.kill_all();
+pub fn shutdown(jobs: &mut crate::job::JobSet) -> bool {
+    jobs.kill_all()
 }
 
 /// Dropped on every way out of `run` (including an error return), it stops the background commands.
@@ -335,7 +335,8 @@ impl Drop for JobGuard {
 /// `JobGuard` stops the jobs. SIGHUP (the terminal went away) cannot wait for the loop: reading from
 /// a dead terminal can spin inside the event reader, where the loop would never see a flag. A watcher
 /// thread stops the jobs (each runs in its own process group, which a hangup does not reach) and
-/// ends the process. Windows has no SIGTERM or SIGHUP; Ctrl-C arrives as a key event there.
+/// ends the process. SIGHUP cleanup is best effort if the job lock remains held; uncatchable
+/// termination cannot clean up. Windows has no SIGTERM or SIGHUP; Ctrl-C arrives as a key event.
 fn watch_signals(jobs: &Arc<Mutex<crate::job::JobSet>>) -> std::io::Result<Arc<AtomicBool>> {
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
@@ -681,8 +682,10 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
         chain::plan(&mut state);
     }
     drop(terminal);
+    let stopped_task = shutdown(&mut jobs.lock().unwrap_or_else(PoisonError::into_inner));
     drop(_jobs_guard);
     drop(_guard);
+    write_task_interruption(stopped_task, &mut std::io::stdout())?;
     write_store_interruption(&state, &mut std::io::stdout())?;
     Ok(())
 }
@@ -702,6 +705,16 @@ fn write_store_interruption(state: &State, out: &mut impl std::io::Write) -> std
     Ok(())
 }
 
+fn write_task_interruption(stopped: bool, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    if stopped {
+        writeln!(
+            out,
+            "The task was stopped; any saved report is kept. Herdr's panes may still run; see igris status and igris continue."
+        )?;
+    }
+    Ok(())
+}
+
 /// The repository the app works on: the top of the git work tree the folder is in, so the config
 /// it writes is the one `igris run` and `igris doctor` read. Outside a repository, the folder as given.
 fn resolve_repo(repo: &std::path::Path) -> PathBuf {
@@ -710,6 +723,119 @@ fn resolve_repo(repo: &std::path::Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    fn task_shutdown_fixture(dir: &std::path::Path, mode: &str) -> std::io::Result<()> {
+        let exe = dir.join("fake-task");
+        let script = format!(
+            "#!/bin/sh\necho $$ > '{0}/pid'\nsleep 300 &\necho $! > '{0}/grandchild'\nwait\n",
+            dir.display()
+        );
+        let jobs = Arc::new(Mutex::new(crate::job::JobSet::default()));
+        let _guard = JobGuard(jobs.clone());
+        if mode == "hup" {
+            watch_signals(&jobs)?;
+        }
+        let _rx = crate::job::spawn_test_script(
+            &mut jobs.lock().unwrap(),
+            crate::job::JobId(42),
+            crate::job::TaskJob {
+                exe,
+                task: "task".into(),
+                repo: dir.into(),
+                run_id: "id".into(),
+            },
+            &script,
+            Arc::new(Mutex::new(crate::activity::Activity::default())),
+        );
+        for _ in 0..300 {
+            if dir.join("grandchild").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dir.join("grandchild").exists());
+        if mode == "hup" {
+            std::process::Command::new("kill")
+                .args(["-HUP", &std::process::id().to_string()])
+                .status()?;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        if mode == "error" {
+            return Err(std::io::Error::other("terminal error"));
+        }
+        assert!(
+            shutdown(&mut jobs.lock().unwrap()),
+            "quit must report the stopped task"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_task_shutdown_paths_reap_the_child_and_keep_the_report() {
+        if let Ok(dir) = std::env::var("IGRIS_TEST_HUP_DIR") {
+            task_shutdown_fixture(std::path::Path::new(&dir), "hup").unwrap();
+            return;
+        }
+        for mode in ["quit", "error", "hup"] {
+            let dir = igris_core::testdir::make(&format!("task-shutdown-{mode}"));
+            let report = dir.join("report.json");
+            std::fs::write(&report, "saved report").unwrap();
+            if mode == "hup" {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tui::tests::home_task_shutdown_paths_reap_the_child_and_keep_the_report",
+                        "--nocapture",
+                    ])
+                    .env("IGRIS_TEST_HUP_DIR", &dir)
+                    .status()
+                    .unwrap();
+                assert_eq!(status.code(), Some(129));
+            } else {
+                let result = task_shutdown_fixture(&dir, mode);
+                assert_eq!(result.is_err(), mode == "error");
+            }
+            let pid = std::fs::read_to_string(dir.join("pid")).unwrap();
+            let grandchild = std::fs::read_to_string(dir.join("grandchild")).unwrap();
+            assert!(
+                !std::process::Command::new("kill")
+                    .args(["-0", pid.trim()])
+                    .status()
+                    .unwrap()
+                    .success(),
+                "{mode}: child not reaped"
+            );
+            for _ in 0..100 {
+                let stat = std::process::Command::new("ps")
+                    .args(["-o", "stat=", "-p", grandchild.trim()])
+                    .output()
+                    .unwrap();
+                if !stat.status.success()
+                    || String::from_utf8_lossy(&stat.stdout)
+                        .trim()
+                        .starts_with('Z')
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let stat = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", grandchild.trim()])
+                .output()
+                .unwrap();
+            assert!(
+                !stat.status.success()
+                    || String::from_utf8_lossy(&stat.stdout)
+                        .trim()
+                        .starts_with('Z'),
+                "{mode}: grandchild alive"
+            );
+            assert_eq!(std::fs::read_to_string(report).unwrap(), "saved report");
+        }
+    }
     #[test]
     fn quitting_with_a_pending_store_prints_an_unknown_result_notice() {
         use super::connect::{Connect, Step};
@@ -729,6 +855,18 @@ mod tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn quitting_with_a_running_home_task_explains_what_was_kept() {
+        let mut output = Vec::new();
+        write_task_interruption(false, &mut output).unwrap();
+        assert!(output.is_empty());
+        write_task_interruption(true, &mut output).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "The task was stopped; any saved report is kept. Herdr's panes may still run; see igris status and igris continue.\n"
+        );
+    }
 
     #[test]
     fn the_copy_toast_puts_the_next_step_before_the_command() {
