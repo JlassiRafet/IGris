@@ -6,6 +6,7 @@ use crate::clean::last_lines;
 use crate::tui::detect_worker::Msg;
 use igris_core::secret::Secret;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -28,6 +29,30 @@ pub struct JobEnd {
     pub timed_out: bool,
     /// False when the program could not be started at all.
     pub started: bool,
+}
+
+/// Arguments owned by a pipeline job, supplied by its parent.
+#[allow(dead_code)]
+pub struct TaskJob {
+    pub exe: PathBuf,
+    pub task: String,
+    pub repo: PathBuf,
+    pub run_id: String,
+}
+
+pub(crate) fn task_args(
+    task: &str,
+    repo: &std::path::Path,
+    run_id: &str,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        "run".into(),
+        format!("--task={task}").into(),
+        "--repo".into(),
+        repo.into(),
+        "--run-id".into(),
+        run_id.into(),
+    ]
 }
 
 #[derive(Default)]
@@ -85,13 +110,62 @@ impl JobSet {
         self.slots.push((id, slot.clone()));
         std::thread::spawn(move || {
             let started = Instant::now();
-            let end = run(argv, timeout, &slot, key, |timed_out| {
+            let Some((program, args)) = argv.split_first() else {
+                let _ = tx.send(Msg::Job(
+                    id,
+                    failed_to_start("could not start: no command".into()),
+                ));
+                slot.done.store(true, Ordering::SeqCst);
+                return;
+            };
+            let mut cmd = Command::new(igris_core::platform::program_here(program));
+            cmd.args(args);
+            let end = run(cmd, Some(timeout), &slot, key, |timed_out| {
                 let _ = tx.send(Msg::StoreWaiting(timed_out));
             });
             slot.done.store(true, Ordering::SeqCst);
             if let Ok(mut log) = log.lock() {
                 log.push(Entry {
                     argv: argv.iter().map(|a| (*a).to_string()).collect(),
+                    code: end.code,
+                    secs: started.elapsed().as_secs_f32(),
+                });
+            }
+            let _ = tx.send(Msg::Job(id, end));
+        });
+    }
+
+    /// Start one pipeline task using an explicit executable and owned arguments.
+    #[allow(dead_code)] // Consumed by the Home integration in the next slice.
+    pub fn spawn_task(
+        &mut self,
+        tx: Sender<Msg>,
+        id: JobId,
+        job: TaskJob,
+        log: Arc<Mutex<Activity>>,
+    ) {
+        let TaskJob {
+            exe,
+            task,
+            repo,
+            run_id,
+        } = job;
+        self.slots.retain(|(_, s)| !s.done.load(Ordering::SeqCst));
+        let slot = Arc::new(Slot::default());
+        self.slots.push((id, slot.clone()));
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let end = if task.contains('\0') {
+                failed_to_start("task contains a NUL byte".into())
+            } else {
+                let mut cmd = Command::new(exe);
+                cmd.args(task_args(&task, &repo, &run_id));
+                run(cmd, None, &slot, None, |_| {})
+            };
+            slot.done.store(true, Ordering::SeqCst);
+            if let Ok(mut log) = log.lock() {
+                log.push(Entry {
+                    argv: vec!["igris".into(), "run".into()],
                     code: end.code,
                     secs: started.elapsed().as_secs_f32(),
                 });
@@ -135,18 +209,14 @@ fn failed_to_start(what: String) -> JobEnd {
 }
 
 fn run(
-    argv: &'static [&'static str],
-    timeout: Duration,
+    mut cmd: Command,
+    timeout: Option<Duration>,
     slot: &Slot,
     key: Option<Secret>,
     waiting: impl FnOnce(bool),
 ) -> JobEnd {
     let is_store = key.is_some();
-    let Some((program, args)) = argv.split_first() else {
-        return failed_to_start("could not start: no command".to_string());
-    };
-    let mut cmd = Command::new(igris_core::platform::program_here(program));
-    cmd.args(args);
+    let program = cmd.get_program().to_string_lossy().into_owned();
     if key.is_some() {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -176,7 +246,7 @@ fn run(
         *held = Some(child);
         pipes
     };
-    let deadline = Instant::now() + timeout;
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
     if let (Some(mut stdin), Some(key)) = (stdin, key) {
         // A large paste can fill the pipe if the child never reads. Keep supervising while the
         // writer waits. Killing the reader closes the pipe and the writer drops the key.
@@ -207,7 +277,7 @@ fn run(
                 *held = None;
                 break (status.code(), false);
             }
-            let timed_out = Instant::now() >= deadline;
+            let timed_out = deadline.is_some_and(|deadline| Instant::now() >= deadline);
             if slot.cancelled.load(Ordering::SeqCst) || timed_out || status.is_err() {
                 kill_tree(child);
                 if is_store {
@@ -417,6 +487,71 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             !alive(pid)
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_arguments_are_exact_and_nul_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = igris_core::testdir::make("task-argv");
+        let exe = dir.join("fake");
+        let output = dir.join("args");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}'\n",
+                output.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for task in ["; rm -rf x", "$(x)", "first\nsecond", "a\x1b[31mb"] {
+            let (tx, rx) = mpsc::channel();
+            let log = Arc::new(Mutex::new(Activity::default()));
+            let mut jobs = JobSet::default();
+            jobs.spawn_task(
+                tx,
+                JobId(7),
+                TaskJob {
+                    exe: exe.clone(),
+                    task: task.into(),
+                    repo: dir.clone(),
+                    run_id: "run-1".into(),
+                },
+                log.clone(),
+            );
+            assert_eq!(finished(&rx).code, Some(0));
+            let bytes = std::fs::read(&output).unwrap();
+            let args: Vec<_> = bytes.split(|b| *b == 0).collect();
+            assert_eq!(
+                args,
+                [
+                    b"run".as_slice(),
+                    format!("--task={task}").as_bytes(),
+                    b"--repo",
+                    dir.as_os_str().as_encoded_bytes(),
+                    b"--run-id",
+                    b"run-1",
+                    b""
+                ]
+            );
+            assert!(!format!("{:?}", log.lock().unwrap().entries()).contains(task));
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut jobs = JobSet::default();
+        jobs.spawn_task(
+            tx,
+            JobId(7),
+            TaskJob {
+                exe,
+                task: "bad\0text".into(),
+                repo: dir,
+                run_id: "id".into(),
+            },
+            Arc::new(Mutex::new(Activity::default())),
+        );
+        let end = finished(&rx);
+        assert!(!end.started && end.tail.join(" ").contains("NUL"));
     }
 
     #[cfg(unix)]

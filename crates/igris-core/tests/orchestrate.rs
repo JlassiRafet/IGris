@@ -121,6 +121,30 @@ impl World {
 const APPROVE: &str = "The change looks right.\n@TAG@: APPROVE\n";
 
 #[test]
+fn supplied_run_id_is_used_and_existing_or_invalid_ids_are_refused() {
+    let w = world(false);
+    let c = cfg();
+    let o = w.orch(&c);
+    for id in ["", "../escape", "a.b", "é"] {
+        assert!(
+            o.run_with_id(&w.repo, "run the db migration", false, Some(id))
+                .is_err()
+        );
+    }
+    let report = o
+        .run_with_id(&w.repo, "run the db migration", false, Some("parent_123-X"))
+        .unwrap();
+    assert_eq!(report.id, "parent_123-X");
+    let path = w.home.join("tasks/parent_123-X.json");
+    let before = fs::read(&path).unwrap();
+    assert!(
+        o.run_with_id(&w.repo, "run the db migration", false, Some("parent_123-X"))
+            .is_err()
+    );
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
 fn happy_path_is_done_and_approved() {
     let w = world(true);
     w.fake.queue_raw_ok("agent-read", APPROVE);

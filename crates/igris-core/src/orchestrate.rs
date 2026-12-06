@@ -410,13 +410,16 @@ pub fn save_report(home: &Path, r: &Report) -> Result<(), OrchError> {
     Ok(())
 }
 
-/// Ids are checked so a crafted id cannot leave the tasks folder.
-pub fn load_report(home: &Path, id: &str) -> Result<Report, OrchError> {
-    let ok = !id.is_empty()
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
         && id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    let text = if ok {
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Ids are checked so a crafted id cannot leave the tasks folder.
+pub fn load_report(home: &Path, id: &str) -> Result<Report, OrchError> {
+    let text = if valid_id(id) {
         crate::events::open_regular(&task_path(home, id))
             .and_then(|mut file| {
                 let mut text = String::new();
@@ -566,13 +569,39 @@ impl Orchestrator<'_> {
     }
 
     pub fn run(&self, repo: &Path, task: &str, approved: bool) -> Result<Report, OrchError> {
-        let id = format!(
-            "t{}-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-            hex4()
-        );
+        self.run_with_id(repo, task, approved, None)
+    }
+
+    pub fn run_with_id(
+        &self,
+        repo: &Path,
+        task: &str,
+        approved: bool,
+        run_id: Option<&str>,
+    ) -> Result<Report, OrchError> {
+        if let Some(id) = run_id {
+            if !valid_id(id) {
+                return Err(OrchError::Invalid("invalid run id".into()));
+            }
+            match std::fs::symlink_metadata(task_path(&self.home, id)) {
+                Ok(_) => {
+                    return Err(OrchError::Invalid(format!(
+                        "report for run id '{id}' already exists"
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let id = run_id.map(str::to_owned).unwrap_or_else(|| {
+            format!(
+                "t{}-{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+                hex4()
+            )
+        });
         let judged = self.judged(task)?;
         let decisions = self.decisions_for(task, &[], judged.as_ref());
         for d in &decisions {
