@@ -359,6 +359,44 @@ fn edit_report(e: &Env, id: &str, f: impl FnOnce(&mut Value)) {
 }
 
 #[test]
+fn merge_requires_the_exact_expected_commit() {
+    let e = env();
+    e.fake.on("worktree-remove", "worktree-remove.json");
+    let id = finished_task(&e);
+    edit_report(&e, &id, |r| r["status"] = json!("needs_approval"));
+    let wt = e.repo.parent().unwrap().join("wt");
+    let head = git(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+    for expected in ["-wrong-commit".to_string(), head[..8].to_string()] {
+        let arg = format!("--expect-commit={expected}");
+        let o = e.igris(&["merge", &id, "--approved", &arg]);
+        assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+        let v = json_of(&o);
+        let error = v["error"].as_str().unwrap();
+        assert!(
+            error.contains(&expected[..expected.len().min(8)]) && error.contains(&head[..8]),
+            "{error}"
+        );
+        assert!(!e.repo.join("a.txt").exists());
+    }
+    git(
+        &e.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    let arg = format!("--expect-commit={head}");
+    let o = e.igris(&["merge", &id, "--approved", &arg]);
+    assert_eq!(o.status.code(), Some(0), "{} {}", json_of(&o), stderr(&o));
+    assert!(e.repo.join("a.txt").exists());
+}
+
+#[test]
+fn expected_commit_is_hidden_from_merge_help() {
+    let e = env();
+    let o = e.raw(&["merge", "--help"], &[]);
+    assert!(o.status.success());
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("--expect-commit"));
+}
+
+#[test]
 fn merge_refuses_a_commit_other_than_the_one_that_was_reviewed() {
     let e = env();
     let id = finished_task(&e);

@@ -38,6 +38,78 @@ pub enum OrchError {
     Judge(#[from] JudgeError),
 }
 
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+    use std::fs;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        crate::git::run(dir, args).unwrap()
+    }
+
+    fn finish_with_reviewed_sha(unreadable: bool) -> Report {
+        let root = crate::testdir::make("finish-reviewed");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "test"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("README"), "base").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        let base = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        fs::create_dir_all(repo.join("db/migrations")).unwrap();
+        fs::write(repo.join("db/migrations/reviewed.sql"), "reviewed").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "reviewed"]);
+        let reviewed = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        fs::write(repo.join("db/migrations/later.sql"), "later").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "later"]);
+
+        let cfg = Config::default();
+        let orch = Orchestrator {
+            herdr: Herdr {
+                bin: "herdr".into(),
+                machine: None,
+            },
+            cfg: &cfg,
+            home: root.join("home"),
+            config_path: None,
+            judge: None,
+        };
+        let mut report = orch.run(&repo, "run the db migration", false).unwrap();
+        report.task = "speed up the user list".into();
+        report.worktree = repo;
+        report.base = base;
+        report.reviewed_sha = Some(if unreadable {
+            "invalid-commit".into()
+        } else {
+            reviewed
+        });
+        orch.finish(&mut report).unwrap();
+        report
+    }
+
+    #[test]
+    fn risky_paths_describe_reviewed_commit_when_head_moves() {
+        let report = finish_with_reviewed_sha(false);
+        assert_eq!(report.risky_paths, ["db/migrations/reviewed.sql"]);
+        assert_eq!(
+            report.files_changed,
+            ["db/migrations/later.sql", "db/migrations/reviewed.sql"]
+        );
+        assert!(report.reason.contains("db/migrations/later.sql"));
+    }
+
+    #[test]
+    fn risky_paths_are_empty_when_reviewed_commit_cannot_be_read() {
+        let report = finish_with_reviewed_sha(true);
+        assert!(report.risky_paths.is_empty());
+        assert!(report.reason.contains("db/migrations/later.sql"));
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -90,6 +162,8 @@ pub struct Report {
     pub worktree: PathBuf,
     pub panes: Panes,
     pub files_changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risky_paths: Vec<String>,
     pub checks: CheckResult,
     pub verdict: Option<String>,
     pub findings: String,
@@ -627,6 +701,7 @@ impl Orchestrator<'_> {
             worktree: PathBuf::new(),
             panes: Panes::default(),
             files_changed: vec![],
+            risky_paths: vec![],
             checks: CheckResult::default(),
             verdict: None,
             findings: String::new(),
@@ -1721,6 +1796,14 @@ impl Orchestrator<'_> {
             // The work is finished and checked, but the owner never said yes to a risky change:
             // the yes is the merge flag.
             let files = decide::risky_files(self.cfg, &r.files_changed);
+            r.risky_paths = r
+                .head_sha
+                .as_deref()
+                .and_then(|sha| {
+                    let base = crate::git::run(&r.worktree, &["merge-base", &r.base, sha]).ok()?;
+                    crate::git::changed_files_at(&r.worktree, base.trim(), sha).ok()
+                })
+                .map_or_else(Vec::new, |changed| decide::risky_files(self.cfg, &changed));
             r.status = Status::NeedsApproval;
             r.reason = if files.is_empty() {
                 self.risk_reason(&r.task, &r.files_changed, r.judged.as_ref())

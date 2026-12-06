@@ -1941,6 +1941,26 @@ fn a_task_whose_work_touches_a_risky_path_waits_for_approval_before_merge() {
     assert_eq!(r.status, Status::NeedsApproval, "{}", r.reason);
     assert!(r.head_sha.is_some(), "the finished commit is recorded");
     assert!(r.reason.contains("db/migrations/001.sql"), "{}", r.reason);
+    let saved = igris_core::orchestrate::load_report(&w.home, &r.id).unwrap();
+    let mut value = serde_json::to_value(&saved).unwrap();
+    assert_eq!(
+        value["risky_paths"],
+        serde_json::json!(["db/migrations/001.sql"])
+    );
+    let round_trip: igris_core::orchestrate::Report =
+        serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(round_trip).unwrap()["risky_paths"],
+        value["risky_paths"]
+    );
+    value.as_object_mut().unwrap().remove("risky_paths");
+    let old: igris_core::orchestrate::Report = serde_json::from_value(value).unwrap();
+    assert!(
+        serde_json::to_value(old)
+            .unwrap()
+            .get("risky_paths")
+            .is_none()
+    );
     assert!(
         r.next.contains("igris merge") && r.next.contains("--approved"),
         "{}",

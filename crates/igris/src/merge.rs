@@ -17,6 +17,7 @@ pub fn run(
     id: &str,
     approved: bool,
     config: Option<&Path>,
+    expect_commit: Option<&str>,
 ) -> Result<Value, Box<dyn Error>> {
     let mut r = load_report(home, id)?;
     // A task that finished but touches risky paths waits for the owner's yes, given with --approved.
@@ -37,6 +38,21 @@ pub fn run(
             r.reason
         )
         .into());
+    }
+    if let Some(expected) = expect_commit
+        && r.head_sha.as_deref() != Some(expected)
+    {
+        let expected: String = expected.chars().take(8).collect();
+        let actual: String = r
+            .head_sha
+            .as_deref()
+            .unwrap_or("missing")
+            .chars()
+            .take(8)
+            .collect();
+        return Err(
+            format!("task {id}: expected commit {expected}, but the report has {actual}").into(),
+        );
     }
     // Reviewed and checked is a statement about one commit: land that one or nothing.
     if let (Some(reviewed), Some(done)) = (r.reviewed_sha.as_deref(), r.head_sha.as_deref())

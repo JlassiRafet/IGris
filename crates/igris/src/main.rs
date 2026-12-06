@@ -124,6 +124,8 @@ enum Cmd {
         /// Your yes for a task that finished but touches risky paths: read its diff first.
         #[arg(long)]
         approved: bool,
+        #[arg(long, hide = true, allow_hyphen_values = true)]
+        expect_commit: Option<String>,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -319,8 +321,16 @@ fn dispatch(cmd: Cmd) -> Out {
         Cmd::Merge {
             id,
             approved,
+            expect_commit,
             config,
-        } => merge::run(&igris_home(), &id, approved, config.as_deref()).map(|v| (v, 0)),
+        } => merge::run(
+            &igris_home(),
+            &id,
+            approved,
+            config.as_deref(),
+            expect_commit.as_deref(),
+        )
+        .map(|v| (v, 0)),
     }
 }
 
