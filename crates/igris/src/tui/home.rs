@@ -238,6 +238,44 @@ impl HomeUi {
         self.refresh_launches(home, repo);
     }
 
+    pub fn open_agent_name(&self) -> Result<String, &'static str> {
+        let report = self
+            .reports
+            .get(self.selected)
+            .ok_or("Select a task first.")?;
+        if !matches!(report.status, Status::Running | Status::Blocked) {
+            return Err("This task is finished or closed.");
+        }
+        if report.id.trim().is_empty() {
+            return Err("This task has no agent name.");
+        }
+        let role = match report.waiting.as_deref() {
+            Some("reviewer") => "reviewer",
+            _ => "builder",
+        };
+        let pane = if role == "reviewer" {
+            &report.panes.reviewer
+        } else {
+            &report.panes.builder
+        };
+        if pane.as_deref().is_none_or(|pane| pane.trim().is_empty()) {
+            return Err("This task has no agent pane.");
+        }
+        Ok(igris_core::orchestrate::Orchestrator::agent_name(
+            report, role,
+        ))
+    }
+
+    pub fn selected_config(&self) -> Option<&Path> {
+        self.reports
+            .get(self.selected)
+            .and_then(|r| r.config.as_deref())
+    }
+
+    pub fn open_notice(&mut self, message: &str) {
+        self.notice = Some(clean(message));
+    }
+
     pub fn selected_id(&self) -> Option<&str> {
         self.reports.get(self.selected).map(|r| r.id.as_str())
     }
@@ -871,6 +909,28 @@ mod tests {
             "reason": "bad\n\u{1b}[31mreason\u{1b}[0m; on screen: secret", "next": "try\nagain",
             "builder_started": false, "reviewer_started": false, "pending": null, "review_tag": null
         })).unwrap()
+    }
+
+    #[test]
+    fn open_agent_selects_waiting_role_and_rejects_unavailable_tasks() {
+        let mut ui = HomeUi::default();
+        assert!(ui.open_agent_name().is_err());
+        let mut report = fixture("task-123", Path::new("."));
+        ui.reports.push(report.clone());
+        assert!(ui.open_agent_name().is_err());
+        report.panes.builder = Some("pane".into());
+        ui.reports[0] = report.clone();
+        assert_eq!(ui.open_agent_name().unwrap(), "ib-123");
+        report.waiting = Some("reviewer".into());
+        report.panes.reviewer = Some("other".into());
+        ui.reports[0] = report.clone();
+        assert_eq!(ui.open_agent_name().unwrap(), "ir-123");
+        report.panes.reviewer = None;
+        ui.reports[0] = report.clone();
+        assert!(ui.open_agent_name().is_err());
+        report.status = Status::Done;
+        ui.reports[0] = report;
+        assert!(ui.open_agent_name().is_err());
     }
 
     #[test]

@@ -13,3 +13,104 @@ pub fn run_attached(argv: &'static [&'static str], mouse: bool) -> io::Result<Ex
     term::resume(mouse)?;
     status
 }
+
+pub fn open_agent(name: &str, mouse: bool) -> io::Result<ExitStatus> {
+    attach_with(
+        &igris_core::platform::program_here("herdr"),
+        name,
+        term::suspend,
+        || term::resume(mouse),
+    )
+}
+
+fn attach_with(
+    program: &std::path::Path,
+    name: &str,
+    suspend: impl FnOnce() -> io::Result<()>,
+    resume: impl FnOnce() -> io::Result<()>,
+) -> io::Result<ExitStatus> {
+    suspend()?;
+    let status = Command::new(program)
+        .args(["agent", "attach", name])
+        .status();
+    resume()?;
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_restores_terminal_when_program_is_missing() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = attach_with(
+            std::path::Path::new("/a/nonexistent/igris-herdr"),
+            "agent",
+            || {
+                events.borrow_mut().push("suspend");
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("resume");
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(*events.borrow(), ["suspend", "resume"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_passes_one_owned_argument_and_restores_after_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = igris_core::testdir::make("attach-argv");
+        let script = dir.join("herdr");
+        let output = dir.join("args");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 7\n",
+                output.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut result = None;
+        for _ in 0..50 {
+            let status = attach_with(
+                &script,
+                "agent name; $(x)",
+                || {
+                    events.borrow_mut().push("suspend");
+                    Ok(())
+                },
+                || {
+                    events.borrow_mut().push("resume");
+                    Ok(())
+                },
+            );
+            if status.as_ref().err().and_then(|e| e.raw_os_error()) == Some(26) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            result = Some(status.unwrap());
+            break;
+        }
+        assert_eq!(result.unwrap().code(), Some(7));
+        assert_eq!(
+            std::fs::read_to_string(output).unwrap(),
+            "agent\nattach\nagent name; $(x)\n"
+        );
+        let events = events.into_inner();
+        assert!(
+            events
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| *pair == ["suspend", "resume"])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

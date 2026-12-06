@@ -448,6 +448,9 @@ fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
                 _ => None,
             };
         }
+        if k.code == event::KeyCode::Char('o') && k.modifiers == event::KeyModifiers::NONE {
+            return Some(Action::OpenAgent);
+        }
         if k.code == event::KeyCode::Char('n') && k.modifiers == event::KeyModifiers::NONE {
             s.home_view.focused = true;
             return None;
@@ -629,6 +632,40 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
+            Some(Effect::OpenAgent(name)) => {
+                let config = igris_core::config::Config::load(
+                    &state.repo,
+                    state.home_view.selected_config(),
+                );
+                let allowed = config.map_err(|e| e.to_string()).and_then(|cfg| {
+                    crate::herdr_after(
+                        &cfg,
+                        crate::TRUST_HERDR_BIN.load(std::sync::atomic::Ordering::Relaxed),
+                        None,
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                });
+                if let Err(reason) = allowed {
+                    state.home_view.open_notice(&reason);
+                } else if crate::doctor::which("herdr").is_none() {
+                    state
+                        .home_view
+                        .open_notice("Herdr is not installed or not on PATH.");
+                } else {
+                    let result = attached::open_agent(&name, mouse);
+                    terminal.clear()?;
+                    match result {
+                        Ok(status) if status.success() => state.home_view.notice = None,
+                        Ok(status) => state.home_view.open_notice(&format!(
+                            "Herdr exited with {status}; open Herdr and look for {name}"
+                        )),
+                        Err(error) => state.home_view.open_notice(&format!(
+                            "Could not open agent: {error}; open Herdr and look for {name}"
+                        )),
+                    }
+                }
+            }
             Some(Effect::Rescan) => detect_worker::spawn_real(tx.clone()),
             Some(Effect::RunAttached(argv)) => {
                 let result = attached::run_attached(argv, mouse);
@@ -773,6 +810,26 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn home_open_key_is_a_command_only_outside_task_input() {
+        let mut state = State::new((80, 24));
+        state.screen = Screen::Home;
+        let key = event::KeyEvent::new(event::KeyCode::Char('o'), event::KeyModifiers::NONE);
+        assert_eq!(event_key(&mut state, key), Some(Action::OpenAgent));
+        assert_eq!(update(&mut state, Action::OpenAgent), Effect::None);
+        assert!(
+            state
+                .home_view
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Select")
+        );
+        state.home_view.focused = true;
+        assert_eq!(event_key(&mut state, key), None);
+        assert_eq!(state.home_view.input.value(), "o");
+    }
+
     #[test]
     fn home_task_shutdown_paths_reap_the_child_and_keep_the_report() {
         if let Ok(dir) = std::env::var("IGRIS_TEST_HUP_DIR") {
