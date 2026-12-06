@@ -15,6 +15,7 @@ pub struct HomeUi {
     selected: usize,
     error: Option<String>,
     skipped: usize,
+    log: Option<LogView>,
 }
 
 fn normalized(path: &Path) -> PathBuf {
@@ -127,7 +128,25 @@ impl HomeUi {
         ui
     }
 
+    pub fn selected_id(&self) -> Option<&str> {
+        self.reports.get(self.selected).map(|r| r.id.as_str())
+    }
+
+    pub fn apply_log(&mut self, view: LogView) {
+        if self.selected_id() == Some(view.id.as_str()) {
+            if let Some(report) = &view.report {
+                self.reports[self.selected] = report.clone();
+                self.log = Some(view);
+            } else {
+                self.reports.remove(self.selected);
+                self.selected = self.selected.min(self.reports.len().saturating_sub(1));
+                self.log = None;
+            }
+        }
+    }
+
     pub fn update(&mut self, action: Action) {
+        let old = self.selected;
         let last = self.reports.len().saturating_sub(1);
         self.selected = match action {
             Action::Up => self.selected.saturating_sub(1),
@@ -139,6 +158,9 @@ impl HomeUi {
             Action::Select(i) if i < self.reports.len() => i,
             _ => self.selected,
         };
+        if old != self.selected {
+            self.log = None;
+        }
     }
 }
 
@@ -170,7 +192,65 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         return;
     }
     // Reserve half the panel for details even at the minimum terminal size.
-    let list_height = area.height.saturating_sub(9).max(1);
+    let reserved_log = if ui.log.is_some() { 4 } else { 0 };
+    let list_height = area.height.saturating_sub(reserved_log + 9).max(1);
+    if let Some(log) = &ui.log {
+        let detail_space = area.height.saturating_sub(list_height + 1);
+        let max_detail = detail_space.saturating_sub(4);
+        let report = &ui.reports[ui.selected];
+        let probe_area = Rect::new(0, 0, area.width, max_detail);
+        let mut probe = Buffer::empty(probe_area);
+        Paragraph::new(format!(
+            "Task: {}\nStatus: {}\nNext: {}\nReason: {}",
+            widgets::fit(
+                t,
+                &clean(&report.task),
+                area.width.saturating_sub(6) as usize
+            ),
+            status(report.status),
+            clean_command(&report.next),
+            clean(&report.reason),
+        ))
+        .wrap(Wrap { trim: false })
+        .render(probe_area, &mut probe);
+        let used = if area.width == 0 {
+            max_detail
+        } else {
+            (0..max_detail)
+                .rev()
+                .find(|&y| (0..area.width).any(|x| probe[(x, y)].symbol() != " "))
+                .map_or(0, |y| y + 1)
+        };
+        let height = detail_space
+            .saturating_sub(used)
+            .max(4)
+            .min(area.height.saturating_sub(list_height));
+        let log_area = Rect::new(area.x, area.bottom() - height, area.width, height);
+        let mut lines = vec![if log.omitted
+            || log.lines.len() + usize::from(log.message.is_some())
+                > height.saturating_sub(1) as usize
+        {
+            "Live log (older events omitted)".to_owned()
+        } else {
+            "Live log".to_owned()
+        }];
+        let available = height.saturating_sub(1) as usize;
+        let mut entries: Vec<String> = log.lines.iter().cloned().collect();
+        if let Some(message) = &log.message {
+            entries.push(message.clone());
+        }
+        lines.extend(
+            entries
+                .into_iter()
+                .rev()
+                .take(available)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev(),
+        );
+        f.render_widget(Paragraph::new(lines.join("\n")), log_area);
+        area.height -= height;
+    }
     let offset = (ui.selected + 1).saturating_sub(list_height as usize);
     for (i, report) in ui
         .reports
@@ -280,13 +360,315 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
     }
 }
 
+const BATCH: usize = 64 * 1024;
+const LINE_LIMIT: usize = 16 * 1024;
+const HISTORY: usize = 100;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LogView {
+    id: String,
+    report: Option<Report>,
+    lines: std::collections::VecDeque<String>,
+    omitted: bool,
+    message: Option<String>,
+}
+
+struct Follower {
+    home: PathBuf,
+    id: String,
+    offset: u64,
+    identity: Option<FileIdentity>,
+    partial: Vec<u8>,
+    dropping: bool,
+    lines: std::collections::VecDeque<String>,
+    omitted: bool,
+    message: Option<String>,
+    last_event: Option<String>,
+    idle: u32,
+    eof: bool,
+    last_status: Option<Status>,
+}
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = Option<std::time::SystemTime>;
+fn identity(metadata: &std::fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.created().ok()
+    }
+}
+
+impl Follower {
+    fn new(home: PathBuf, id: String) -> Self {
+        Self {
+            home,
+            id,
+            offset: 0,
+            identity: None,
+            partial: Vec::new(),
+            dropping: false,
+            lines: Default::default(),
+            omitted: false,
+            message: None,
+            last_event: None,
+            idle: 0,
+            eof: false,
+            last_status: None,
+        }
+    }
+    fn poll_log(&mut self) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        self.eof = false;
+        let file = igris_core::events::path(&self.home, &self.id);
+        let mut file = match igris_core::events::open_regular(&file) {
+            Ok(file) => file,
+            Err(e) => {
+                self.message = Some(if e.kind() == std::io::ErrorKind::NotFound {
+                    "No event log yet; older tasks may not have one.".into()
+                } else {
+                    format!("Could not read event log: {}", clean(&e.to_string()))
+                });
+                return false;
+            }
+        };
+        let result = (|| -> std::io::Result<(Vec<u8>, u64)> {
+            let metadata = file.metadata()?;
+            let current = identity(&metadata);
+            if self.identity.is_some_and(|old| old != current) || metadata.len() < self.offset {
+                self.offset = 0;
+                self.partial.clear();
+                self.dropping = false;
+                self.lines.clear();
+                self.last_event = None;
+                self.omitted = false;
+                self.idle = 0;
+            }
+            self.identity = Some(current);
+            file.seek(SeekFrom::Start(self.offset))?;
+            let mut bytes = Vec::new();
+            (&mut file).take(BATCH as u64).read_to_end(&mut bytes)?;
+            Ok((bytes, file.metadata()?.len()))
+        })();
+        let (bytes, len) = match result {
+            Ok(result) => result,
+            Err(e) => {
+                self.message = Some(format!(
+                    "Could not read event log: {}",
+                    clean(&e.to_string())
+                ));
+                return false;
+            }
+        };
+        self.message = None;
+        self.offset += bytes.len() as u64;
+        self.eof = self.offset == len;
+        let mut complete = false;
+        for byte in bytes {
+            if byte == b'\n' {
+                complete = true;
+                if !self.dropping {
+                    self.partial.push(byte);
+                    if let Some(event) = crate::log::parse_line(&self.partial) {
+                        self.last_event = event
+                            .get("event")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned);
+                        self.lines.push_back(format_event(&event));
+                        if self.lines.len() > HISTORY {
+                            self.lines.pop_front();
+                            self.omitted = true;
+                        }
+                    } else {
+                        self.last_event = None;
+                    }
+                } else {
+                    self.last_event = None;
+                }
+                self.partial.clear();
+                self.dropping = false;
+            } else if !self.dropping {
+                if self.partial.len() == LINE_LIMIT {
+                    self.partial.clear();
+                    self.dropping = true;
+                    self.omitted = true;
+                } else {
+                    self.partial.push(byte);
+                }
+            }
+        }
+        complete
+    }
+    fn poll(&mut self, repo: &Path) -> LogView {
+        let complete = self.poll_log();
+        let report = match load_report(&self.home, &self.id) {
+            Ok(r) if r.id == self.id && normalized(&r.repo) == normalized(repo) => Some(r),
+            Ok(_) => {
+                self.message = Some("Task no longer belongs to this repository.".into());
+                None
+            }
+            Err(e) => {
+                self.message = Some(format!("Could not read task: {}", clean(&e.to_string())));
+                None
+            }
+        };
+        if let Some(r) = &report {
+            if self.last_status != Some(r.status) || r.status == Status::Running || complete {
+                self.idle = 0;
+            } else if self.eof {
+                self.idle = self.idle.saturating_add(1);
+            }
+            self.last_status = Some(r.status);
+            if self.message.is_none()
+                && r.status != Status::Running
+                && self.last_event != crate::log::end_event(r.status)
+                && self.idle >= crate::log::GRACE_PASSES
+            {
+                self.message = Some(format!(
+                    "{}; final event was not recorded. See task status.",
+                    status(r.status)
+                ));
+            }
+        } else {
+            self.lines.clear();
+            self.partial.clear();
+            self.offset = 0;
+            self.identity = None;
+            self.dropping = false;
+            self.omitted = false;
+            self.last_event = None;
+            self.last_status = None;
+            self.idle = 0;
+        }
+        LogView {
+            id: self.id.clone(),
+            report,
+            lines: self.lines.clone(),
+            omitted: self.omitted,
+            message: self.message.clone(),
+        }
+    }
+}
+
+pub struct LogWorker {
+    requests: std::sync::mpsc::Sender<Option<String>>,
+    updates: std::sync::mpsc::Receiver<LogView>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LogWorker {
+    pub fn start(home: PathBuf, repo: PathBuf) -> Self {
+        let (requests, rx) = std::sync::mpsc::channel::<Option<String>>();
+        let (tx, updates) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::spawn(move || {
+            let mut follower: Option<Follower> = None;
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(300)) {
+                    Ok(id) => {
+                        follower = id.map(|id| Follower::new(home.clone(), id));
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if let Some(follower) = &mut follower {
+                    let _ = tx.try_send(follower.poll(&repo));
+                }
+            }
+        });
+        Self {
+            requests,
+            updates,
+            thread: Some(thread),
+        }
+    }
+    pub fn select(&self, id: Option<String>) {
+        let _ = self.requests.send(id);
+    }
+    pub fn receive(&self) -> Option<LogView> {
+        self.updates.try_recv().ok()
+    }
+}
+impl Drop for LogWorker {
+    fn drop(&mut self) {
+        // Replacing and dropping the sender disconnects the worker before joining it.
+        let (sender, _) = std::sync::mpsc::channel();
+        drop(std::mem::replace(&mut self.requests, sender));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn format_event(v: &serde_json::Value) -> String {
+    let field = |key: &str| {
+        v.get(key)
+            .and_then(|v| v.as_str())
+            .map(clean)
+            .unwrap_or_default()
+    };
+    let reason = || field("reason");
+    match v.get("event").and_then(|v| v.as_str()).unwrap_or("") {
+        "decided" => {
+            let fields = v
+                .get("decisions")
+                .and_then(|v| v.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| {
+                            v.as_str().map(|v| format!("{}: {}", clean(k), clean(v)))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            format!("Decision: {fields}")
+        }
+        "build_started" => "Build started".into(),
+        "files_changed" => format!(
+            "Changed files: {}",
+            v.get("files")
+                .and_then(|v| v.as_array())
+                .map(|a| a
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(clean)
+                    .collect::<Vec<_>>()
+                    .join(", "))
+                .unwrap_or_default()
+        ),
+        "review_verdict" => format!(
+            "Review: {} (round {})",
+            field("verdict"),
+            v.get("round").and_then(|v| v.as_u64()).unwrap_or(0)
+        ),
+        "checks_result" => format!(
+            "Checks: {}",
+            v.get("exit")
+                .and_then(|v| v.as_i64())
+                .map_or("timed out".into(), |n| format!("exit {n}"))
+        ),
+        "needs_approval" => format!("Needs approval: {}", reason()),
+        "blocked" => format!("Blocked: {}", reason()),
+        "failed" => format!("Failed: {}", reason()),
+        "done" => "Done".into(),
+        "merged" => "Merged".into(),
+        _ => "Unrecognized event".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{draw, theme::Env};
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
 
-    fn fixture(id: &str, repo: &Path) -> Report {
+    pub(super) fn fixture(id: &str, repo: &Path) -> Report {
         serde_json::from_value(serde_json::json!({
             "id": id, "task": "first\n\u{1b}[31msecond\u{1b}[0m", "status": "blocked", "stage": "build", "repo": repo,
             "base": "main", "branch": "branch", "workspace": "", "worktree": "", "panes": {},
@@ -598,5 +980,260 @@ mod tests {
         assert!(text.contains("good"), "{text}");
         assert!(text.contains("1 task file(s) could not be read"), "{text}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod follower_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn report_setup(name: &str) -> (PathBuf, PathBuf, PathBuf, Report) {
+        let root = igris_core::testdir::make(name);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut report = super::tests::fixture("task", &repo);
+        report.status = Status::Done;
+        let path = root.join("tasks/task.json");
+        std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
+        (root, repo, path, report)
+    }
+
+    #[test]
+    fn missing_selected_report_removes_cached_task_and_clamps_selection() {
+        for (ids, selected, expected) in [
+            (vec!["first", "middle", "last"], 1, Some("last")),
+            (vec!["first", "last"], 1, Some("first")),
+            (vec!["only"], 0, None),
+        ] {
+            let mut ui = HomeUi {
+                reports: ids
+                    .iter()
+                    .map(|id| super::tests::fixture(id, Path::new(".")))
+                    .collect(),
+                selected,
+                ..Default::default()
+            };
+            let removed = ids[selected];
+            ui.apply_log(LogView {
+                id: removed.into(),
+                ..Default::default()
+            });
+            assert!(ui.reports.iter().all(|report| report.id != removed));
+            assert_eq!(ui.selected_id(), expected);
+            assert!(ui.selected <= ui.reports.len().saturating_sub(1));
+        }
+    }
+
+    #[test]
+    fn grace_waits_until_log_reaches_eof() {
+        let (root, repo, _, _) = report_setup("follow-eof");
+        let file = igris_core::events::path(&root, "task");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut bytes = vec![b'x'; BATCH * (crate::log::GRACE_PASSES as usize + 1)];
+        bytes.extend_from_slice(b"\n{\"event\":\"done\"}\n");
+        std::fs::write(&file, bytes).unwrap();
+        let mut follower = Follower::new(root.clone(), "task".into());
+        while follower.offset < std::fs::metadata(&file).unwrap().len() {
+            assert!(follower.poll(&repo).message.is_none());
+        }
+        assert_eq!(follower.last_event.as_deref(), Some("done"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn status_change_restarts_final_event_grace() {
+        let (root, repo, path, mut report) = report_setup("follow-status-change");
+        let file = igris_core::events::path(&root, "task");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"").unwrap();
+        let mut follower = Follower::new(root.clone(), "task".into());
+        assert!(follower.poll(&repo).message.is_none());
+        for _ in 0..crate::log::GRACE_PASSES - 1 {
+            assert!(follower.poll(&repo).message.is_none());
+        }
+        report.status = Status::Failed;
+        std::fs::write(path, serde_json::to_vec(&report).unwrap()).unwrap();
+        for _ in 0..crate::log::GRACE_PASSES - 1 {
+            assert!(follower.poll(&repo).message.is_none());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejected_report_clears_cached_log_lines() {
+        let (root, repo, path, report) = report_setup("follow-rejected");
+        let file = igris_core::events::path(&root, "task");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"{\"event\":\"done\"}\n").unwrap();
+        for unreadable in [false, true] {
+            std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
+            let mut follower = Follower::new(root.clone(), "task".into());
+            assert!(!follower.poll(&repo).lines.is_empty());
+            if unreadable {
+                std::fs::write(&path, b"invalid").unwrap();
+            }
+            let view = follower.poll(if unreadable { &repo } else { &root });
+            assert!(view.report.is_none());
+            assert!(view.lines.is_empty());
+            assert!(follower.lines.is_empty());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn follows_partial_utf8_and_json_and_skips_bad_lines() {
+        let root = igris_core::testdir::make("follow");
+        let file = igris_core::events::path(&root, "task");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut output = std::fs::File::create(&file).unwrap();
+        let mut follower = Follower::new(root.clone(), "task".into());
+        output
+            .write_all(b"bad\n{\"event\":\"files_changed\",\"files\":[\"caf\xc3")
+            .unwrap();
+        follower.poll_log();
+        assert!(follower.lines.is_empty());
+        output.write_all(b"\xa9\"]}\n").unwrap();
+        follower.poll_log();
+        assert_eq!(follower.lines.back().unwrap(), "Changed files: café");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn replacement_truncation_and_large_logs_keep_following() {
+        let root = igris_core::testdir::make("follow-large");
+        let file = igris_core::events::path(&root, "task");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let record = b"{\"event\":\"build_started\"}\n";
+        let mut bytes = record.repeat(50000);
+        bytes.extend_from_slice(b"{\"event\":\"done\"}\n");
+        std::fs::write(&file, bytes).unwrap();
+        let mut follower = Follower::new(root.clone(), "task".into());
+        for _ in 0..30 {
+            follower.poll_log();
+        }
+        assert!(follower.offset > 1024 * 1024);
+        assert_eq!(follower.lines.len(), HISTORY);
+        assert!(follower.omitted);
+        assert_eq!(follower.lines.back().unwrap(), "Done");
+        std::fs::write(
+            &file,
+            b"{\"event\":\"failed\",\"reason\":\"safe; on screen: secret\"}\n",
+        )
+        .unwrap();
+        follower.poll_log();
+        assert_eq!(follower.lines.back().unwrap(), "Failed: safe");
+        let replacement = file.with_extension("new");
+        std::fs::write(&replacement, b"{\"event\":\"merged\"}\n").unwrap();
+        std::fs::rename(replacement, &file).unwrap();
+        follower.poll_log();
+        assert_eq!(follower.lines.back().unwrap(), "Merged");
+        assert_eq!(follower.lines.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_and_unknown_events_are_explained_without_raw_data() {
+        let root = igris_core::testdir::make("follow-missing");
+        let mut follower = Follower::new(root.clone(), "task".into());
+        follower.poll_log();
+        assert!(follower.message.as_ref().unwrap().contains("No event log"));
+        let file = igris_core::events::path(&root, "task");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"{\"event\":\"future\",\"screen\":\"secret\"}\n").unwrap();
+        follower.poll_log();
+        assert_eq!(follower.lines.back().unwrap(), "Unrecognized event");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn report_status_waits_for_matching_final_event_and_is_repository_scoped() {
+        let root = igris_core::testdir::make("follow-report");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut report = super::tests::fixture("task", &repo);
+        report.status = Status::Done;
+        std::fs::write(
+            root.join("tasks/task.json"),
+            serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        let file = igris_core::events::path(&root, "task");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"{\"event\":\"blocked\"}\n").unwrap();
+        let mut follower = Follower::new(root.clone(), "task".into());
+        assert_eq!(follower.poll(&repo).report.unwrap().status, Status::Done);
+        for _ in 0..crate::log::GRACE_PASSES - 1 {
+            assert!(follower.poll(&repo).message.is_none());
+        }
+        assert!(
+            follower
+                .poll(&repo)
+                .message
+                .unwrap()
+                .contains("final event was not recorded")
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b"{\"event\":\"done\"}\n")
+            .unwrap();
+        assert!(follower.poll(&repo).message.is_none());
+        let wrong_repo = root.join("other");
+        assert!(follower.poll(&wrong_repo).report.is_none());
+        assert!(follower.message.as_ref().unwrap().contains("repository"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn live_log_and_selection_fit_at_minimum_size() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut state = super::super::state::State::new((80, 24));
+        state.screen = super::super::state::Screen::Home;
+        state.home_view.reports = vec![super::tests::fixture("task", Path::new("."))];
+        state.home_view.apply_log(LogView {
+            id: "task".into(),
+            report: Some(super::tests::fixture("task", Path::new("."))),
+            lines: [
+                format_event(
+                    &serde_json::json!({"event": "decided", "decisions": {"risk": "low"}}),
+                ),
+                format_event(&serde_json::json!({"event": "build_started"})),
+                format_event(
+                    &serde_json::json!({"event": "files_changed", "files": ["src/main.rs"]}),
+                ),
+                format_event(&serde_json::json!({"event": "unknown"})),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|f| {
+                super::super::draw(
+                    f,
+                    &state,
+                    &Theme::detect(&super::super::theme::Env::default()),
+                    &mut hits,
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = (0..24)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Live log")
+                && text.contains("Build started")
+                && text.contains("Decision: risk: low")
+                && text.contains("Changed files: src/main.rs")
+                && text.contains("Unrecognized event")
+                && !text.contains("older events omitted")
+                && text.contains("task")
+                && text.contains("quit"),
+            "{text}"
+        );
     }
 }

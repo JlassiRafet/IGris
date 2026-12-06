@@ -2791,3 +2791,25 @@ fn late_commit_done_with_dirty_files_fails_without_another_reminder() {
     assert_eq!(result.status, Status::Failed);
     assert_eq!(w.count("agent", "prompt"), 2);
 }
+
+#[test]
+fn load_report_rejects_fifo_without_blocking() {
+    let home = tmp("report-fifo");
+    fs::create_dir_all(home.join("tasks")).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(home.join("tasks/task.json"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = igris_core::orchestrate::load_report(&home, "task");
+        let _ = tx.send(matches!(
+            result,
+            Err(igris_core::orchestrate::OrchError::NoTask(_))
+        ));
+    });
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)), Ok(true));
+}

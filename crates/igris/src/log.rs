@@ -9,7 +9,7 @@ use std::time::Duration;
 
 /// Passes of 300 ms with no new line, once the report is no longer `running`, before following
 /// gives up on an event that was never written (an event write can fail; the report is saved).
-const GRACE_PASSES: u32 = 10;
+pub(crate) const GRACE_PASSES: u32 = 10;
 
 pub fn run(home: &Path, id: &str, follow: bool) -> Result<(), Box<dyn Error>> {
     // Checks the id (it becomes a path) and that the task exists.
@@ -35,7 +35,7 @@ pub fn run(home: &Path, id: &str, follow: bool) -> Result<(), Box<dyn Error>> {
         let new = &lines[printed.min(lines.len())..];
         for line in new {
             // A line that is not JSON is the rest of a failed write: skip it.
-            if serde_json::from_str::<serde_json::Value>(line).is_ok() {
+            if parse_line(line.as_bytes()).is_some() {
                 // Not `print_line`: a closed pipe (`| head -1`) must end the follow, not be ignored.
                 match writeln!(std::io::stdout(), "{}", line.trim_end()) {
                     Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
@@ -78,7 +78,7 @@ fn event_of(line: &str) -> Option<String> {
 }
 
 /// The event that records a run reaching `status`.
-fn end_event(status: Status) -> Option<String> {
+pub(crate) fn end_event(status: Status) -> Option<String> {
     let name = match status {
         Status::Done => "done",
         Status::Failed => "failed",
@@ -88,4 +88,12 @@ fn end_event(status: Status) -> Option<String> {
         Status::Running => return None,
     };
     Some(name.to_string())
+}
+
+/// Parse only complete event records.
+pub(crate) fn parse_line(line: &[u8]) -> Option<serde_json::Value> {
+    if !line.ends_with(b"\n") {
+        return None;
+    }
+    serde_json::from_slice(line).ok()
 }
