@@ -151,7 +151,15 @@ impl Input {
     /// A paste is one line: line breaks become spaces.
     pub fn paste(&mut self, s: &str) {
         for c in s.chars() {
-            self.insert(if c == '\n' || c == '\r' { ' ' } else { c });
+            let c = if c == '\n' || c == '\r' { ' ' } else { c };
+            self.paste_exact(c.encode_utf8(&mut [0; 4]));
+        }
+    }
+
+    /// Preserve all pasted characters when the caller treats the text as data.
+    pub fn paste_exact(&mut self, s: &str) {
+        for c in s.chars() {
+            self.insert(c);
         }
     }
 
@@ -282,6 +290,13 @@ mod tests {
         i.paste("a\nb");
         assert_eq!(i.value(), "a b");
         assert_eq!(i.cursor(), 3);
+    }
+
+    #[test]
+    fn task_paste_preserves_newlines_and_escape_sequences() {
+        let mut i = Input::new("");
+        i.paste_exact("first\n\u{1b}[31msecond");
+        assert_eq!(i.value(), "first\n\u{1b}[31msecond");
     }
 
     #[test]

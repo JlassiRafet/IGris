@@ -82,6 +82,8 @@ enum Cmd {
         repo: PathBuf,
         #[arg(long)]
         task: String,
+        #[arg(long, hide = true)]
+        run_id: Option<String>,
         /// Start even though the task looks risky.
         #[arg(long)]
         approved: bool,
@@ -221,7 +223,13 @@ fn jev_notice(cfg: &Config) {
     }
 }
 
-fn run(repo: &Path, task: &str, approved: bool, config: Option<&Path>) -> Out {
+fn run(
+    repo: &Path,
+    task: &str,
+    approved: bool,
+    config: Option<&Path>,
+    run_id: Option<&str>,
+) -> Out {
     let top =
         git::toplevel(repo).map_err(|_| format!("{} is not a git repository", repo.display()))?;
     if git::is_dirty(&top)? {
@@ -236,7 +244,7 @@ fn run(repo: &Path, task: &str, approved: bool, config: Option<&Path>) -> Out {
         config_path: config.map(absolute_config),
         judge: None,
     };
-    report(o.run(&top, task, approved)?)
+    report(o.run_with_id(&top, task, approved, run_id)?)
 }
 
 fn resume(id: &str, config: Option<&Path>, yes: bool) -> Out {
@@ -301,9 +309,10 @@ fn dispatch(cmd: Cmd) -> Out {
         Cmd::Run {
             repo,
             task,
+            run_id,
             approved,
             config,
-        } => run(&repo, &task, approved, config.as_deref()),
+        } => run(&repo, &task, approved, config.as_deref(), run_id.as_deref()),
         Cmd::Continue { id, config, yes } => resume(&id, config.as_deref(), yes),
         Cmd::Status { id } => status(id.as_deref()),
         Cmd::Log { .. } => unreachable!("main runs `log` itself"),
@@ -381,6 +390,24 @@ mod tests {
     use igris_core::config::Config;
     use std::cell::Cell;
     use std::path::Path;
+
+    #[test]
+    fn run_id_is_accepted_but_hidden_from_help() {
+        use clap::{CommandFactory, Parser};
+        let cli =
+            super::Cli::try_parse_from(["igris", "run", "--task", "x", "--run-id", "parent-1"])
+                .unwrap();
+        assert!(
+            matches!(cli.cmd, Some(super::Cmd::Run { run_id: Some(id), .. }) if id == "parent-1")
+        );
+        let mut command = super::Cli::command();
+        let help = command
+            .find_subcommand_mut("run")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(!help.contains("--run-id"));
+    }
 
     fn naming(bin: &str) -> Config {
         let mut c = Config::default();
