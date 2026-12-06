@@ -243,13 +243,19 @@ impl HomeUi {
             .reports
             .get(self.selected)
             .ok_or("Select a task first.")?;
-        if !matches!(report.status, Status::Running | Status::Blocked) {
+        if !matches!(report.status, Status::Running | Status::Blocked)
+            && !(report.status == Status::Failed && report.pending.is_some())
+        {
             return Err("This task is finished or closed.");
         }
         if report.id.trim().is_empty() {
             return Err("This task has no agent name.");
         }
-        let role = match report.waiting.as_deref() {
+        let role = match if report.status == Status::Failed {
+            report.pending.as_deref()
+        } else {
+            report.waiting.as_deref()
+        } {
             Some("reviewer") => "reviewer",
             _ => "builder",
         };
@@ -931,6 +937,24 @@ mod tests {
         report.status = Status::Done;
         ui.reports[0] = report;
         assert!(ui.open_agent_name().is_err());
+    }
+
+    #[test]
+    fn failed_task_opens_only_the_pending_agent() {
+        let mut ui = HomeUi::default();
+        let mut report = fixture("task-123", Path::new("."));
+        report.status = Status::Failed;
+        report.panes.builder = Some("builder".into());
+        report.panes.reviewer = Some("reviewer".into());
+        ui.reports.push(report.clone());
+        assert!(ui.open_agent_name().is_err());
+        report.waiting = Some("builder".into());
+        report.pending = Some("reviewer".into());
+        ui.reports[0] = report.clone();
+        assert_eq!(ui.open_agent_name().unwrap(), "ir-123");
+        report.pending = Some("builder".into());
+        ui.reports[0] = report;
+        assert_eq!(ui.open_agent_name().unwrap(), "ib-123");
     }
 
     #[test]

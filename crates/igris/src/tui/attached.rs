@@ -14,7 +14,7 @@ pub fn run_attached(argv: &'static [&'static str], mouse: bool) -> io::Result<Ex
     status
 }
 
-pub fn open_agent(name: &str, mouse: bool) -> io::Result<ExitStatus> {
+pub fn open_agent(name: &str, mouse: bool) -> io::Result<io::Result<ExitStatus>> {
     attach_with(
         &igris_core::platform::program_here("herdr"),
         name,
@@ -28,13 +28,13 @@ fn attach_with(
     name: &str,
     suspend: impl FnOnce() -> io::Result<()>,
     resume: impl FnOnce() -> io::Result<()>,
-) -> io::Result<ExitStatus> {
+) -> io::Result<io::Result<ExitStatus>> {
     suspend()?;
     let status = Command::new(program)
         .args(["agent", "attach", name])
         .status();
     resume()?;
-    status
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -56,8 +56,29 @@ mod tests {
                 Ok(())
             },
         );
-        assert!(result.is_err());
+        assert!(result.unwrap().is_err());
         assert_eq!(*events.borrow(), ["suspend", "resume"]);
+    }
+
+    #[test]
+    fn attach_distinguishes_handoff_from_child_errors() {
+        let missing = std::path::Path::new("/a/nonexistent/igris-herdr");
+        let child = attach_with(missing, "agent", || Ok(()), || Ok(()));
+        assert!(child.unwrap().is_err());
+        let suspend = attach_with(
+            missing,
+            "agent",
+            || Err(io::Error::other("suspend")),
+            || Ok(()),
+        );
+        assert_eq!(suspend.unwrap_err().to_string(), "suspend");
+        let resume = attach_with(
+            missing,
+            "agent",
+            || Ok(()),
+            || Err(io::Error::other("resume")),
+        );
+        assert_eq!(resume.unwrap_err().to_string(), "resume");
     }
 
     #[cfg(unix)]
@@ -91,11 +112,18 @@ mod tests {
                     Ok(())
                 },
             );
-            if status.as_ref().err().and_then(|e| e.raw_os_error()) == Some(26) {
+            if status
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .err()
+                .and_then(|e| e.raw_os_error())
+                == Some(26)
+            {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 continue;
             }
-            result = Some(status.unwrap());
+            result = Some(status.unwrap().unwrap());
             break;
         }
         assert_eq!(result.unwrap().code(), Some(7));

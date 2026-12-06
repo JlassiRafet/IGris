@@ -498,6 +498,20 @@ fn initial_state_for_home(size: (u16, u16), opts: &Opts, task_home: &std::path::
     state
 }
 
+fn home_attach_allowed(cfg: &igris_core::config::Config, name: &str) -> Result<(), String> {
+    if let Some(machine) = &cfg.herdr.machine {
+        return Err(format!(
+            "This task runs on Herdr machine {machine}; open Herdr there."
+        ));
+    }
+    if cfg.herdr.bin != "herdr" {
+        return Err(format!(
+            "Home uses `herdr` from PATH only and this task uses a custom Herdr binary; open Herdr yourself and look for {name}."
+        ));
+    }
+    Ok(())
+}
+
 pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
     let mouse = !opts.no_mouse && std::env::var("IGRIS_NO_MOUSE").as_deref() != Ok("1");
     let theme = Theme::detect(&Env::from_process());
@@ -637,15 +651,9 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                     &state.repo,
                     state.home_view.selected_config(),
                 );
-                let allowed = config.map_err(|e| e.to_string()).and_then(|cfg| {
-                    crate::herdr_after(
-                        &cfg,
-                        crate::TRUST_HERDR_BIN.load(std::sync::atomic::Ordering::Relaxed),
-                        None,
-                    )
-                    .map(|_| ())
+                let allowed = config
                     .map_err(|e| e.to_string())
-                });
+                    .and_then(|cfg| home_attach_allowed(&cfg, &name));
                 if let Err(reason) = allowed {
                     state.home_view.open_notice(&reason);
                 } else if crate::doctor::which("herdr").is_none() {
@@ -653,7 +661,7 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                         .home_view
                         .open_notice("Herdr is not installed or not on PATH.");
                 } else {
-                    let result = attached::open_agent(&name, mouse);
+                    let result = attached::open_agent(&name, mouse)?;
                     terminal.clear()?;
                     match result {
                         Ok(status) if status.success() => state.home_view.notice = None,
@@ -809,7 +817,30 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn home_refuses_remote_herdr() {
+        let mut cfg = igris_core::config::Config::default();
+        cfg.herdr.machine = Some("remote".into());
+        assert_eq!(
+            super::home_attach_allowed(&cfg, "ib-123").unwrap_err(),
+            "This task runs on Herdr machine remote; open Herdr there."
+        );
+    }
+
+    #[test]
+    fn home_refuses_custom_herdr() {
+        let mut cfg = igris_core::config::Config::default();
+        cfg.herdr.bin = "custom".into();
+        let notice = super::home_attach_allowed(&cfg, "ib-123").unwrap_err();
+        assert!(
+            notice.contains("Home uses `herdr` from PATH only"),
+            "{notice}"
+        );
+        assert!(notice.contains("custom Herdr binary"), "{notice}");
+        assert!(notice.contains("ib-123"), "{notice}");
+        assert!(!notice.contains("trust"), "{notice}");
+    }
+
     #[test]
     fn home_open_key_is_a_command_only_outside_task_input() {
         let mut state = State::new((80, 24));
@@ -830,6 +861,7 @@ mod tests {
         assert_eq!(state.home_view.input.value(), "o");
     }
 
+    #[cfg(unix)]
     #[test]
     fn home_task_shutdown_paths_reap_the_child_and_keep_the_report() {
         if let Ok(dir) = std::env::var("IGRIS_TEST_HUP_DIR") {
