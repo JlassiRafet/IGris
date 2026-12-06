@@ -60,6 +60,8 @@ struct Slot {
     /// Cancellation also prevents a queued job from starting.
     cancelled: AtomicBool,
     done: AtomicBool,
+    started: AtomicBool,
+    task: bool,
 }
 
 /// The running jobs. Dropping the set kills them all, so no path out of the app leaves one behind.
@@ -150,7 +152,10 @@ impl JobSet {
             run_id,
         } = job;
         self.slots.retain(|(_, s)| !s.done.load(Ordering::SeqCst));
-        let slot = Arc::new(Slot::default());
+        let slot = Arc::new(Slot {
+            task: true,
+            ..Slot::default()
+        });
         self.slots.push((id, slot.clone()));
         std::thread::spawn(move || {
             let started = Instant::now();
@@ -181,20 +186,32 @@ impl JobSet {
     }
 
     /// Kill every running job and what it started; jobs that have not started yet never will.
-    pub fn kill_all(&mut self) {
+    pub fn kill_all(&mut self) -> bool {
+        let mut stopped_task = false;
         for (_, slot) in &self.slots {
             slot.cancelled.store(true, Ordering::SeqCst);
             let mut child = slot.child.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(c) = child.as_mut() {
-                kill_tree(c);
+                if !matches!(c.try_wait(), Ok(Some(_))) {
+                    kill_tree(c);
+                    if slot.task {
+                        stopped_task |= c.wait().is_ok();
+                    }
+                }
+            } else if slot.task
+                && !slot.started.load(Ordering::SeqCst)
+                && !slot.done.load(Ordering::SeqCst)
+            {
+                stopped_task = true;
             }
         }
+        stopped_task
     }
 }
 
 impl Drop for JobSet {
     fn drop(&mut self) {
-        self.kill_all();
+        let _ = self.kill_all();
     }
 }
 
@@ -243,6 +260,7 @@ fn run(
         };
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         *held = Some(child);
+        slot.started.store(true, Ordering::SeqCst);
         pipes
     };
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
@@ -377,6 +395,7 @@ fn kill_tree(child: &mut Child) {
     }
     #[cfg(windows)]
     {
+        // taskkill /T is best effort; detached descendants or a missing taskkill can escape it.
         let _ = Command::new("taskkill")
             .args(["/PID", &child.id().to_string(), "/T", "/F"])
             .stdout(Stdio::null())
