@@ -44,7 +44,14 @@ pub fn draw_footer(f: &mut Frame, row: Rect, ctx: Context, t: &Theme, hits: &mut
     draw_hints(f, row, footer_hints(ctx), t, hits);
 }
 
-pub fn draw_home_footer(f: &mut Frame, row: Rect, focused: bool, t: &Theme, hits: &mut HitMap) {
+pub fn draw_home_footer(
+    f: &mut Frame,
+    row: Rect,
+    focused: bool,
+    approvable: bool,
+    t: &Theme,
+    hits: &mut HitMap,
+) {
     if focused {
         draw_hints(
             f,
@@ -68,6 +75,9 @@ pub fn draw_home_footer(f: &mut Frame, row: Rect, focused: bool, t: &Theme, hits
     .into_iter()
     .map(|(a, text)| (format!("{} {text}", keys_for(a)[0]), a))
     .collect();
+    if approvable {
+        hints.insert(0, ("a approve".into(), Action::ApproveTask));
+    }
     hints.insert(0, ("o open agent".into(), Action::OpenAgent));
     hints.insert(0, ("n new task".into(), Action::Stay));
     draw_hints(f, row, hints, t, hits);

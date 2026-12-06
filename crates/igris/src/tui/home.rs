@@ -15,6 +15,7 @@ pub struct HomeUi {
     pub(super) focused: bool,
     pub(super) notice: Option<String>,
     launches: Vec<Launch>,
+    merge_job: Option<crate::job::JobId>,
     reports: Vec<Report>,
     selected: usize,
     error: Option<String>,
@@ -163,6 +164,28 @@ impl HomeUi {
     }
 
     pub fn finish_job(&mut self, job: crate::job::JobId, end: &crate::job::JobEnd) -> bool {
+        if self.merge_job == Some(job) {
+            self.merge_job = None;
+            self.notice = Some(if end.code == Some(0) {
+                "Merged.".into()
+            } else {
+                let line = end
+                    .tail
+                    .iter()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .map(String::as_str)
+                    .unwrap_or("Merge failed.");
+                let json = serde_json::from_str::<serde_json::Value>(line).ok();
+                clean(
+                    json.as_ref()
+                        .and_then(|v| v.get("error"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(line),
+                )
+            });
+            return true;
+        }
         if let Some(index) = self.launches.iter().position(|l| l.job == job) {
             if self.launches[index].started {
                 let launch = self.launches.remove(index);
@@ -222,11 +245,13 @@ impl HomeUi {
         let log = self.log.take();
         let stopped = std::mem::take(&mut self.stopped);
         let launches = std::mem::take(&mut self.launches);
+        let merge_job = self.merge_job.take();
         let input = std::mem::take(&mut self.input);
         let focused = self.focused;
         let notice = self.notice.take();
         *self = Self::load(home, repo);
         self.launches = launches;
+        self.merge_job = merge_job;
         self.stopped = stopped;
         if let Some(index) = selected.and_then(|id| self.reports.iter().position(|r| r.id == id)) {
             self.selected = index;
@@ -236,6 +261,42 @@ impl HomeUi {
         self.focused = focused;
         self.notice = notice;
         self.refresh_launches(home, repo);
+    }
+
+    pub fn approval(&self) -> Result<(String, String, String, usize), &'static str> {
+        let r = self
+            .reports
+            .get(self.selected)
+            .ok_or("Select a task first.")?;
+        if self.merge_job.is_some() {
+            return Err("A merge is already running.");
+        }
+        if r.status != Status::NeedsApproval {
+            return Err("This task is not waiting for approval.");
+        }
+        let sha = r
+            .head_sha
+            .as_deref()
+            .ok_or("Held before it started; start it again from the task box.")?;
+        if r.checks.exit != Some(0) || r.verdict.as_deref() != Some("approve") {
+            return Err("This task needs passing checks and an approving review.");
+        }
+        if !igris_core::orchestrate::valid_id(&r.id)
+            || sha.len() != 40
+            || !sha.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err("Invalid task ID or commit.");
+        }
+        Ok((
+            r.id.clone(),
+            sha.to_owned(),
+            clean(&r.task),
+            r.risky_paths.len(),
+        ))
+    }
+
+    pub fn merging(&mut self, job: crate::job::JobId) {
+        self.merge_job = Some(job);
     }
 
     pub fn open_agent_name(&self) -> Result<String, &'static str> {
@@ -531,6 +592,39 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         );
         detail.y += 1;
         detail.height -= 1;
+    }
+    if report.status == Status::NeedsApproval {
+        let text = if let Some(sha) = &report.head_sha {
+            let paths = if report.risky_paths.is_empty() {
+                "not recorded for this task; read the diff before approving.".to_owned()
+            } else {
+                report
+                    .risky_paths
+                    .iter()
+                    .map(|p| clean(p))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "Task: {}\nStatus: Needs approval\nCommit: {}\nRisky paths: {}\nReason: {}",
+                widgets::fit(
+                    t,
+                    &clean(&report.task),
+                    detail.width.saturating_sub(6) as usize
+                ),
+                clean(sha),
+                paths,
+                clean(&report.reason)
+            )
+        } else {
+            format!(
+                "Task: {}\nStatus: Needs approval\nHeld before it started; start it again from the task box.\nReason: {}",
+                clean(&report.task),
+                clean(&report.reason)
+            )
+        };
+        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), detail);
+        return;
     }
     let heading = [
         widgets::fit(
@@ -1198,6 +1292,169 @@ mod tests {
         assert!(rows[23].contains("quit"));
         let panel = super::super::layout::compute(Rect::new(0, 0, 80, 24), false).panel;
         assert!(matches!(hits.at(panel.x + 2, panel.y + 1), Some(Action::Select(i)) if i > 0));
+    }
+
+    #[test]
+    fn approval_risky_paths_are_shown_in_detail_and_confirmation() {
+        use super::super::state::{Overlay, update};
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        for paths in [vec![], vec!["auth/a".into(), "auth/b".into()]] {
+            let mut s = State::new((80, 24));
+            s.screen = super::super::state::Screen::Home;
+            let mut report = fixture("id", Path::new("."));
+            report.status = Status::NeedsApproval;
+            report.head_sha = Some(sha.into());
+            report.checks.exit = Some(0);
+            report.verdict = Some("approve".into());
+            report.risky_paths = paths.clone();
+            s.home_view.reports.push(report);
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            if paths.is_empty() {
+                terminal
+                    .draw(|f| {
+                        draw(
+                            f,
+                            &s,
+                            &Theme::detect(&Env::default()),
+                            &mut HitMap::default(),
+                        )
+                    })
+                    .unwrap();
+                let b = terminal.backend().buffer();
+                let text = (0..24)
+                    .map(|y| (0..80).map(|x| b[(x, y)].symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    text.contains(
+                        "Risky paths: not recorded for this task; read the diff before approving."
+                    ),
+                    "{text}"
+                );
+            }
+            update(&mut s, Action::ApproveTask);
+            assert!(matches!(s.overlay, Some(Overlay::Confirm(_))));
+            s.home_view.reports[0].risky_paths.clear();
+            terminal
+                .draw(|f| {
+                    super::super::draw_overlay(
+                        f,
+                        Rect::new(0, 0, 80, 24),
+                        s.overlay.as_ref().unwrap(),
+                        &s,
+                        &Theme::detect(&Env::default()),
+                        &mut HitMap::default(),
+                    )
+                })
+                .unwrap();
+            let b = terminal.backend().buffer();
+            let text = (0..24)
+                .map(|y| (0..80).map(|x| b[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let expected = if paths.is_empty() {
+                "Risky paths: not recorded; read the diff first"
+            } else {
+                "Risky paths: 2 (listed above)"
+            };
+            for expected in [expected, "Task: first second", sha, "> No     Yes (y)"] {
+                assert!(text.contains(expected), "{expected}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn approval_detail_shows_recorded_evidence_at_minimum_size() {
+        let mut s = State::new((80, 24));
+        s.screen = super::super::state::Screen::Home;
+        let mut report = fixture("id", Path::new("."));
+        report.status = Status::NeedsApproval;
+        report.head_sha = Some("0123456789abcdef0123456789abcdef01234567".into());
+        report.risky_paths = vec!["auth/config.rs".into()];
+        report.reason = "risky change".into();
+        s.home_view.reports.push(report);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    &s,
+                    &Theme::detect(&Env::default()),
+                    &mut HitMap::default(),
+                )
+            })
+            .unwrap();
+        let b = terminal.backend().buffer();
+        let text = (0..24)
+            .map(|y| (0..80).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("0123456789abcdef0123456789abcdef01234567")
+                && text.contains("auth/config.rs")
+                && text.contains("risky change"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn approval_requires_explicit_yes_and_missing_head_is_explained() {
+        use super::super::state::{Confirm, Effect, Overlay, update};
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut s = State::new((80, 24));
+        s.screen = super::super::state::Screen::Home;
+        let mut report = fixture("id", Path::new("."));
+        report.status = Status::NeedsApproval;
+        report.checks.exit = Some(0);
+        report.verdict = Some("approve".into());
+        s.home_view.reports.push(report);
+        assert_eq!(update(&mut s, Action::ApproveTask), Effect::None);
+        assert!(
+            s.home_view
+                .notice
+                .as_ref()
+                .unwrap()
+                .contains("before it started")
+        );
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        s.home_view.reports[0].head_sha = Some(sha.into());
+        for code in [KeyCode::Esc, KeyCode::Char('n'), KeyCode::Enter] {
+            update(&mut s, Action::ApproveTask);
+            assert_eq!(s.cursor, 0);
+            assert!(matches!(
+                s.overlay,
+                Some(Overlay::Confirm(Confirm::ApproveTask { .. }))
+            ));
+            let action = super::super::event_key(&mut s, key(code)).unwrap();
+            assert_eq!(update(&mut s, action), Effect::None);
+            assert!(s.overlay.is_none());
+        }
+        update(&mut s, Action::ApproveTask);
+        let yes = super::super::event_key(&mut s, key(KeyCode::Char('y'))).unwrap();
+        assert_eq!(
+            update(&mut s, yes),
+            Effect::MergeTask("id".into(), sha.into())
+        );
+    }
+
+    #[test]
+    fn merge_failure_is_cleaned_and_success_is_reported() {
+        let mut ui = HomeUi::default();
+        let job = crate::job::JobId(0x80000000);
+        ui.merging(job);
+        let mut end = crate::job::JobEnd {
+            code: Some(1),
+            tail: vec!["\x1b[31mfailed\x1b[0m; on screen: secret".into()],
+            timed_out: false,
+            started: true,
+        };
+        assert!(ui.finish_job(job, &end));
+        assert_eq!(ui.notice.as_deref(), Some("failed"));
+        ui.merging(job);
+        end.code = Some(0);
+        ui.finish_job(job, &end);
+        assert_eq!(ui.notice.as_deref(), Some("Merged."));
     }
 
     #[test]

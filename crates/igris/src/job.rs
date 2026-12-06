@@ -178,6 +178,41 @@ impl JobSet {
         });
     }
 
+    pub fn spawn_merge(
+        &mut self,
+        tx: Sender<Msg>,
+        id: JobId,
+        exe: PathBuf,
+        repo: PathBuf,
+        task_id: String,
+        sha: String,
+    ) {
+        self.slots.retain(|(_, s)| !s.done.load(Ordering::SeqCst));
+        let slot = Arc::new(Slot {
+            task: true,
+            ..Slot::default()
+        });
+        self.slots.push((id, slot.clone()));
+        std::thread::spawn(move || {
+            let end = if !igris_core::orchestrate::valid_id(&task_id)
+                || sha.len() != 40
+                || !sha.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                failed_to_start("Invalid task ID or commit.".into())
+            } else {
+                let mut cmd = Command::new(exe);
+                cmd.current_dir(repo)
+                    .arg("merge")
+                    .arg(task_id)
+                    .arg("--approved")
+                    .arg(format!("--expect-commit={sha}"));
+                run(cmd, None, &slot, None, |_| {})
+            };
+            slot.done.store(true, Ordering::SeqCst);
+            let _ = tx.send(Msg::Job(id, end));
+        });
+    }
+
     /// Ask the worker to stop this job without waiting on the UI thread.
     pub fn cancel(&self, id: JobId) {
         for (_, slot) in self.slots.iter().filter(|(job, _)| *job == id) {
@@ -451,6 +486,48 @@ fn kill_tree(child: &mut Child) {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_job_passes_fixed_arguments_to_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = igris_core::testdir::make("merge-argv");
+        let exe = dir.join("fake");
+        std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut jobs = JobSet::default();
+        for attempt in 0..50 {
+            let (tx, rx) = mpsc::channel();
+            jobs.spawn_merge(
+                tx,
+                JobId(0x80000000),
+                exe.clone(),
+                dir.clone(),
+                "task-id".into(),
+                sha.into(),
+            );
+            let Msg::Job(_, end) = rx.recv().unwrap() else {
+                panic!("unexpected message")
+            };
+            if !end.started && end.tail.join(" ").contains("Text file busy") && attempt < 49 {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            assert_eq!(end.code, Some(0), "{:?}", end.tail);
+            assert_eq!(
+                end.tail,
+                vec![
+                    "merge",
+                    "task-id",
+                    "--approved",
+                    &format!("--expect-commit={sha}")
+                ]
+            );
+            break;
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

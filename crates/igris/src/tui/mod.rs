@@ -149,7 +149,14 @@ pub fn draw(f: &mut Frame, s: &State, t: &Theme, hits: &mut HitMap) {
         draw_overlay(f, area, o, s, t, hits);
     }
     if s.screen == Screen::Home && s.overlay.is_none() {
-        footer::draw_home_footer(f, a.footer, s.home_view.focused, t, hits);
+        footer::draw_home_footer(
+            f,
+            a.footer,
+            s.home_view.focused,
+            s.home_view.approval().is_ok(),
+            t,
+            hits,
+        );
     } else {
         footer::draw_footer(f, a.footer, context(s), t, hits);
     }
@@ -219,6 +226,30 @@ fn draw_overlay(f: &mut Frame, area: Rect, o: &Overlay, s: &State, t: &Theme, hi
                 (rows.len() as u16 + 4).min(area.height),
             )
         }
+        Overlay::Confirm(state::Confirm::ApproveTask {
+            task,
+            sha,
+            risky_paths,
+            ..
+        }) => (
+            "Approve merge?".into(),
+            vec![
+                Line::from(format!("Task: {}", widgets::fit(t, task, 65))),
+                Line::from(format!("Commit: {sha}")),
+                Line::from(if *risky_paths == 0 {
+                    "Risky paths: not recorded; read the diff first".to_owned()
+                } else {
+                    format!("Risky paths: {risky_paths} (listed above)")
+                }),
+                Line::from(if s.cursor == 0 {
+                    "> No     Yes (y)"
+                } else {
+                    "  No   > Yes (y)"
+                }),
+            ],
+            76,
+            7,
+        ),
         Overlay::Confirm(state::Confirm::Discard) => (
             "Discard changes?".into(),
             vec![Line::from("You have unsaved changes. Quit anyway? (y / n)")],
@@ -432,6 +463,30 @@ fn run_id_parts(secs: u64, nanos: u32, pid: u32, counter: u64) -> String {
 }
 
 fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
+    if matches!(
+        s.overlay,
+        Some(Overlay::Confirm(state::Confirm::ApproveTask { .. }))
+    ) && k.modifiers == event::KeyModifiers::NONE
+    {
+        match k.code {
+            event::KeyCode::Enter => {
+                return Some(if s.cursor == 0 {
+                    Action::No
+                } else {
+                    Action::Yes
+                });
+            }
+            event::KeyCode::Left | event::KeyCode::Up => {
+                s.cursor = 0;
+                return None;
+            }
+            event::KeyCode::Right | event::KeyCode::Down => {
+                s.cursor = 1;
+                return None;
+            }
+            _ => {}
+        }
+    }
     if s.screen == Screen::Home && s.overlay.is_none() && s.chain.is_none() {
         if s.home_view.focused {
             if k.code == event::KeyCode::Char('c')
@@ -447,6 +502,9 @@ fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
                 }
                 _ => None,
             };
+        }
+        if k.code == event::KeyCode::Char('a') && k.modifiers == event::KeyModifiers::NONE {
+            return Some(Action::ApproveTask);
         }
         if k.code == event::KeyCode::Char('o') && k.modifiers == event::KeyModifiers::NONE {
             return Some(Action::OpenAgent);
@@ -646,6 +704,23 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
+            Some(Effect::MergeTask(task_id, sha)) => match std::env::current_exe() {
+                Ok(exe) => {
+                    let id = crate::job::JobId(next_task_job);
+                    next_task_job = if next_task_job == u32::MAX - 1 {
+                        0x8000_0000
+                    } else {
+                        next_task_job + 1
+                    };
+                    state.home_view.merging(id);
+                    jobs.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .spawn_merge(tx.clone(), id, exe, state.repo.clone(), task_id, sha);
+                }
+                Err(e) => state
+                    .home_view
+                    .open_notice(&format!("Could not start merge: {e}")),
+            },
             Some(Effect::OpenAgent(name)) => {
                 let config = igris_core::config::Config::load(
                     &state.repo,
