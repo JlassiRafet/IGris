@@ -132,6 +132,10 @@ pub fn is_dirty(dir: &Path) -> Result<bool, String> {
 
 /// Files that differ between `base` and the commit the work tree stands on: what would land.
 pub fn changed_files(dir: &Path, base: &str) -> Result<Vec<String>, String> {
+    changed_files_at(dir, base, "HEAD")
+}
+
+pub fn changed_files_at(dir: &Path, base: &str, head: &str) -> Result<Vec<String>, String> {
     // `--`: a file or folder named like the base branch must not make the revision ambiguous.
     // `-z` keeps unusual names literal (no quoting); `--no-renames` lists both ends of a move, so a
     // file leaving a risky folder is still seen.
@@ -143,7 +147,7 @@ pub fn changed_files(dir: &Path, base: &str) -> Result<Vec<String>, String> {
             "-z",
             "--no-renames",
             base,
-            "HEAD",
+            head,
             "--",
         ],
     )?
