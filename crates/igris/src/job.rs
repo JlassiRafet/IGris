@@ -1,6 +1,6 @@
 //! Background installs, live checks and key stores run with a timeout while the app stays usable.
 //! Every command has fixed argv. Only a key store gets stdin, and its output is discarded. Quitting
-//! or closing the terminal kills running jobs and their child processes.
+//! or closing the terminal kills running jobs and their child processes, except merges.
 use crate::activity::{Activity, Entry};
 use crate::clean::last_lines;
 use crate::tui::detect_worker::Msg;
@@ -62,9 +62,10 @@ struct Slot {
     done: AtomicBool,
     started: AtomicBool,
     task: bool,
+    merge: bool,
 }
 
-/// The running jobs. Dropping the set kills them all, so no path out of the app leaves one behind.
+/// The running jobs. Dropping the set stops jobs other than merges.
 #[derive(Default)]
 pub struct JobSet {
     slots: Vec<(JobId, Arc<Slot>)>,
@@ -189,7 +190,7 @@ impl JobSet {
     ) {
         self.slots.retain(|(_, s)| !s.done.load(Ordering::SeqCst));
         let slot = Arc::new(Slot {
-            task: true,
+            merge: true,
             ..Slot::default()
         });
         self.slots.push((id, slot.clone()));
@@ -203,9 +204,10 @@ impl JobSet {
                 let mut cmd = Command::new(exe);
                 cmd.current_dir(repo)
                     .arg("merge")
-                    .arg(task_id)
                     .arg("--approved")
-                    .arg(format!("--expect-commit={sha}"));
+                    .arg(format!("--expect-commit={sha}"))
+                    .arg("--")
+                    .arg(task_id);
                 run(cmd, None, &slot, None, |_| {})
             };
             slot.done.store(true, Ordering::SeqCst);
@@ -220,10 +222,19 @@ impl JobSet {
         }
     }
 
-    /// Kill every running job and what it started; jobs that have not started yet never will.
+    pub fn merge_running(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|(_, slot)| slot.merge && !slot.done.load(Ordering::SeqCst))
+    }
+
+    /// Kill running non-merge jobs and what they started.
     pub fn kill_all(&mut self) -> bool {
         let mut stopped_task = false;
         for (_, slot) in &self.slots {
+            if slot.merge {
+                continue;
+            }
             slot.cancelled.store(true, Ordering::SeqCst);
             let mut child = slot.child.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(c) = child.as_mut() {
@@ -504,7 +515,7 @@ mod tests {
                 JobId(0x80000000),
                 exe.clone(),
                 dir.clone(),
-                "task-id".into(),
+                "-x1".into(),
                 sha.into(),
             );
             let Msg::Job(_, end) = rx.recv().unwrap() else {
@@ -519,13 +530,48 @@ mod tests {
                 end.tail,
                 vec![
                     "merge",
-                    "task-id",
                     "--approved",
-                    &format!("--expect-commit={sha}")
+                    &format!("--expect-commit={sha}"),
+                    "--",
+                    "-x1"
                 ]
+            );
+            use clap::Parser;
+            let cli = crate::Cli::try_parse_from(
+                std::iter::once("igris".to_owned()).chain(end.tail.clone()),
+            )
+            .unwrap();
+            assert!(
+                matches!(cli.cmd, Some(crate::Cmd::Merge { id, approved: true, expect_commit: Some(commit), .. }) if id == "-x1" && commit == sha)
             );
             break;
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_leaves_merge_running() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = igris_core::testdir::make("merge-shutdown");
+        let exe = dir.join("fake");
+        std::fs::write(&exe, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut jobs = JobSet::default();
+        jobs.spawn_merge(tx, JobId(1), exe, dir.clone(), "id".into(), "a".repeat(40));
+        let slot = jobs.slots.last().unwrap().1.clone();
+        while !slot.started.load(Ordering::SeqCst) && !slot.done.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(slot.started.load(Ordering::SeqCst));
+        jobs.kill_all();
+        let mut child = slot.child.lock().unwrap();
+        let child = child.as_mut().expect("merge must remain running");
+        let alive = child.try_wait().unwrap().is_none();
+        kill_tree(child);
+        assert!(alive, "merge was killed during shutdown");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

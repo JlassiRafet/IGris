@@ -167,7 +167,17 @@ impl HomeUi {
         if self.merge_job == Some(job) {
             self.merge_job = None;
             self.notice = Some(if end.code == Some(0) {
-                "Merged.".into()
+                let cleanup = end.tail.iter().rev().find_map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .ok()
+                        .and_then(|v| v.get("cleanup").and_then(|c| c.as_str()).map(str::to_owned))
+                });
+                match cleanup.as_deref() {
+                    Some(value) if value != "ok" => {
+                        format!("Merged; cleanup incomplete: {}", clean(value))
+                    }
+                    _ => "Merged.".into(),
+                }
             } else {
                 let line = end
                     .tail
@@ -623,7 +633,26 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
                 clean(&report.reason)
             )
         };
-        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), detail);
+        if detail.width > 0 && detail.height > 0 {
+            let probe_area = Rect::new(0, 0, detail.width, detail.height.saturating_add(1));
+            let mut probe = Buffer::empty(probe_area);
+            Paragraph::new(text.as_str())
+                .wrap(Wrap { trim: true })
+                .render(probe_area, &mut probe);
+            let overflow = (0..detail.width).any(|x| probe[(x, detail.height)].symbol() != " ");
+            let body_height = detail.height.saturating_sub(u16::from(overflow));
+            f.render_widget(
+                Paragraph::new(text).wrap(Wrap { trim: true }),
+                Rect::new(detail.x, detail.y, detail.width, body_height),
+            );
+            if overflow {
+                let notice = format!("... more; run igris status {} for all", clean(&report.id));
+                f.render_widget(
+                    Paragraph::new(widgets::fit(t, &notice, detail.width as usize)),
+                    Rect::new(detail.x, detail.y + body_height, detail.width, 1),
+                );
+            }
+        }
         return;
     }
     let heading = [
@@ -1364,6 +1393,66 @@ mod tests {
     }
 
     #[test]
+    fn approval_detail_signals_truncated_paths() {
+        let mut s = State::new((80, 24));
+        s.screen = super::super::state::Screen::Home;
+        let mut report = fixture("id", Path::new("."));
+        report.status = Status::NeedsApproval;
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        report.head_sha = Some(sha.into());
+        report.risky_paths = (0..50)
+            .map(|i| format!("auth/very-long-path-{i}/sensitive-file.rs"))
+            .collect();
+        s.home_view.reports.push(report);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    &s,
+                    &Theme::detect(&Env::default()),
+                    &mut HitMap::default(),
+                )
+            })
+            .unwrap();
+        let b = terminal.backend().buffer();
+        let text = (0..24)
+            .map(|y| (0..80).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains(&format!("Commit: {sha}")), "{text}");
+        assert!(
+            text.contains("... more; run igris status id for all"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn approval_requires_room_for_full_commit() {
+        use super::super::state::update;
+        for (width, allowed) in [(49, false), (60, true), (80, true)] {
+            let mut s = State::new((width, 24));
+            s.screen = super::super::state::Screen::Home;
+            let mut report = fixture("id", Path::new("."));
+            report.status = Status::NeedsApproval;
+            report.head_sha = Some("a".repeat(40));
+            report.checks.exit = Some(0);
+            report.verdict = Some("approve".into());
+            s.home_view.reports.push(report);
+            update(&mut s, Action::ApproveTask);
+            assert_eq!(s.overlay.is_some(), allowed, "width {width}");
+            if !allowed {
+                assert_eq!(
+                    s.home_view.notice.as_deref(),
+                    Some(
+                        "Make the terminal at least 50 columns wide to see the full commit before approving."
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
     fn approval_detail_shows_recorded_evidence_at_minimum_size() {
         let mut s = State::new((80, 24));
         s.screen = super::super::state::Screen::Home;
@@ -1453,6 +1542,24 @@ mod tests {
         assert_eq!(ui.notice.as_deref(), Some("failed"));
         ui.merging(job);
         end.code = Some(0);
+        ui.finish_job(job, &end);
+        assert_eq!(ui.notice.as_deref(), Some("Merged."));
+        for cleanup in [
+            "worktree left open: \x1b[31mblocked\x1b[0m",
+            "branch left: denied",
+        ] {
+            ui.merging(job);
+            end.tail = vec![serde_json::json!({"status":"merged", "cleanup": cleanup}).to_string()];
+            ui.finish_job(job, &end);
+            let expected = if cleanup.starts_with("worktree") {
+                "Merged; cleanup incomplete: worktree left open: blocked"
+            } else {
+                "Merged; cleanup incomplete: branch left: denied"
+            };
+            assert_eq!(ui.notice.as_deref(), Some(expected));
+        }
+        ui.merging(job);
+        end.tail = vec![r#"{"status":"merged","cleanup":"ok"}"#.into()];
         ui.finish_job(job, &end);
         assert_eq!(ui.notice.as_deref(), Some("Merged."));
     }

@@ -201,6 +201,10 @@ fn draw_next(f: &mut Frame, row: Rect, s: &State, t: &Theme) {
     f.render_widget(Paragraph::new(Line::from(spans)), row);
 }
 
+fn approval_overlay_width(terminal_width: u16) -> u16 {
+    76.min(terminal_width)
+}
+
 /// A centred box. A click outside it closes the overlay; a click inside keeps it open.
 fn draw_overlay(f: &mut Frame, area: Rect, o: &Overlay, s: &State, t: &Theme, hits: &mut HitMap) {
     let (title, lines, w, h): (String, Vec<Line>, u16, u16) = match o {
@@ -247,7 +251,7 @@ fn draw_overlay(f: &mut Frame, area: Rect, o: &Overlay, s: &State, t: &Theme, hi
                     "  No   > Yes (y)"
                 }),
             ],
-            76,
+            approval_overlay_width(area.width),
             7,
         ),
         Overlay::Confirm(state::Confirm::Discard) => (
@@ -802,10 +806,14 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
         chain::plan(&mut state);
     }
     drop(terminal);
-    let stopped_task = shutdown(&mut jobs.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut held = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+    let merge_running = held.merge_running();
+    let stopped_task = shutdown(&mut held);
+    drop(held);
     drop(_jobs_guard);
     drop(_guard);
     write_task_interruption(stopped_task, &mut std::io::stdout())?;
+    write_merge_interruption(merge_running, &mut std::io::stdout())?;
     write_store_interruption(&state, &mut std::io::stdout())?;
     Ok(())
 }
@@ -821,6 +829,16 @@ fn copied_toast(text: &str, then: Option<&str>) -> String {
 fn write_store_interruption(state: &State, out: &mut impl std::io::Write) -> std::io::Result<()> {
     if state.tools.storing.is_some() {
         writeln!(out, "Key storage was interrupted; its result is unknown.")?;
+    }
+    Ok(())
+}
+
+fn write_merge_interruption(running: bool, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    if running {
+        writeln!(
+            out,
+            "A merge was still running and will finish on its own; check igris status."
+        )?;
     }
     Ok(())
 }
@@ -1029,6 +1047,18 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "The task was stopped; any saved report is kept. Herdr's panes may still run; see igris status and igris continue.\n"
+        );
+    }
+
+    #[test]
+    fn quitting_with_a_running_merge_explains_it_will_finish() {
+        let mut output = Vec::new();
+        write_merge_interruption(false, &mut output).unwrap();
+        assert!(output.is_empty());
+        write_merge_interruption(true, &mut output).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "A merge was still running and will finish on its own; check igris status.\n"
         );
     }
 

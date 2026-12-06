@@ -408,6 +408,11 @@ fn update_inner(s: &mut State, a: Action) -> Effect {
         {
             match s.home_view.approval() {
                 Ok((id, sha, task, risky_paths)) => {
+                    const COMMIT_WIDTH: u16 = 8 + 40 + 2;
+                    if super::approval_overlay_width(s.size.0) < COMMIT_WIDTH {
+                        s.home_view.open_notice(&format!("Make the terminal at least {COMMIT_WIDTH} columns wide to see the full commit before approving."));
+                        return Effect::None;
+                    }
                     s.cursor = 0;
                     s.overlay = Some(Overlay::Confirm(Confirm::ApproveTask {
                         id,
