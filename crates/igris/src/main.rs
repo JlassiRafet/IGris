@@ -402,12 +402,14 @@ mod tests {
             "first\nsecond",
             "a\x1b[31mb",
         ] {
-            let args = std::iter::once(std::ffi::OsString::from("igris"))
-                .chain(crate::job::task_args(task, Path::new("."), "run-1"));
-            let cli = super::Cli::try_parse_from(args).unwrap();
-            assert!(
-                matches!(cli.cmd, Some(super::Cmd::Run { task: parsed, .. }) if parsed == task)
-            );
+            for run_id in ["run-1", "-x1"] {
+                let args = std::iter::once(std::ffi::OsString::from("igris"))
+                    .chain(crate::job::task_args(task, Path::new("."), run_id));
+                let cli = super::Cli::try_parse_from(args).unwrap();
+                assert!(
+                    matches!(cli.cmd, Some(super::Cmd::Run { task: parsed, run_id: Some(id), .. }) if parsed == task && id == run_id)
+                );
+            }
         }
     }
 

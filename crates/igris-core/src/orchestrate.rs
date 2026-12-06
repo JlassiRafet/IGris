@@ -410,7 +410,8 @@ pub fn save_report(home: &Path, r: &Report) -> Result<(), OrchError> {
     Ok(())
 }
 
-fn valid_id(id: &str) -> bool {
+/// Whether an ID can safely identify a report.
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
