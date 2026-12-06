@@ -448,6 +448,9 @@ fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
                 _ => None,
             };
         }
+        if k.code == event::KeyCode::Char('o') && k.modifiers == event::KeyModifiers::NONE {
+            return Some(Action::OpenAgent);
+        }
         if k.code == event::KeyCode::Char('n') && k.modifiers == event::KeyModifiers::NONE {
             s.home_view.focused = true;
             return None;
@@ -493,6 +496,20 @@ fn initial_state_for_home(size: (u16, u16), opts: &Opts, task_home: &std::path::
         state.chain = Some(chain::model::ChainUi::new());
     }
     state
+}
+
+fn home_attach_allowed(cfg: &igris_core::config::Config, name: &str) -> Result<(), String> {
+    if let Some(machine) = &cfg.herdr.machine {
+        return Err(format!(
+            "This task runs on Herdr machine {machine}; open Herdr there."
+        ));
+    }
+    if cfg.herdr.bin != "herdr" {
+        return Err(format!(
+            "Home uses `herdr` from PATH only and this task uses a custom Herdr binary; open Herdr yourself and look for {name}."
+        ));
+    }
+    Ok(())
 }
 
 pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
@@ -626,6 +643,34 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                             "Could not start task: {}",
                             crate::clean::strip_escapes(&e.to_string())
                         ))
+                    }
+                }
+            }
+            Some(Effect::OpenAgent(name)) => {
+                let config = igris_core::config::Config::load(
+                    &state.repo,
+                    state.home_view.selected_config(),
+                );
+                let allowed = config
+                    .map_err(|e| e.to_string())
+                    .and_then(|cfg| home_attach_allowed(&cfg, &name));
+                if let Err(reason) = allowed {
+                    state.home_view.open_notice(&reason);
+                } else if crate::doctor::which("herdr").is_none() {
+                    state
+                        .home_view
+                        .open_notice("Herdr is not installed or not on PATH.");
+                } else {
+                    let result = attached::open_agent(&name, mouse)?;
+                    terminal.clear()?;
+                    match result {
+                        Ok(status) if status.success() => state.home_view.notice = None,
+                        Ok(status) => state.home_view.open_notice(&format!(
+                            "Herdr exited with {status}; open Herdr and look for {name}"
+                        )),
+                        Err(error) => state.home_view.open_notice(&format!(
+                            "Could not open agent: {error}; open Herdr and look for {name}"
+                        )),
                     }
                 }
             }
@@ -770,6 +815,50 @@ mod tests {
             "quit must report the stopped task"
         );
         Ok(())
+    }
+
+    #[test]
+    fn home_refuses_remote_herdr() {
+        let mut cfg = igris_core::config::Config::default();
+        cfg.herdr.machine = Some("remote".into());
+        assert_eq!(
+            super::home_attach_allowed(&cfg, "ib-123").unwrap_err(),
+            "This task runs on Herdr machine remote; open Herdr there."
+        );
+    }
+
+    #[test]
+    fn home_refuses_custom_herdr() {
+        let mut cfg = igris_core::config::Config::default();
+        cfg.herdr.bin = "custom".into();
+        let notice = super::home_attach_allowed(&cfg, "ib-123").unwrap_err();
+        assert!(
+            notice.contains("Home uses `herdr` from PATH only"),
+            "{notice}"
+        );
+        assert!(notice.contains("custom Herdr binary"), "{notice}");
+        assert!(notice.contains("ib-123"), "{notice}");
+        assert!(!notice.contains("trust"), "{notice}");
+    }
+
+    #[test]
+    fn home_open_key_is_a_command_only_outside_task_input() {
+        let mut state = State::new((80, 24));
+        state.screen = Screen::Home;
+        let key = event::KeyEvent::new(event::KeyCode::Char('o'), event::KeyModifiers::NONE);
+        assert_eq!(event_key(&mut state, key), Some(Action::OpenAgent));
+        assert_eq!(update(&mut state, Action::OpenAgent), Effect::None);
+        assert!(
+            state
+                .home_view
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Select")
+        );
+        state.home_view.focused = true;
+        assert_eq!(event_key(&mut state, key), None);
+        assert_eq!(state.home_view.input.value(), "o");
     }
 
     #[cfg(unix)]

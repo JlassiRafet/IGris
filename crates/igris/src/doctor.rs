@@ -45,7 +45,7 @@ fn is_executable(p: &Path) -> bool {
     p.is_file()
 }
 
-fn which(name: &str) -> Option<PathBuf> {
+pub(crate) fn which(name: &str) -> Option<PathBuf> {
     let dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH")?).collect();
     which_in(&dirs, name)
 }

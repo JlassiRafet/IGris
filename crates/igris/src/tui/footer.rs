@@ -61,13 +61,14 @@ pub fn draw_home_footer(f: &mut Frame, row: Rect, focused: bool, t: &Theme, hits
     let mut hints: Vec<_> = [
         (Action::Up, "previous task"),
         (Action::Down, "next task"),
+        (Action::Quit, "quit"),
         (Action::Goto(super::state::Screen::Home), "Home"),
         (Action::Help, "help"),
-        (Action::Quit, "quit"),
     ]
     .into_iter()
     .map(|(a, text)| (format!("{} {text}", keys_for(a)[0]), a))
     .collect();
+    hints.insert(0, ("o open agent".into(), Action::OpenAgent));
     hints.insert(0, ("n new task".into(), Action::Stay));
     draw_hints(f, row, hints, t, hits);
 }

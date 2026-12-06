@@ -564,7 +564,7 @@ impl Orchestrator<'_> {
         load_report(&self.home, id)
     }
 
-    fn agent_name(r: &Report, who: &str) -> String {
+    pub fn agent_name(r: &Report, who: &str) -> String {
         let suffix = r.id.rsplit('-').next().unwrap_or("x");
         format!("{}-{suffix}", if who == "builder" { "ib" } else { "ir" })
     }

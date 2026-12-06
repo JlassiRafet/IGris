@@ -340,6 +340,7 @@ pub enum Effect {
     None,
     Quit,
     SubmitTask(String),
+    OpenAgent(String),
     Rescan,
     /// Run this fixed command on the user's terminal, then rescan.
     RunAttached(&'static [&'static str]),
@@ -394,6 +395,17 @@ pub fn update(s: &mut State, a: Action) -> Effect {
 fn update_inner(s: &mut State, a: Action) -> Effect {
     let discard = Some(Overlay::Confirm(Confirm::Discard));
     match a {
+        Action::OpenAgent
+            if s.screen == Screen::Home && s.overlay.is_none() && !s.home_view.focused =>
+        {
+            match s.home_view.open_agent_name() {
+                Ok(name) => Effect::OpenAgent(name),
+                Err(reason) => {
+                    s.home_view.open_notice(reason);
+                    Effect::None
+                }
+            }
+        }
         Action::FocusTask if s.screen == Screen::Home && s.overlay.is_none() => {
             s.home_view.focused = true;
             Effect::None
