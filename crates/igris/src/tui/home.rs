@@ -1119,7 +1119,9 @@ mod tests {
         assert!(render().contains("Status: Running"));
         std::fs::write(&marker, "1234567890").unwrap();
         let future = SystemTime::now() + Duration::from_secs(10);
-        std::fs::File::open(&marker)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&marker)
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(future))
             .unwrap();
@@ -1128,7 +1130,9 @@ mod tests {
         assert!(view.contains("Status: Interrupted"), "{view}");
         assert!(view.contains("Home was closed while it ran"), "{view}");
         assert!(view.contains("igris continue task-id"), "{view}");
-        std::fs::File::open(&path)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(future + Duration::from_secs(1)))
             .unwrap();
