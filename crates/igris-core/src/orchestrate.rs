@@ -14,7 +14,7 @@ use crate::laya::LayaJudge;
 use crate::trust;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -417,7 +417,13 @@ pub fn load_report(home: &Path, id: &str) -> Result<Report, OrchError> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     let text = if ok {
-        std::fs::read_to_string(task_path(home, id)).ok()
+        crate::events::open_regular(&task_path(home, id))
+            .and_then(|mut file| {
+                let mut text = String::new();
+                file.read_to_string(&mut text)?;
+                Ok(text)
+            })
+            .ok()
     } else {
         None
     };

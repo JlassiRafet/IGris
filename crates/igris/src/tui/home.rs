@@ -381,6 +381,8 @@ struct Follower {
     message: Option<String>,
     last_event: Option<String>,
     idle: u32,
+    eof: bool,
+    last_status: Option<Status>,
 }
 
 #[cfg(unix)]
@@ -413,10 +415,13 @@ impl Follower {
             message: None,
             last_event: None,
             idle: 0,
+            eof: false,
+            last_status: None,
         }
     }
     fn poll_log(&mut self) -> bool {
         use std::io::{Read, Seek, SeekFrom};
+        self.eof = false;
         let file = igris_core::events::path(&self.home, &self.id);
         let mut file = match igris_core::events::open_regular(&file) {
             Ok(file) => file,
@@ -429,7 +434,7 @@ impl Follower {
                 return false;
             }
         };
-        let result = (|| -> std::io::Result<Vec<u8>> {
+        let result = (|| -> std::io::Result<(Vec<u8>, u64)> {
             let metadata = file.metadata()?;
             let current = identity(&metadata);
             if self.identity.is_some_and(|old| old != current) || metadata.len() < self.offset {
@@ -444,11 +449,11 @@ impl Follower {
             self.identity = Some(current);
             file.seek(SeekFrom::Start(self.offset))?;
             let mut bytes = Vec::new();
-            file.take(BATCH as u64).read_to_end(&mut bytes)?;
-            Ok(bytes)
+            (&mut file).take(BATCH as u64).read_to_end(&mut bytes)?;
+            Ok((bytes, file.metadata()?.len()))
         })();
-        let bytes = match result {
-            Ok(bytes) => bytes,
+        let (bytes, len) = match result {
+            Ok(result) => result,
             Err(e) => {
                 self.message = Some(format!(
                     "Could not read event log: {}",
@@ -459,6 +464,7 @@ impl Follower {
         };
         self.message = None;
         self.offset += bytes.len() as u64;
+        self.eof = self.offset == len;
         let mut complete = false;
         for byte in bytes {
             if byte == b'\n' {
@@ -509,11 +515,12 @@ impl Follower {
             }
         };
         if let Some(r) = &report {
-            if r.status == Status::Running || complete {
+            if self.last_status != Some(r.status) || r.status == Status::Running || complete {
                 self.idle = 0;
-            } else {
+            } else if self.eof {
                 self.idle = self.idle.saturating_add(1);
             }
+            self.last_status = Some(r.status);
             if self.message.is_none()
                 && r.status != Status::Running
                 && self.last_event != crate::log::end_event(r.status)
@@ -524,6 +531,16 @@ impl Follower {
                     status(r.status)
                 ));
             }
+        } else {
+            self.lines.clear();
+            self.partial.clear();
+            self.offset = 0;
+            self.identity = None;
+            self.dropping = false;
+            self.omitted = false;
+            self.last_event = None;
+            self.last_status = None;
+            self.idle = 0;
         }
         LogView {
             id: self.id.clone(),
@@ -966,6 +983,71 @@ mod tests {
 mod follower_tests {
     use super::*;
     use std::io::Write;
+
+    fn report_setup(name: &str) -> (PathBuf, PathBuf, PathBuf, Report) {
+        let root = std::env::temp_dir().join(format!("igris-{name}-{}", std::process::id()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut report = super::tests::fixture("task", &repo);
+        report.status = Status::Done;
+        let path = root.join("tasks/task.json");
+        std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
+        (root, repo, path, report)
+    }
+
+    #[test]
+    fn grace_waits_until_log_reaches_eof() {
+        let (root, repo, _, _) = report_setup("follow-eof");
+        let file = igris_core::events::path(&root, "task");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut bytes = vec![b'x'; BATCH * (crate::log::GRACE_PASSES as usize + 1)];
+        bytes.extend_from_slice(b"\n{\"event\":\"done\"}\n");
+        std::fs::write(&file, bytes).unwrap();
+        let mut follower = Follower::new(root.clone(), "task".into());
+        while follower.offset < std::fs::metadata(&file).unwrap().len() {
+            assert!(follower.poll(&repo).message.is_none());
+        }
+        assert_eq!(follower.last_event.as_deref(), Some("done"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn status_change_restarts_final_event_grace() {
+        let (root, repo, path, mut report) = report_setup("follow-status-change");
+        let file = igris_core::events::path(&root, "task");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"").unwrap();
+        let mut follower = Follower::new(root.clone(), "task".into());
+        for _ in 0..crate::log::GRACE_PASSES - 1 {
+            assert!(follower.poll(&repo).message.is_none());
+        }
+        report.status = Status::Failed;
+        std::fs::write(path, serde_json::to_vec(&report).unwrap()).unwrap();
+        assert!(follower.poll(&repo).message.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejected_report_clears_cached_log_lines() {
+        let (root, repo, path, report) = report_setup("follow-rejected");
+        let file = igris_core::events::path(&root, "task");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"{\"event\":\"done\"}\n").unwrap();
+        for unreadable in [false, true] {
+            std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
+            let mut follower = Follower::new(root.clone(), "task".into());
+            assert!(!follower.poll(&repo).lines.is_empty());
+            if unreadable {
+                std::fs::write(&path, b"invalid").unwrap();
+            }
+            let view = follower.poll(if unreadable { &repo } else { &root });
+            assert!(view.report.is_none());
+            assert!(view.lines.is_empty());
+            assert!(follower.lines.is_empty());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn follows_partial_utf8_and_json_and_skips_bad_lines() {
