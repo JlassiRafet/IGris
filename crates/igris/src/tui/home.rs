@@ -17,6 +17,7 @@ pub struct HomeUi {
     launches: Vec<Launch>,
     merge_job: Option<crate::job::JobId>,
     reports: Vec<Report>,
+    home: Option<PathBuf>,
     selected: usize,
     error: Option<String>,
     skipped: usize,
@@ -116,9 +117,41 @@ fn status(status: Status) -> &'static str {
     }
 }
 
+fn interrupted(home: Option<&Path>, report: &Report) -> bool {
+    if report.status != Status::Running || !igris_core::orchestrate::valid_id(&report.id) {
+        return false;
+    }
+    let Some(home) = home else { return false };
+    let marker = home.join("runs").join(&report.id).join("interrupted");
+    let report_path = home.join("tasks").join(format!("{}.json", report.id));
+    let valid = || -> Option<bool> {
+        std::fs::read_to_string(&marker)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        Some(
+            std::fs::metadata(report_path).ok()?.modified().ok()?
+                <= std::fs::metadata(marker).ok()?.modified().ok()?,
+        )
+    };
+    valid().unwrap_or(false)
+}
+
+fn display_status(home: Option<&Path>, report: &Report) -> &'static str {
+    if interrupted(home, report) {
+        "Interrupted"
+    } else {
+        status(report.status)
+    }
+}
+
 impl HomeUi {
     pub fn load(home: &Path, repo: &Path) -> Self {
-        let mut ui = Self::default();
+        let mut ui = Self {
+            home: Some(home.to_path_buf()),
+            ..Self::default()
+        };
         let entries = match std::fs::read_dir(home.join("tasks")) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ui,
@@ -504,8 +537,15 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
                 &clean(&report.task),
                 area.width.saturating_sub(6) as usize
             ),
-            status(report.status),
-            clean_command(&report.next),
+            display_status(ui.home.as_deref(), report),
+            if interrupted(ui.home.as_deref(), report) {
+                format!(
+                    "Home was closed while it ran; run igris continue {}",
+                    clean(&report.id)
+                )
+            } else {
+                clean_command(&report.next)
+            },
             clean(&report.reason),
         ))
         .wrap(Wrap { trim: false })
@@ -562,7 +602,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
             "{} {} | {} | {} file{} | ",
             if i == ui.selected { ">" } else { " " },
             clean(&report.id),
-            status(report.status),
+            display_status(ui.home.as_deref(), report),
             count,
             if count == 1 { "" } else { "s" }
         );
@@ -666,7 +706,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         ),
         widgets::fit(
             t,
-            &format!("Status: {}", status(report.status)),
+            &format!("Status: {}", display_status(ui.home.as_deref(), report)),
             detail.width as usize,
         ),
     ];
@@ -679,10 +719,17 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
     if remaining == 0 || detail.width == 0 {
         return;
     }
-    let next = format!("Next: {}", clean_command(&report.next));
+    let next = if interrupted(ui.home.as_deref(), report) {
+        format!(
+            "Home was closed while it ran; run igris continue {}",
+            clean(&report.id)
+        )
+    } else {
+        format!("Next: {}", clean_command(&report.next))
+    };
     let next_area = Rect::new(0, 0, detail.width, remaining);
     let mut next_buffer = Buffer::empty(next_area);
-    Paragraph::new(next)
+    Paragraph::new(next.as_str())
         .wrap(Wrap { trim: false })
         .render(next_area, &mut next_buffer);
     let next_height = (0..remaining)
@@ -690,7 +737,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         .find(|&y| (0..detail.width).any(|x| next_buffer[(x, y)].symbol() != " "))
         .map_or(1, |y| y + 1);
     f.render_widget(
-        Paragraph::new(format!("Next: {}", clean_command(&report.next))).wrap(Wrap { trim: false }),
+        Paragraph::new(next).wrap(Wrap { trim: false }),
         Rect::new(
             detail.x,
             detail.y + heading_height,
@@ -1031,6 +1078,63 @@ mod tests {
     use super::super::{draw, theme::Env};
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn running_reports_show_only_current_valid_interruption_markers() {
+        use std::time::{Duration, SystemTime};
+        let root = igris_core::testdir::make("interrupted-view");
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        let mut report = fixture("task-id", &root);
+        report.status = Status::Running;
+        let path = root.join("tasks/task-id.json");
+        std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
+        let marker = root.join("runs/task-id/interrupted");
+        let render = || {
+            let mut s = State::new((120, 30));
+            s.screen = super::super::state::Screen::Home;
+            s.home_view = HomeUi::load(&root, &root);
+            let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            terminal
+                .draw(|f| {
+                    draw(
+                        f,
+                        &s,
+                        &Theme::detect(&Env::default()),
+                        &mut HitMap::default(),
+                    )
+                })
+                .unwrap();
+            (0..30)
+                .map(|y| {
+                    (0..120)
+                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(render().contains("Status: Running"));
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, "invalid").unwrap();
+        assert!(render().contains("Status: Running"));
+        std::fs::write(&marker, "1234567890").unwrap();
+        let future = SystemTime::now() + Duration::from_secs(10);
+        std::fs::File::open(&marker)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(future))
+            .unwrap();
+        let view = render();
+        assert!(view.contains("| Interrupted |"), "{view}");
+        assert!(view.contains("Status: Interrupted"), "{view}");
+        assert!(view.contains("Home was closed while it ran"), "{view}");
+        assert!(view.contains("igris continue task-id"), "{view}");
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(future + Duration::from_secs(1)))
+            .unwrap();
+        assert!(render().contains("Status: Running"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     pub(super) fn fixture(id: &str, repo: &Path) -> Report {
         serde_json::from_value(serde_json::json!({

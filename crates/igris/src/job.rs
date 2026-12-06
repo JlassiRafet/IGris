@@ -63,6 +63,26 @@ struct Slot {
     started: AtomicBool,
     task: bool,
     merge: bool,
+    interruption: Option<PathBuf>,
+}
+
+fn absolute_home() -> std::io::Result<PathBuf> {
+    let home = igris_core::decide::igris_home();
+    if home.is_absolute() {
+        Ok(home)
+    } else {
+        Ok(std::env::current_dir()?.join(home))
+    }
+}
+
+fn mark_interrupted(path: &std::path::Path) {
+    if let (Some(parent), Ok(now)) = (
+        path.parent(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH),
+    ) {
+        let _ = std::fs::create_dir_all(parent)
+            .and_then(|()| std::fs::write(path, now.as_secs().to_string()));
+    }
 }
 
 /// The running jobs. Dropping the set stops jobs other than merges.
@@ -152,19 +172,28 @@ impl JobSet {
             repo,
             run_id,
         } = job;
+        let home = absolute_home();
         self.slots.retain(|(_, s)| !s.done.load(Ordering::SeqCst));
         let slot = Arc::new(Slot {
             task: true,
+            interruption: home
+                .as_ref()
+                .ok()
+                .filter(|_| igris_core::orchestrate::valid_id(&run_id))
+                .map(|home| home.join("runs").join(&run_id).join("interrupted")),
             ..Slot::default()
         });
         self.slots.push((id, slot.clone()));
         std::thread::spawn(move || {
             let started = Instant::now();
-            let end = if task.contains('\0') {
+            let end = if let Err(e) = &home {
+                failed_to_start(format!("could not resolve IGRIS_HOME: {e}"))
+            } else if task.contains('\0') {
                 failed_to_start("task contains a NUL byte".into())
             } else {
                 let mut cmd = Command::new(exe);
-                cmd.args(task_args(&task, &repo, &run_id));
+                cmd.env("IGRIS_HOME", home.unwrap())
+                    .args(task_args(&task, &repo, &run_id));
                 run(cmd, None, &slot, None, |_| {})
             };
             slot.done.store(true, Ordering::SeqCst);
@@ -188,6 +217,7 @@ impl JobSet {
         task_id: String,
         sha: String,
     ) {
+        let home = absolute_home();
         self.slots.retain(|(_, s)| !s.done.load(Ordering::SeqCst));
         let slot = Arc::new(Slot {
             merge: true,
@@ -195,14 +225,17 @@ impl JobSet {
         });
         self.slots.push((id, slot.clone()));
         std::thread::spawn(move || {
-            let end = if !igris_core::orchestrate::valid_id(&task_id)
+            let end = if let Err(e) = &home {
+                failed_to_start(format!("could not resolve IGRIS_HOME: {e}"))
+            } else if !igris_core::orchestrate::valid_id(&task_id)
                 || sha.len() != 40
                 || !sha.bytes().all(|c| c.is_ascii_hexdigit())
             {
                 failed_to_start("Invalid task ID or commit.".into())
             } else {
                 let mut cmd = Command::new(exe);
-                cmd.current_dir(repo)
+                cmd.env("IGRIS_HOME", home.unwrap())
+                    .current_dir(repo)
                     .arg("merge")
                     .arg("--approved")
                     .arg(format!("--expect-commit={sha}"))
@@ -242,10 +275,13 @@ impl JobSet {
                 }
                 continue;
             }
-            slot.cancelled.store(true, Ordering::SeqCst);
             let mut child = slot.child.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.cancelled.store(true, Ordering::SeqCst);
             if let Some(c) = child.as_mut() {
                 if !matches!(c.try_wait(), Ok(Some(_))) {
+                    if let Some(path) = &slot.interruption {
+                        mark_interrupted(path);
+                    }
                     kill_tree(c);
                     if slot.task {
                         stopped_task |= c.wait().is_ok();
@@ -255,6 +291,9 @@ impl JobSet {
                 && !slot.started.load(Ordering::SeqCst)
                 && !slot.done.load(Ordering::SeqCst)
             {
+                if let Some(path) = &slot.interruption {
+                    mark_interrupted(path);
+                }
                 stopped_task = true;
             }
         }
@@ -504,6 +543,77 @@ fn kill_tree(child: &mut Child) {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_marker_and_absolute_child_home() {
+        if std::env::var_os("IGRIS_MARKER_TEST_CHILD").is_none() {
+            let dir = igris_core::testdir::make("marker-child");
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "job::tests::shutdown_marker_and_absolute_child_home",
+                    "--nocapture",
+                ])
+                .current_dir(&dir)
+                .env("IGRIS_HOME", "relative-home")
+                .env("IGRIS_MARKER_TEST_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::current_dir().unwrap();
+        let exe = dir.join("fake");
+        std::fs::write(
+            &exe,
+            "#!/bin/sh\nprintf '%s\\n' \"$IGRIS_HOME\"\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut jobs = JobSet::default();
+        let rx = spawn_test_script(
+            &mut jobs,
+            JobId(7),
+            TaskJob {
+                exe: exe.clone(),
+                task: "test".into(),
+                repo: dir.clone(),
+                run_id: "task-id".into(),
+            },
+            "#!/bin/sh\nprintf '%s\\n' \"$IGRIS_HOME\"\nexec sleep 30\n",
+            Arc::new(Mutex::new(Activity::default())),
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        jobs.kill_all();
+        let end = finished(&rx);
+        assert_eq!(end.tail, [dir.join("relative-home").to_str().unwrap()]);
+        let marker = dir.join("relative-home/runs/task-id/interrupted");
+        assert!(
+            std::fs::read_to_string(marker)
+                .unwrap()
+                .parse::<u64>()
+                .is_ok()
+        );
+        std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$IGRIS_HOME\"\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        jobs.spawn_merge(
+            tx,
+            JobId(8),
+            exe,
+            dir.clone(),
+            "merge-id".into(),
+            "a".repeat(40),
+        );
+        let Msg::Job(_, end) = rx.recv_timeout(Duration::from_secs(10)).unwrap() else {
+            panic!()
+        };
+        assert_eq!(end.tail, [dir.join("relative-home").to_str().unwrap()]);
+        jobs.kill_all();
+        assert!(!dir.join("relative-home/runs/merge-id/interrupted").exists());
+    }
 
     #[cfg(unix)]
     #[test]
