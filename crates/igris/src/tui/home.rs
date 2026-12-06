@@ -646,7 +646,10 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
                 Rect::new(detail.x, detail.y, detail.width, body_height),
             );
             if overflow {
-                let notice = format!("... more; run igris status {} for all", clean(&report.id));
+                let notice = format!(
+                    "... more; run igris status -- {} for all",
+                    clean(&report.id)
+                );
                 f.render_widget(
                     Paragraph::new(widgets::fit(t, &notice, detail.width as usize)),
                     Rect::new(detail.x, detail.y + body_height, detail.width, 1),
@@ -1396,7 +1399,7 @@ mod tests {
     fn approval_detail_signals_truncated_paths() {
         let mut s = State::new((80, 24));
         s.screen = super::super::state::Screen::Home;
-        let mut report = fixture("id", Path::new("."));
+        let mut report = fixture("-id", Path::new("."));
         report.status = Status::NeedsApproval;
         let sha = "0123456789abcdef0123456789abcdef01234567";
         report.head_sha = Some(sha.into());
@@ -1422,7 +1425,7 @@ mod tests {
             .join("\n");
         assert!(text.contains(&format!("Commit: {sha}")), "{text}");
         assert!(
-            text.contains("... more; run igris status id for all"),
+            text.contains("... more; run igris status -- -id for all"),
             "{text}"
         );
     }

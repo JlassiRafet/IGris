@@ -233,6 +233,13 @@ impl JobSet {
         let mut stopped_task = false;
         for (_, slot) in &self.slots {
             if slot.merge {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !slot.started.load(Ordering::SeqCst)
+                    && !slot.done.load(Ordering::SeqCst)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 continue;
             }
             slot.cancelled.store(true, Ordering::SeqCst);
@@ -555,24 +562,36 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = igris_core::testdir::make("merge-shutdown");
         let exe = dir.join("fake");
-        std::fs::write(&exe, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::write(&exe, "#!/bin/sh\ntouch marker\nexec sleep 30\n").unwrap();
         std::thread::sleep(Duration::from_millis(50));
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (tx, _rx) = mpsc::channel();
         let mut jobs = JobSet::default();
         jobs.spawn_merge(tx, JobId(1), exe, dir.clone(), "id".into(), "a".repeat(40));
         let slot = jobs.slots.last().unwrap().1.clone();
-        while !slot.started.load(Ordering::SeqCst) && !slot.done.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(slot.started.load(Ordering::SeqCst));
         jobs.kill_all();
+        let started_at_shutdown = slot.started.load(Ordering::SeqCst);
+        for _ in 0..200 {
+            if dir.join("marker").exists() || slot.done.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let marker = dir.join("marker").exists();
         let mut child = slot.child.lock().unwrap();
-        let child = child.as_mut().expect("merge must remain running");
-        let alive = child.try_wait().unwrap().is_none();
-        kill_tree(child);
-        assert!(alive, "merge was killed during shutdown");
+        let alive = child.as_mut().is_some_and(|child| {
+            let alive = child.try_wait().unwrap().is_none();
+            kill_tree(child);
+            alive
+        });
+        drop(child);
         std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            started_at_shutdown,
+            "shutdown returned before merge started"
+        );
+        assert!(marker, "merge did not create its marker");
+        assert!(alive, "merge was killed during shutdown");
     }
 
     #[cfg(unix)]
