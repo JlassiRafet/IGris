@@ -149,7 +149,14 @@ pub fn draw(f: &mut Frame, s: &State, t: &Theme, hits: &mut HitMap) {
         draw_overlay(f, area, o, s, t, hits);
     }
     if s.screen == Screen::Home && s.overlay.is_none() {
-        footer::draw_home_footer(f, a.footer, s.home_view.focused, t, hits);
+        footer::draw_home_footer(
+            f,
+            a.footer,
+            s.home_view.focused,
+            s.home_view.approval().is_ok(),
+            t,
+            hits,
+        );
     } else {
         footer::draw_footer(f, a.footer, context(s), t, hits);
     }
@@ -194,6 +201,10 @@ fn draw_next(f: &mut Frame, row: Rect, s: &State, t: &Theme) {
     f.render_widget(Paragraph::new(Line::from(spans)), row);
 }
 
+fn approval_overlay_width(terminal_width: u16) -> u16 {
+    76.min(terminal_width)
+}
+
 /// A centred box. A click outside it closes the overlay; a click inside keeps it open.
 fn draw_overlay(f: &mut Frame, area: Rect, o: &Overlay, s: &State, t: &Theme, hits: &mut HitMap) {
     let (title, lines, w, h): (String, Vec<Line>, u16, u16) = match o {
@@ -219,6 +230,30 @@ fn draw_overlay(f: &mut Frame, area: Rect, o: &Overlay, s: &State, t: &Theme, hi
                 (rows.len() as u16 + 4).min(area.height),
             )
         }
+        Overlay::Confirm(state::Confirm::ApproveTask {
+            task,
+            sha,
+            risky_paths,
+            ..
+        }) => (
+            "Approve merge?".into(),
+            vec![
+                Line::from(format!("Task: {}", widgets::fit(t, task, 65))),
+                Line::from(format!("Commit: {sha}")),
+                Line::from(if *risky_paths == 0 {
+                    "Risky paths: not recorded; read the diff first".to_owned()
+                } else {
+                    format!("Risky paths: {risky_paths} (listed above)")
+                }),
+                Line::from(if s.cursor == 0 {
+                    "> No     Yes (y)"
+                } else {
+                    "  No   > Yes (y)"
+                }),
+            ],
+            approval_overlay_width(area.width),
+            7,
+        ),
         Overlay::Confirm(state::Confirm::Discard) => (
             "Discard changes?".into(),
             vec![Line::from("You have unsaved changes. Quit anyway? (y / n)")],
@@ -432,6 +467,30 @@ fn run_id_parts(secs: u64, nanos: u32, pid: u32, counter: u64) -> String {
 }
 
 fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
+    if matches!(
+        s.overlay,
+        Some(Overlay::Confirm(state::Confirm::ApproveTask { .. }))
+    ) && k.modifiers == event::KeyModifiers::NONE
+    {
+        match k.code {
+            event::KeyCode::Enter => {
+                return Some(if s.cursor == 0 {
+                    Action::No
+                } else {
+                    Action::Yes
+                });
+            }
+            event::KeyCode::Left | event::KeyCode::Up => {
+                s.cursor = 0;
+                return None;
+            }
+            event::KeyCode::Right | event::KeyCode::Down => {
+                s.cursor = 1;
+                return None;
+            }
+            _ => {}
+        }
+    }
     if s.screen == Screen::Home && s.overlay.is_none() && s.chain.is_none() {
         if s.home_view.focused {
             if k.code == event::KeyCode::Char('c')
@@ -447,6 +506,9 @@ fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
                 }
                 _ => None,
             };
+        }
+        if k.code == event::KeyCode::Char('a') && k.modifiers == event::KeyModifiers::NONE {
+            return Some(Action::ApproveTask);
         }
         if k.code == event::KeyCode::Char('o') && k.modifiers == event::KeyModifiers::NONE {
             return Some(Action::OpenAgent);
@@ -646,6 +708,23 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
+            Some(Effect::MergeTask(task_id, sha)) => match std::env::current_exe() {
+                Ok(exe) => {
+                    let id = crate::job::JobId(next_task_job);
+                    next_task_job = if next_task_job == u32::MAX - 1 {
+                        0x8000_0000
+                    } else {
+                        next_task_job + 1
+                    };
+                    state.home_view.merging(id);
+                    jobs.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .spawn_merge(tx.clone(), id, exe, state.repo.clone(), task_id, sha);
+                }
+                Err(e) => state
+                    .home_view
+                    .open_notice(&format!("Could not start merge: {e}")),
+            },
             Some(Effect::OpenAgent(name)) => {
                 let config = igris_core::config::Config::load(
                     &state.repo,
@@ -727,10 +806,14 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
         chain::plan(&mut state);
     }
     drop(terminal);
-    let stopped_task = shutdown(&mut jobs.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut held = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+    let merge_running = held.merge_running();
+    let stopped_task = shutdown(&mut held);
+    drop(held);
     drop(_jobs_guard);
     drop(_guard);
     write_task_interruption(stopped_task, &mut std::io::stdout())?;
+    write_merge_interruption(merge_running, &mut std::io::stdout())?;
     write_store_interruption(&state, &mut std::io::stdout())?;
     Ok(())
 }
@@ -746,6 +829,16 @@ fn copied_toast(text: &str, then: Option<&str>) -> String {
 fn write_store_interruption(state: &State, out: &mut impl std::io::Write) -> std::io::Result<()> {
     if state.tools.storing.is_some() {
         writeln!(out, "Key storage was interrupted; its result is unknown.")?;
+    }
+    Ok(())
+}
+
+fn write_merge_interruption(running: bool, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    if running {
+        writeln!(
+            out,
+            "A merge was still running and will finish on its own; check igris status."
+        )?;
     }
     Ok(())
 }
@@ -954,6 +1047,18 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "The task was stopped; any saved report is kept. Herdr's panes may still run; see igris status and igris continue.\n"
+        );
+    }
+
+    #[test]
+    fn quitting_with_a_running_merge_explains_it_will_finish() {
+        let mut output = Vec::new();
+        write_merge_interruption(false, &mut output).unwrap();
+        assert!(output.is_empty());
+        write_merge_interruption(true, &mut output).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "A merge was still running and will finish on its own; check igris status.\n"
         );
     }
 

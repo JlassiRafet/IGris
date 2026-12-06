@@ -62,6 +62,12 @@ pub enum Confirm {
     Discard,
     Install,
     SampleTask,
+    ApproveTask {
+        id: String,
+        sha: String,
+        task: String,
+        risky_paths: usize,
+    },
     /// Install this tool from the Tools step, in the background.
     InstallTool(&'static str),
     /// Pull this model (a place in the fit table) with Ollama, in the background.
@@ -233,6 +239,7 @@ impl State {
                     let home = igris_core::decide::igris_home();
                     self.home_view.refresh_launches(&home, &self.repo);
                     self.home_view.finish_job(id, &end);
+                    self.home_view.reload(&home, &self.repo);
                     return;
                 }
                 if id == super::connect::STORE_JOB {
@@ -340,6 +347,7 @@ pub enum Effect {
     None,
     Quit,
     SubmitTask(String),
+    MergeTask(String, String),
     OpenAgent(String),
     Rescan,
     /// Run this fixed command on the user's terminal, then rescan.
@@ -395,6 +403,49 @@ pub fn update(s: &mut State, a: Action) -> Effect {
 fn update_inner(s: &mut State, a: Action) -> Effect {
     let discard = Some(Overlay::Confirm(Confirm::Discard));
     match a {
+        Action::ApproveTask
+            if s.screen == Screen::Home && s.overlay.is_none() && !s.home_view.focused =>
+        {
+            match s.home_view.approval() {
+                Ok((id, sha, task, risky_paths)) => {
+                    const COMMIT_WIDTH: u16 = 8 + 40 + 2;
+                    if super::approval_overlay_width(s.size.0) < COMMIT_WIDTH {
+                        s.home_view.open_notice(&format!("Make the terminal at least {COMMIT_WIDTH} columns wide to see the full commit before approving."));
+                        return Effect::None;
+                    }
+                    s.cursor = 0;
+                    s.overlay = Some(Overlay::Confirm(Confirm::ApproveTask {
+                        id,
+                        sha,
+                        task,
+                        risky_paths,
+                    }));
+                }
+                Err(reason) => s.home_view.open_notice(reason),
+            }
+            Effect::None
+        }
+        Action::Up | Action::Down
+            if matches!(
+                s.overlay,
+                Some(Overlay::Confirm(Confirm::ApproveTask { .. }))
+            ) =>
+        {
+            s.cursor = 1 - s.cursor.min(1);
+            Effect::None
+        }
+        Action::Yes
+            if matches!(
+                s.overlay,
+                Some(Overlay::Confirm(Confirm::ApproveTask { .. }))
+            ) =>
+        {
+            if let Some(Overlay::Confirm(Confirm::ApproveTask { id, sha, .. })) = s.overlay.take() {
+                Effect::MergeTask(id, sha)
+            } else {
+                Effect::None
+            }
+        }
         Action::OpenAgent
             if s.screen == Screen::Home && s.overlay.is_none() && !s.home_view.focused =>
         {

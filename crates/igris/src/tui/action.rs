@@ -3,6 +3,7 @@ use super::state::Screen;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    ApproveTask,
     SubmitTask,
     OpenAgent,
     FocusTask,
@@ -84,6 +85,7 @@ impl Action {
     /// The words the help, the palette and the footer use for this action.
     pub fn describe(self) -> String {
         match self {
+            Action::ApproveTask => "Approve task",
             Action::SubmitTask => "Submit task",
             Action::OpenAgent => "Open agent",
             Action::FocusTask => "Focus task",
