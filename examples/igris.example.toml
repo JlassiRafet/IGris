@@ -24,4 +24,4 @@ backend = "rules"         # "rules" (default), "laya" (a small local model) or "
 
 [herdr]
 bin = "herdr"             # anything else is a program this file chooses: igris asks before starting it (--trust-herdr-bin is the yes)
-machine = ""              # a saved SSH machine label; empty means this computer
+machine = ""              # a saved SSH machine label; empty means this computer. Not tested end to end: IGris reads the task's worktree with local git

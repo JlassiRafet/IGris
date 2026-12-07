@@ -46,7 +46,7 @@ Open a [bug report](https://github.com/JlassiRafet/IGris/issues/new/choose). Inc
 - `igris --version` and your operating system;
 - the output of `igris doctor`, with anything private removed.
 
-Do not paste a task report or `decisions.jsonl` as they are: they hold the task text and the end of the agents' screens. Quote the lines that matter.
+Do not paste a task report or `decisions.jsonl` as they are: a report holds the task text and the end of the agents' screens, and the decision log can quote that screen too. Quote the lines that matter.
 
 ## Before you start
 
