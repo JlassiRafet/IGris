@@ -20,7 +20,7 @@ clap = { version = "=4.6.7", features = ["derive"] }
 igris-core = { version = "0.1.1", path = "../igris-core" }
 igris-detect = { version = "0.1.1", path = "../igris-detect" }
 ratatui = "=0.30.2"
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 unicode-width = "=0.2.3"
 
 [target.'cfg(unix)'.dependencies]
