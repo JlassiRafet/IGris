@@ -236,7 +236,7 @@ fn draw_overlay(f: &mut Frame, area: Rect, o: &Overlay, s: &State, t: &Theme, hi
                 t,
                 a,
                 s.cursor != 0,
-                usize::from(w.saturating_sub(2)),
+                usize::from(w.saturating_sub(4)),
                 area.height,
             );
             let h = lines.len() as u16 + 2;

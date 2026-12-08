@@ -45,7 +45,8 @@ pub struct Approval {
 }
 
 /// The lines of the "Approve merge?" box: the task, why it waits, the exact commit and the risky
-/// paths of that commit, then the choice. `max_height` is the whole box; the paths give way first.
+/// paths of that commit, then the choice. `max_height` is the whole box. Risky paths use up to 10
+/// rows, including any overflow summary, and give way first.
 pub fn approval_lines(
     t: &Theme,
     a: &Approval,
@@ -138,12 +139,12 @@ fn wrap(text: &str, width: usize, rows: usize) -> Vec<String> {
             out.push(word.to_owned());
         }
     }
-    if let Some(last) = out.last_mut() {
-        if cut {
-            last.push('…');
-        }
-        if last.width() > width {
-            *last = widgets::ellipsize(last, width);
+    if cut && let Some(last) = out.last_mut() {
+        last.push('…');
+    }
+    for row in &mut out {
+        if row.width() > width {
+            *row = widgets::ellipsize(row, width);
         }
     }
     out
@@ -267,7 +268,7 @@ fn held_before_start(report: &Report) -> bool {
 }
 
 /// How a held task is started. Home cannot: it never passes `--approved`.
-const HELD_HOW: &str = "Nothing has run. Home cannot start it: in a shell run igris run --approved --task \"<the task above>\"";
+const HELD_HOW: &str = "Nothing has run. Home cannot start it. Rerun your original command with --approved. If you retype the task, quote it as one literal --task argument.";
 
 fn interrupted(home: Option<&Path>, report: &Report) -> bool {
     if report.status != Status::Running || !igris_core::orchestrate::valid_id(&report.id) {
@@ -474,7 +475,7 @@ impl HomeUi {
         let sha = r
             .head_sha
             .as_deref()
-            .ok_or("Held before it started: nothing has run and Home cannot start it. Run igris run --approved in a shell.")?;
+            .ok_or("Home cannot start it. Add --approved to your original igris run command.")?;
         if r.checks.exit != Some(0) || r.verdict.as_deref() != Some("approve") {
             return Err("This task needs passing checks and an approving review.");
         }
@@ -1753,7 +1754,7 @@ mod tests {
                 .notice
                 .as_ref()
                 .unwrap()
-                .contains("before it started")
+                .contains("Add --approved to your original igris run command.")
         );
         let sha = "0123456789abcdef0123456789abcdef01234567";
         s.home_view.reports[0].head_sha = Some(sha.into());
@@ -2136,15 +2137,27 @@ mod tests {
     }
 
     #[test]
+    fn approval_reason_wrap_shortens_an_oversized_word_before_the_last_row() {
+        use unicode_width::UnicodeWidthStr;
+
+        let width = 10;
+        let rows = wrap("理由理由理由 short words", width, 3);
+
+        assert!(rows.iter().all(|row| row.width() <= width), "{rows:?}");
+        assert_eq!(rows, ["理由理由…", "short", "words"]);
+    }
+
+    #[test]
     fn a_long_list_of_risky_paths_still_fits_the_box_and_says_how_many_are_left() {
         use super::super::state::update;
         let (mut s, root) = approval_home("approval-many", (80, 24), |r| {
             r.risky_paths = (0..40).map(|i| format!("auth/file-{i}.rs")).collect();
-            r.reason = "the work touches risky paths: ".to_owned() + &"auth/x ".repeat(30);
+            r.reason = "word ".repeat(40);
         });
         update(&mut s, Action::ApproveTask);
         let confirm = screen(&s);
         for needed in [
+            "word wor…",
             "Risky paths (40)",
             "auth/file-0.rs",
             "more",
@@ -2191,16 +2204,16 @@ mod tests {
                 "Status: Held before start",
                 "Nothing has run",
                 "Home cannot start it",
-                "igris run --approved",
+                "Rerun your original",
+                "one literal --task",
                 "the risky word 'migrat'",
             ] {
                 assert!(list.contains(needed), "{size:?} lacks {needed}:\n{list}");
             }
             assert_eq!(update(&mut s, Action::ApproveTask), Effect::None);
-            let notice = s.home_view.notice.clone().unwrap();
-            assert!(
-                notice.contains("Home cannot start it") && !notice.contains("task box"),
-                "{notice}"
+            assert_eq!(
+                s.home_view.notice.as_deref(),
+                Some("Home cannot start it. Add --approved to your original igris run command.")
             );
             assert!(s.overlay.is_none());
             std::fs::remove_dir_all(root).unwrap();
