@@ -2137,6 +2137,32 @@ mod tests {
     }
 
     #[test]
+    fn approval_waits_until_the_confirmation_fits_after_resize() {
+        use super::super::state::{Confirm, Effect, Overlay, update};
+        let (mut s, root) = approval_home("approval-resize", (80, 24), |_| {});
+        assert_eq!(update(&mut s, Action::ApproveTask), Effect::None);
+        assert!(matches!(
+            s.overlay,
+            Some(Overlay::Confirm(Confirm::ApproveTask(_)))
+        ));
+        let confirmation = s.overlay.clone();
+
+        for size in [(79, 23), (80, 23), (79, 24)] {
+            s.size = size;
+            assert_eq!(update(&mut s, Action::Yes), Effect::None, "{size:?}");
+            assert_eq!(s.overlay, confirmation, "{size:?}");
+        }
+
+        s.size = (80, 24);
+        assert_eq!(
+            update(&mut s, Action::Yes),
+            Effect::MergeTask("t1-risky".into(), SHA.into())
+        );
+        assert!(s.overlay.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn approval_reason_wrap_shortens_an_oversized_word_before_the_last_row() {
         use unicode_width::UnicodeWidthStr;
 

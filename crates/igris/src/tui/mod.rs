@@ -517,6 +517,9 @@ fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
     if !connect::key_overlay(s)
         && let Some(c) = s.chain.as_mut()
     {
+        if k.code == event::KeyCode::Enter && c.typing.is_none() && s.snapshot.is_some() {
+            return Some(Action::ChainConfirm);
+        }
         return chain::key(c, s.snapshot.as_ref(), k);
     }
     let action = key_to_action(context(s), k);
@@ -624,7 +627,11 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
         // Time, not loop turns: mouse movement must not speed the animation up.
         state.tick = (started.elapsed().as_millis() / 100) as usize;
         chain::sync(&mut state);
-        terminal.draw(|f| draw(f, &state, &theme, &mut hits))?;
+        terminal.draw(|f| {
+            // Confirmations use the dimensions of the frame the user can see.
+            state.size = (f.area().width, f.area().height);
+            draw(f, &state, &theme, &mut hits);
+        })?;
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -651,10 +658,6 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                 }
                 _ => None,
             },
-            Event::Resize(w, h) => {
-                state.size = (w, h);
-                None
-            }
             _ => None,
         };
         if action.is_some() {
@@ -1384,6 +1387,30 @@ mod tests {
         assert!(text.contains("now 60x20"), "{text}");
         assert!(!text.contains("Pipeline"), "nothing else is drawn: {text}");
         assert_eq!(hits.at(1, 0), None);
+    }
+
+    #[test]
+    fn guided_install_waits_until_the_confirmation_fits_after_resize() {
+        use crate::tui::tools_screen::tests::{app, both};
+
+        let mut snap = both();
+        snap.herdr.found = false;
+        let mut chain = chain::model::ChainUi::new();
+        chain.settle(&snap);
+        let mut s = app(snap, None);
+        s.chain = Some(chain);
+        s.size = (79, 23);
+        let before = s.clone();
+        let enter = event::KeyEvent::new(event::KeyCode::Enter, event::KeyModifiers::NONE);
+        let action = event_key(&mut s, enter).unwrap();
+        assert_eq!(update(&mut s, action), Effect::None);
+        assert_eq!(s, before);
+        assert_eq!(update(&mut s, Action::ChainConfirm), Effect::None);
+        assert_eq!(s, before);
+
+        s.size = (80, 24);
+        let action = event_key(&mut s, enter).unwrap();
+        assert_eq!(update(&mut s, action), Effect::Install("herdr"));
     }
 
     /// A state after the first scan, with the app opened on a repository without an igris.toml.
