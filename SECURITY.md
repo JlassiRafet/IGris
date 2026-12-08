@@ -16,11 +16,19 @@ IGris runs on your machine and drives other tools. The parts most worth testing:
 - The commands IGris runs for you. Install commands run only after your yes. Key presses are sent only for a known dialog in the task's own worktree.
 - The install scripts and the release files.
 
+A git worktree separates a task's edits, not its privileges: the agents and your check command run as you, with your credentials, and beyond giving the reviewer a default read-only flag (`--sandbox read-only` for Codex, `--permission-mode plan` for Claude Code; an explicit `agents.reviewer_args` replaces it, and agents with no known flag get none) IGris does not sandbox them. `igris merge --approved` is a flag, not a login: IGris cannot tell who passed it, and a task started with `--approved` is not held again for the files it changes.
+
 IGris trusts the `igris.toml` of the repository where you run it. Its `checks.command` and agent arguments run as you, so run `igris` only in repositories you trust. `herdr.bin` is asked about: when it names anything other than plain `herdr`, `run`, `continue`, `merge` and `doctor` ask in a terminal before starting it, and refuse when nobody is there to ask (a script, an assistant). `--trust-herdr-bin` is your yes; read the program first.
 
 IGris has no telemetry and runs no server. It talks to local model servers on 127.0.0.1 only to detect them. The one network call it makes itself is to the hosted decision model Jev, and only if you choose it. That call sends the task text (and any code you pasted into it) to Jev's service through `curl`. The key comes from the `TYPESAFE_API_KEY` environment variable and is passed on stdin.
 
-Task reports and the decision log under `~/.igris` (or `IGRIS_HOME`) hold the task text and the end of the agents' screens. On Linux and macOS, only you can read them. If an earlier version created them, run `chmod -R go-rwx ~/.igris` once.
+What IGris writes under `~/.igris` (or `IGRIS_HOME`):
+
+- Task reports hold the task text, the reviewer's findings and the end of the agents' screens: up to five cleaned lines in the reason, and the last lines of a check command's output or of a blocked pane as the tool printed them. A secret that a test or an agent prints can land there.
+- The decision log (`decisions.jsonl`) holds each answer and the outcomes it recorded. An outcome's reason can quote that screen. It has no field for the task text, but a quoted screen can contain it.
+- The event files (`runs/<id>/events.jsonl`) hold no screen text.
+
+On Linux and macOS, only you can read these files. IGris sets no permissions on Windows. If an earlier version created them, run `chmod -R go-rwx ~/.igris` (or your `IGRIS_HOME`) once.
 
 ## Checking a download
 
