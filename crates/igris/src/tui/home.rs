@@ -268,7 +268,7 @@ fn held_before_start(report: &Report) -> bool {
 }
 
 /// How a held task is started. Home cannot: it never passes `--approved`.
-const HELD_HOW: &str = "Nothing has run. Home cannot start it. Rerun your original command with --approved. If you retype the task, quote it as one literal --task argument.";
+const HELD_HOW: &str = "Nothing has run. Home cannot start it. In a shell, run igris run --approved and give the task as one quoted --task argument.";
 
 fn interrupted(home: Option<&Path>, report: &Report) -> bool {
     if report.status != Status::Running || !igris_core::orchestrate::valid_id(&report.id) {
@@ -475,7 +475,7 @@ impl HomeUi {
         let sha = r
             .head_sha
             .as_deref()
-            .ok_or("Home cannot start it. Add --approved to your original igris run command.")?;
+            .ok_or("Home cannot start it. In a shell, run igris run --approved with the task as one quoted --task argument.")?;
         if r.checks.exit != Some(0) || r.verdict.as_deref() != Some("approve") {
             return Err("This task needs passing checks and an approving review.");
         }
@@ -1754,7 +1754,7 @@ mod tests {
                 .notice
                 .as_ref()
                 .unwrap()
-                .contains("Add --approved to your original igris run command.")
+                .contains("with the task as one quoted --task argument.")
         );
         let sha = "0123456789abcdef0123456789abcdef01234567";
         s.home_view.reports[0].head_sha = Some(sha.into());
@@ -2204,8 +2204,8 @@ mod tests {
                 "Status: Held before start",
                 "Nothing has run",
                 "Home cannot start it",
-                "Rerun your original",
-                "one literal --task",
+                "In a shell, run igris run",
+                "one quoted --task",
                 "the risky word 'migrat'",
             ] {
                 assert!(list.contains(needed), "{size:?} lacks {needed}:\n{list}");
@@ -2213,7 +2213,9 @@ mod tests {
             assert_eq!(update(&mut s, Action::ApproveTask), Effect::None);
             assert_eq!(
                 s.home_view.notice.as_deref(),
-                Some("Home cannot start it. Add --approved to your original igris run command.")
+                Some(
+                    "Home cannot start it. In a shell, run igris run --approved with the task as one quoted --task argument."
+                )
             );
             assert!(s.overlay.is_none());
             std::fs::remove_dir_all(root).unwrap();
