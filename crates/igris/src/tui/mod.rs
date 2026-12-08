@@ -517,7 +517,7 @@ fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
     if !connect::key_overlay(s)
         && let Some(c) = s.chain.as_mut()
     {
-        if k.code == event::KeyCode::Enter && c.typing.is_none() && s.snapshot.is_some() {
+        if k.code == event::KeyCode::Enter && s.snapshot.is_some() {
             return Some(Action::ChainConfirm);
         }
         return chain::key(c, s.snapshot.as_ref(), k);
@@ -1411,6 +1411,27 @@ mod tests {
         s.size = (80, 24);
         let action = event_key(&mut s, enter).unwrap();
         assert_eq!(update(&mut s, action), Effect::Install("herdr"));
+    }
+
+    #[test]
+    fn a_typed_command_is_not_submitted_while_the_window_is_too_small() {
+        use crate::tui::tools_screen::tests::{app, both};
+
+        let mut chain = chain::model::ChainUi::new();
+        chain.typing = Some(crate::tui::input::Input::new("make verify"));
+        let mut s = app(both(), None);
+        s.chain = Some(chain);
+        s.size = (79, 23);
+        let before = s.clone();
+        let enter = event::KeyEvent::new(event::KeyCode::Enter, event::KeyModifiers::NONE);
+        let action = event_key(&mut s, enter).unwrap();
+        assert_eq!(update(&mut s, action), Effect::None);
+        assert_eq!(s, before);
+
+        s.size = (80, 24);
+        let action = event_key(&mut s, enter).unwrap();
+        update(&mut s, action);
+        assert!(s.chain.as_ref().unwrap().typing.is_none());
     }
 
     /// A state after the first scan, with the app opened on a repository without an igris.toml.
