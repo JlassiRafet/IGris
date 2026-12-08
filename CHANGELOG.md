@@ -4,6 +4,38 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-08
+
+Home is now where you run tasks, not only read them: it follows the selected task's log live, starts a task from a task box, stops it cleanly when you quit, opens its agent in Herdr, and approves a task that waits for your yes after showing you the reason, the exact commit and the risky paths. The `serde_json` security advisory is fixed too, and no confirmation can be answered in a window too small to show it.
+
+### Added
+- Home shows a live log under the selected task: the decision, the build, the changed files, the review verdict, the checks, an approval, blocked, failed, done and merged, in plain words. It reads only what was appended, keeps the last 100 lines, says when older events are left out, and never shows raw JSON or agent screen text. A log over 1 MiB takes a few seconds to catch up (#185).
+- Home: press `n` (or click the box), type a task and press Enter to start it from the app. The task goes to `igris run` as one argument, never through a shell; empty text and a NUL byte are refused. A row shows the task as starting until its report exists, and says why in plain words if the child ends first (#185).
+- Home: quitting, a terminal error or a hangup while a task started from Home runs stops that task, process group included, and keeps its report. After a normal quit one line says so and points to `igris status` and `igris continue`. A task Home stopped shows as **Interrupted** on the next Home with `run igris continue <id>`; a report that still says Running and has no such marker stays Running, because Home cannot know (#185, #246).
+- Home: press `o` to open the selected task's agent in Herdr (`herdr agent attach`, never `--takeover`) and come back to Home when Herdr returns. It says why when there is nothing to open: no selection, a finished task, no agent pane, Herdr not on the PATH, or a `herdr.bin` you have not trusted (#185).
+- Home: press `a` on a task that waits for your yes. A box shows the task, why it waits, the full commit and the risky paths of that commit (up to 10, then how many are left), with No selected; only an explicit Yes approves. Yes runs `igris merge <id> --approved --expect-commit=<commit shown>`, which refuses if the report changed since you looked (#186).
+- A run that is held for approval records its exact risky paths in its report (`risky_paths`); older reports load as before. `igris merge --expect-commit` is a hidden flag for the app (#186).
+
+### Fixed
+- A confirmation can no longer be answered while the window is smaller than 80x24 and only the "make the window bigger" message is drawn: Yes, Enter in the guided setup (also in the command field), the second Quit of the discard box and Apply on Review do nothing until the window fits again (#256).
+- A task held before it started (a risky word in its text; nothing ran) now says "Held before start" and tells you to run `igris run --approved` in a shell with the task as one quoted `--task` argument. Before, Home pointed at its task box, which never passes `--approved` (#186).
+- `serde_json` is pinned to 1.0.157, the release that fixes the RustSec advisory `cargo deny` reported on 1.0.154.
+
+### Changed
+- AGENTS.md, CONTRIBUTING.md, the README, SECURITY.md, the Hermes skill and the example config say what the code does today: which commands the app runs, what is a default and what is not, what the task reports and the decision log hold, and how to fix permissions on `~/.igris`.
+- The README describes Home's keys.
+
+### Known limits
+- On Linux the download needs glibc 2.35 or newer; on an older system, build from source (see the README).
+- Live-proven on Linux x86_64 only (#96). macOS and Linux arm64 build, and macOS passes the tests in CI; their installs and key presses are not proven.
+- Windows: a tester confirmed the login scan and the starting of Claude Code and Codex by their `.cmd` files in an earlier build (#206). Home's new keys were not tried on Windows, and stopping a task's process tree and the hangup cleanup are best effort there.
+- Home cannot start a task that was held before it started; run `igris run --approved` in a shell.
+- If Home is killed without a hangup (for example `kill -9`), it writes no marker and the stopped task still shows as Running. A stop before Herdr has created the task's worktree leaves no report to recover (#251).
+- The check that stops a confirmation in a small window is covered by tests, not by pressing keys in a real window resized below 80x24.
+- Only Codex's failed-hook line is dropped from the reviewer's findings; the same failure from a Claude Code hook has not been captured yet (#159).
+- `igris continue --yes` does not answer Codex's update screen when "Skip until next version" is selected; press Enter in the Herdr pane.
+- If a killed Codex process never exits, key storage stays busy until IGris is closed.
+
 ## [0.1.1] - 2026-12-05
 
 Fixes and small additions since 0.1.0: a Home screen lists the tasks of your repository, Windows can start `claude` and `codex` by their `.cmd` files (a tester ran it on Windows 11), a task that stops for a prompt says why and quotes what its pane shows, recovery after a stalled prompt reuses a reply that is already there, setup can store a Codex API key behind a mask, and setup and help say in plain words what each step is for. `igris status` (the task list) and `igris log` show what a run did without any agent screen text; `igris status <id>` shows the full report, including the quoted pane in a blocked reason.
