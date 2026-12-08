@@ -660,6 +660,42 @@ fn continue_on_an_unknown_task_fails_clearly() {
 }
 
 #[test]
+fn continue_refuses_a_checkpoint_before_config_or_herdr() {
+    let e = env();
+    let held = e.igris(&["run", "--repo", e.repo(), "--task", "run the db migration"]);
+    let id = json_of(&held)["id"].as_str().unwrap().to_owned();
+    let reason = "Workspace setup incomplete";
+    let next = "If the run has stopped, start a new igris run.";
+    edit_report(&e, &id, |r| {
+        r["status"] = json!("running");
+        r["reason"] = json!(reason);
+        r["next"] = json!(next);
+    });
+    let status = json_of(&e.igris(&["status", &id]));
+    assert_eq!(status["reason"], reason);
+    assert_eq!(status["next"], next);
+
+    let missing = e.repo.join("missing.toml");
+    for yes in [false, true] {
+        let mut args = vec!["continue", id.as_str()];
+        if yes {
+            args.push("--yes");
+        }
+        let assert_refused = |o: Output| {
+            assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+            assert_eq!(
+                json_of(&o)["error"],
+                "Task workspace setup did not complete. If the original run has stopped, start a new `igris run`."
+            );
+        };
+        assert_refused(e.raw(&args, &[]));
+        args.extend(["--config", missing.to_str().unwrap()]);
+        assert_refused(e.igris(&args));
+    }
+    assert!(e.fake.calls().is_empty());
+}
+
+#[test]
 fn the_smoke_script_is_valid_sh_and_names_the_trust_step() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/smoke.sh");
     let text = fs::read_to_string(&script).expect("scripts/smoke.sh exists");
