@@ -370,6 +370,13 @@ pub enum Effect {
 }
 
 pub fn update(s: &mut State, a: Action) -> Effect {
+    if (s.size.0 < super::MIN_WIDTH || s.size.1 < super::MIN_HEIGHT)
+        && (matches!(a, Action::Yes | Action::ChainConfirm)
+            || (a == Action::Quit && s.overlay == Some(Overlay::Confirm(Confirm::Discard))))
+    {
+        return Effect::None;
+    }
+
     let before = s.screen;
     s.review.show_lock_notice = false;
     let mut effect = update_inner(s, a);
@@ -767,6 +774,24 @@ mod tests {
         assert_eq!(update(&mut s, Action::No), Effect::None);
         assert_eq!(s.overlay, None);
         update(&mut s, Action::Quit);
+        assert_eq!(update(&mut s, Action::Yes), Effect::Quit);
+    }
+
+    #[test]
+    fn discard_waits_until_the_confirmation_fits_after_resize() {
+        let mut s = state();
+        s.dirty = true;
+        assert_eq!(update(&mut s, Action::Quit), Effect::None);
+        assert_eq!(s.overlay, Some(Overlay::Confirm(Confirm::Discard)));
+        s.size = (79, 23);
+        s.review.show_lock_notice = true;
+        let before = s.clone();
+        assert_eq!(update(&mut s, Action::Yes), Effect::None);
+        assert_eq!(s, before);
+        assert_eq!(update(&mut s, Action::Quit), Effect::None);
+        assert_eq!(s, before);
+
+        s.size = (80, 24);
         assert_eq!(update(&mut s, Action::Yes), Effect::Quit);
     }
 

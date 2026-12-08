@@ -677,6 +677,28 @@ mod tests {
     }
 
     #[test]
+    fn install_waits_until_the_confirmation_fits_after_resize() {
+        let mut s = herdr_missing();
+        assert_eq!(step(&mut s, Action::Activate), Effect::None);
+        assert_eq!(
+            s.overlay,
+            Some(Overlay::Confirm(Confirm::InstallTool("herdr")))
+        );
+        s.size = (79, 23);
+        let before = s.clone();
+        assert_eq!(step(&mut s, Action::Yes), Effect::None);
+        assert_eq!(s, before);
+
+        s.size = (80, 24);
+        assert_eq!(step(&mut s, Action::Yes), Effect::Install("herdr"));
+        assert!(matches!(
+            s.tools.installs.get("herdr"),
+            Some(Install::Running(_))
+        ));
+        assert_eq!(s.overlay, None);
+    }
+
+    #[test]
     fn the_command_is_shown_as_a_shell_would_take_it() {
         assert_eq!(
             quote_cmd(&["sh", "-c", "curl -fsSL https://herdr.dev/install.sh | sh"]),

@@ -41,7 +41,7 @@ pub enum Action {
     Chain(super::chain::model::Want),
     /// A click on an option of the chain's question: the highlight moves there. Mouse only.
     ChainPick(usize),
-    /// A click on the chain's action row: the same as Enter. Mouse only.
+    /// Enter or a click on the chain's action row.
     ChainConfirm,
     /// A click on an answered line of the chain: that question is asked again. Mouse only.
     ChainTo(usize),

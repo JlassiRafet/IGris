@@ -163,6 +163,7 @@ pub fn switch_target(s: &mut State) {
 /// The write the planned change asks for, or why there is none. Shared with the chain.
 pub fn write(s: &mut State) -> Effect {
     match &s.review.change {
+        _ if s.size.0 < super::MIN_WIDTH || s.size.1 < super::MIN_HEIGHT => Effect::None,
         Some(c) if c.existing.as_deref() == Some(c.new.as_str()) => {
             s.toast = Some("Nothing to apply: the file already matches.".into());
             Effect::None
@@ -491,6 +492,10 @@ mod tests {
         s.pipeline.form.as_mut().unwrap().base = crate::tui::input::Input::new("trunk");
         crate::tui::pipeline_screen::refresh(&mut s);
         app_update(&mut s, Action::NextField); // focus the button
+        s.size = (79, 23);
+        assert_eq!(app_update(&mut s, Action::Activate), Effect::None);
+        assert_eq!(app_update(&mut s, Action::Select(1)), Effect::None);
+        s.size = (80, 24);
         let Effect::Write(change) = app_update(&mut s, Action::Activate) else {
             panic!("no write")
         };
