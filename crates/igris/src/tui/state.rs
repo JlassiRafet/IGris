@@ -62,12 +62,7 @@ pub enum Confirm {
     Discard,
     Install,
     SampleTask,
-    ApproveTask {
-        id: String,
-        sha: String,
-        task: String,
-        risky_paths: usize,
-    },
+    ApproveTask(super::home::Approval),
     /// Install this tool from the Tools step, in the background.
     InstallTool(&'static str),
     /// Pull this model (a place in the fit table) with Ollama, in the background.
@@ -407,41 +402,28 @@ fn update_inner(s: &mut State, a: Action) -> Effect {
             if s.screen == Screen::Home && s.overlay.is_none() && !s.home_view.focused =>
         {
             match s.home_view.approval() {
-                Ok((id, sha, task, risky_paths)) => {
+                Ok(approval) => {
                     const COMMIT_WIDTH: u16 = 8 + 40 + 2;
                     if super::approval_overlay_width(s.size.0) < COMMIT_WIDTH {
                         s.home_view.open_notice(&format!("Make the terminal at least {COMMIT_WIDTH} columns wide to see the full commit before approving."));
                         return Effect::None;
                     }
                     s.cursor = 0;
-                    s.overlay = Some(Overlay::Confirm(Confirm::ApproveTask {
-                        id,
-                        sha,
-                        task,
-                        risky_paths,
-                    }));
+                    s.overlay = Some(Overlay::Confirm(Confirm::ApproveTask(approval)));
                 }
                 Err(reason) => s.home_view.open_notice(reason),
             }
             Effect::None
         }
         Action::Up | Action::Down
-            if matches!(
-                s.overlay,
-                Some(Overlay::Confirm(Confirm::ApproveTask { .. }))
-            ) =>
+            if matches!(s.overlay, Some(Overlay::Confirm(Confirm::ApproveTask(_)))) =>
         {
             s.cursor = 1 - s.cursor.min(1);
             Effect::None
         }
-        Action::Yes
-            if matches!(
-                s.overlay,
-                Some(Overlay::Confirm(Confirm::ApproveTask { .. }))
-            ) =>
-        {
-            if let Some(Overlay::Confirm(Confirm::ApproveTask { id, sha, .. })) = s.overlay.take() {
-                Effect::MergeTask(id, sha)
+        Action::Yes if matches!(s.overlay, Some(Overlay::Confirm(Confirm::ApproveTask(_)))) => {
+            if let Some(Overlay::Confirm(Confirm::ApproveTask(a))) = s.overlay.take() {
+                Effect::MergeTask(a.id, a.sha)
             } else {
                 Effect::None
             }

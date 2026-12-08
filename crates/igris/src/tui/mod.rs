@@ -230,30 +230,18 @@ fn draw_overlay(f: &mut Frame, area: Rect, o: &Overlay, s: &State, t: &Theme, hi
                 (rows.len() as u16 + 4).min(area.height),
             )
         }
-        Overlay::Confirm(state::Confirm::ApproveTask {
-            task,
-            sha,
-            risky_paths,
-            ..
-        }) => (
-            "Approve merge?".into(),
-            vec![
-                Line::from(format!("Task: {}", widgets::fit(t, task, 65))),
-                Line::from(format!("Commit: {sha}")),
-                Line::from(if *risky_paths == 0 {
-                    "Risky paths: not recorded; read the diff first".to_owned()
-                } else {
-                    format!("Risky paths: {risky_paths} (listed above)")
-                }),
-                Line::from(if s.cursor == 0 {
-                    "> No     Yes (y)"
-                } else {
-                    "  No   > Yes (y)"
-                }),
-            ],
-            approval_overlay_width(area.width),
-            7,
-        ),
+        Overlay::Confirm(state::Confirm::ApproveTask(a)) => {
+            let w = approval_overlay_width(area.width);
+            let lines = home::approval_lines(
+                t,
+                a,
+                s.cursor != 0,
+                usize::from(w.saturating_sub(4)),
+                area.height,
+            );
+            let h = lines.len() as u16 + 2;
+            ("Approve merge?".into(), lines, w, h)
+        }
         Overlay::Confirm(state::Confirm::Discard) => (
             "Discard changes?".into(),
             vec![Line::from("You have unsaved changes. Quit anyway? (y / n)")],
@@ -469,7 +457,7 @@ fn run_id_parts(secs: u64, nanos: u32, pid: u32, counter: u64) -> String {
 fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
     if matches!(
         s.overlay,
-        Some(Overlay::Confirm(state::Confirm::ApproveTask { .. }))
+        Some(Overlay::Confirm(state::Confirm::ApproveTask(_)))
     ) && k.modifiers == event::KeyModifiers::NONE
     {
         match k.code {

@@ -34,6 +34,151 @@ struct Launch {
     started: bool,
 }
 
+/// What the owner is asked to approve, cleaned for the screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approval {
+    pub id: String,
+    pub sha: String,
+    pub task: String,
+    pub reason: String,
+    pub paths: Vec<String>,
+}
+
+/// The lines of the "Approve merge?" box: the task, why it waits, the exact commit and the risky
+/// paths of that commit, then the choice. `max_height` is the whole box. Risky paths use up to 10
+/// rows, including any overflow summary, and give way first.
+pub fn approval_lines(
+    t: &Theme,
+    a: &Approval,
+    yes: bool,
+    inner: usize,
+    max_height: u16,
+) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::text::Line;
+    let mut out = vec![Line::from(widgets::fit(
+        t,
+        &format!("Task: {}", a.task),
+        inner,
+    ))];
+    let reason = if a.reason.is_empty() {
+        "none recorded".to_owned()
+    } else {
+        a.reason.clone()
+    };
+    for (i, row) in wrap(&reason, inner.saturating_sub(8), 3)
+        .into_iter()
+        .enumerate()
+    {
+        out.push(Line::from(if i == 0 {
+            format!("Reason: {row}")
+        } else {
+            format!("        {row}")
+        }));
+    }
+    out.push(Line::from(format!("Commit: {}", a.sha)));
+    if a.paths.is_empty() {
+        out.push(Line::from(widgets::fit(
+            t,
+            "Risky paths: not recorded; read the diff before approving.",
+            inner,
+        )));
+    } else {
+        out.push(Line::from(format!("Risky paths ({}):", a.paths.len())));
+        // Borders, the blank row and the choice take 4 more rows.
+        let room = usize::from(max_height)
+            .saturating_sub(out.len() + 4)
+            .clamp(1, 10);
+        let shown = if a.paths.len() <= room {
+            a.paths.len()
+        } else {
+            room - 1
+        };
+        for p in a.paths.iter().take(shown) {
+            out.push(Line::from(widgets::fit_path(t, &format!("  {p}"), inner)));
+        }
+        if a.paths.len() > shown {
+            out.push(Line::from(widgets::fit(
+                t,
+                &format!(
+                    "  +{} more: igris status -- {}",
+                    a.paths.len() - shown,
+                    a.id
+                ),
+                inner,
+            )));
+        }
+    }
+    out.push(Line::from(""));
+    out.push(Line::from(if yes {
+        "  No   > Yes (y)"
+    } else {
+        "> No     Yes (y)"
+    }));
+    out
+}
+
+/// `text` in rows of at most `width` columns, at most `rows` of them; the last ends in an ellipsis
+/// when words were left out.
+fn wrap(text: &str, width: usize, rows: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    let width = width.max(8);
+    let mut out: Vec<String> = Vec::new();
+    let mut cut = false;
+    for word in text.split_whitespace() {
+        let fits = out
+            .last()
+            .is_some_and(|l| l.width() + 1 + word.width() <= width);
+        if fits {
+            let last = out.last_mut().expect("checked");
+            last.push(' ');
+            last.push_str(word);
+        } else if out.len() == rows {
+            cut = true;
+            break;
+        } else {
+            out.push(word.to_owned());
+        }
+    }
+    if cut && let Some(last) = out.last_mut() {
+        last.push('…');
+    }
+    for row in &mut out {
+        if row.width() > width {
+            *row = widgets::ellipsize(row, width);
+        }
+    }
+    out
+}
+
+/// The detail under the task list for a task that waits for a yes. It carries the same evidence
+/// as the box (reason, commit, a few paths) so the list never hides what `a` will ask about.
+fn approval_detail(report: &Report) -> String {
+    let task = clean(&report.task);
+    let reason = clean(&report.reason);
+    let Some(sha) = &report.head_sha else {
+        return format!("Task: {task}\nStatus: Held before start\n{HELD_HOW}\nReason: {reason}");
+    };
+    let paths = if report.risky_paths.is_empty() {
+        "not recorded for this task; read the diff before approving.".to_owned()
+    } else {
+        let mut line = report
+            .risky_paths
+            .iter()
+            .take(3)
+            .map(|p| clean(p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if report.risky_paths.len() > 3 {
+            line.push_str(&format!(" +{} more", report.risky_paths.len() - 3));
+        }
+        line
+    };
+    format!(
+        "Task: {task}\nStatus: Needs approval\nReason: {reason}\nCommit: {}\nRisky paths: {paths}\nPress a to review and approve.",
+        clean(sha)
+    )
+}
+
 fn normalized(path: &Path) -> PathBuf {
     if let Ok(path) = path.canonicalize() {
         return path;
@@ -117,6 +262,14 @@ fn status(status: Status) -> &'static str {
     }
 }
 
+/// Waiting for a yes before any work: no commit exists yet (a finished task that waits has one).
+fn held_before_start(report: &Report) -> bool {
+    report.status == Status::NeedsApproval && report.head_sha.is_none()
+}
+
+/// How a held task is started. Home cannot: it never passes `--approved`.
+const HELD_HOW: &str = "Nothing has run. Home cannot start it. In a shell, run igris run --approved and give the task as one quoted --task argument.";
+
 fn interrupted(home: Option<&Path>, report: &Report) -> bool {
     if report.status != Status::Running || !igris_core::orchestrate::valid_id(&report.id) {
         return false;
@@ -141,6 +294,8 @@ fn interrupted(home: Option<&Path>, report: &Report) -> bool {
 fn display_status(home: Option<&Path>, report: &Report) -> &'static str {
     if interrupted(home, report) {
         "Interrupted"
+    } else if held_before_start(report) {
+        "Held before start"
     } else {
         status(report.status)
     }
@@ -306,7 +461,7 @@ impl HomeUi {
         self.refresh_launches(home, repo);
     }
 
-    pub fn approval(&self) -> Result<(String, String, String, usize), &'static str> {
+    pub fn approval(&self) -> Result<Approval, &'static str> {
         let r = self
             .reports
             .get(self.selected)
@@ -320,7 +475,7 @@ impl HomeUi {
         let sha = r
             .head_sha
             .as_deref()
-            .ok_or("Held before it started; start it again from the task box.")?;
+            .ok_or("Home cannot start it. In a shell, run igris run --approved with the task as one quoted --task argument.")?;
         if r.checks.exit != Some(0) || r.verdict.as_deref() != Some("approve") {
             return Err("This task needs passing checks and an approving review.");
         }
@@ -330,12 +485,13 @@ impl HomeUi {
         {
             return Err("Invalid task ID or commit.");
         }
-        Ok((
-            r.id.clone(),
-            sha.to_owned(),
-            clean(&r.task),
-            r.risky_paths.len(),
-        ))
+        Ok(Approval {
+            id: r.id.clone(),
+            sha: sha.to_owned(),
+            task: clean(&r.task),
+            reason: clean(&r.reason),
+            paths: r.risky_paths.iter().map(|p| clean(p)).collect(),
+        })
     }
 
     pub fn merging(&mut self, job: crate::job::JobId) {
@@ -530,24 +686,28 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         let report = &ui.reports[ui.selected];
         let probe_area = Rect::new(0, 0, area.width, max_detail);
         let mut probe = Buffer::empty(probe_area);
-        Paragraph::new(format!(
-            "Task: {}\nStatus: {}\nNext: {}\nReason: {}",
-            widgets::fit(
-                t,
-                &clean(&report.task),
-                area.width.saturating_sub(6) as usize
-            ),
-            display_status(ui.home.as_deref(), report),
-            if interrupted(ui.home.as_deref(), report) {
-                format!(
-                    "Home was closed while it ran; run igris continue {}",
-                    clean(&report.id)
-                )
-            } else {
-                clean_command(&report.next)
-            },
-            clean(&report.reason),
-        ))
+        Paragraph::new(if report.status == Status::NeedsApproval {
+            approval_detail(report)
+        } else {
+            format!(
+                "Task: {}\nStatus: {}\nNext: {}\nReason: {}",
+                widgets::fit(
+                    t,
+                    &clean(&report.task),
+                    area.width.saturating_sub(6) as usize
+                ),
+                display_status(ui.home.as_deref(), report),
+                if interrupted(ui.home.as_deref(), report) {
+                    format!(
+                        "Home was closed while it ran; run igris continue {}",
+                        clean(&report.id)
+                    )
+                } else {
+                    clean_command(&report.next)
+                },
+                clean(&report.reason),
+            )
+        })
         .wrap(Wrap { trim: false })
         .render(probe_area, &mut probe);
         let used = if area.width == 0 {
@@ -644,35 +804,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         detail.height -= 1;
     }
     if report.status == Status::NeedsApproval {
-        let text = if let Some(sha) = &report.head_sha {
-            let paths = if report.risky_paths.is_empty() {
-                "not recorded for this task; read the diff before approving.".to_owned()
-            } else {
-                report
-                    .risky_paths
-                    .iter()
-                    .map(|p| clean(p))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            format!(
-                "Task: {}\nStatus: Needs approval\nCommit: {}\nRisky paths: {}\nReason: {}",
-                widgets::fit(
-                    t,
-                    &clean(&report.task),
-                    detail.width.saturating_sub(6) as usize
-                ),
-                clean(sha),
-                paths,
-                clean(&report.reason)
-            )
-        } else {
-            format!(
-                "Task: {}\nStatus: Needs approval\nHeld before it started; start it again from the task box.\nReason: {}",
-                clean(&report.task),
-                clean(&report.reason)
-            )
-        };
+        let text = approval_detail(report);
         if detail.width > 0 && detail.height > 0 {
             let probe_area = Rect::new(0, 0, detail.width, detail.height.saturating_add(1));
             let mut probe = Buffer::empty(probe_area);
@@ -1492,14 +1624,19 @@ mod tests {
                 .map(|y| (0..80).map(|x| b[(x, y)].symbol()).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let expected = if paths.is_empty() {
-                "Risky paths: not recorded; read the diff first"
+            // The box keeps what was shown when it opened, even if the report changes under it.
+            let expected: &[&str] = if paths.is_empty() {
+                &["Risky paths: not recorded; read the diff before approving."]
             } else {
-                "Risky paths: 2 (listed above)"
+                &["Risky paths (2):", "auth/a", "auth/b"]
             };
-            for expected in [expected, "Task: first second", sha, "> No     Yes (y)"] {
+            for expected in expected
+                .iter()
+                .chain(&["Task: first second", sha, "> No     Yes (y)"])
+            {
                 assert!(text.contains(expected), "{expected}: {text}");
             }
+            assert!(!text.contains("listed above"), "{text}");
         }
     }
 
@@ -1533,9 +1670,11 @@ mod tests {
             .join("\n");
         assert!(text.contains(&format!("Commit: {sha}")), "{text}");
         assert!(
-            text.contains("... more; run igris status -- -id for all"),
+            text.contains("auth/very-long-path-0/sensitive-file.rs"),
             "{text}"
         );
+        assert!(text.contains("+47 more"), "{text}");
+        assert!(!text.contains("auth/very-long-path-49"), "{text}");
     }
 
     #[test]
@@ -1615,7 +1754,7 @@ mod tests {
                 .notice
                 .as_ref()
                 .unwrap()
-                .contains("before it started")
+                .contains("with the task as one quoted --task argument.")
         );
         let sha = "0123456789abcdef0123456789abcdef01234567";
         s.home_view.reports[0].head_sha = Some(sha.into());
@@ -1895,6 +2034,192 @@ mod tests {
         assert!(text.contains("good"), "{text}");
         assert!(text.contains("1 task file(s) could not be read"), "{text}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    const SHA: &str = "3f9c2a1b7d4e8a60c5b1f2e9d7a4c3b8e6f01234";
+
+    /// Home as the app builds it: reports read from a real folder, so the live log is open.
+    fn approval_home(
+        label: &str,
+        size: (u16, u16),
+        edit: impl Fn(&mut Report),
+    ) -> (State, std::path::PathBuf) {
+        let root = igris_core::testdir::make(label);
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        let mut report = fixture("t1-risky", &root);
+        report.task = "Migrate the users table".into();
+        report.status = Status::NeedsApproval;
+        report.head_sha = Some(SHA.into());
+        report.reviewed_sha = Some(SHA.into());
+        report.checks.exit = Some(0);
+        report.verdict = Some("approve".into());
+        report.reason = "the work touches risky paths: db/migrations/001.sql".into();
+        report.risky_paths = vec!["db/migrations/001.sql".into(), ".github/ci.yml".into()];
+        edit(&mut report);
+        std::fs::write(
+            root.join("tasks/t1-risky.json"),
+            serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        let mut s = State::new(size);
+        s.screen = super::super::state::Screen::Home;
+        s.home_view = HomeUi::load(&root, &root);
+        // The app's log worker follows the selected task: with it the log takes the room below.
+        let report = s.home_view.reports[0].clone();
+        s.home_view.apply_log(LogView {
+            id: report.id.clone(),
+            report: Some(report),
+            ..Default::default()
+        });
+        (s, root)
+    }
+
+    fn screen(s: &State) -> String {
+        let (w, h) = s.size;
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    s,
+                    &Theme::detect(&Env::default()),
+                    &mut HitMap::default(),
+                )
+            })
+            .unwrap();
+        let b = terminal.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_approval_screen_shows_reason_commit_and_risky_paths_before_asking() {
+        use super::super::state::{Effect, Overlay, update};
+        for size in [(80, 24), (100, 30), (120, 50)] {
+            let (mut s, root) = approval_home("approval-screen", size, |_| {});
+            // The list's own detail already says what is being approved.
+            let list = screen(&s);
+            for needed in [
+                "Reason: the work touches risky paths: db/migrations/001.sql",
+                &format!("Commit: {SHA}"),
+                "db/migrations/001.sql",
+                ".github/ci.yml",
+            ] {
+                assert!(
+                    list.contains(needed),
+                    "{size:?} list lacks {needed}:\n{list}"
+                );
+            }
+            // The confirmation shows it again, with the choice, and asks nothing before.
+            assert_eq!(update(&mut s, Action::ApproveTask), Effect::None);
+            assert!(matches!(s.overlay, Some(Overlay::Confirm(_))), "{size:?}");
+            let confirm = screen(&s);
+            for needed in [
+                "Approve merge?",
+                "Task: Migrate the users table",
+                "Reason: the work touches risky paths: db/migrations/001.sql",
+                &format!("Commit: {SHA}"),
+                "Risky paths (2)",
+                "db/migrations/001.sql",
+                ".github/ci.yml",
+                "> No     Yes (y)",
+            ] {
+                assert!(
+                    confirm.contains(needed),
+                    "{size:?} box lacks {needed}:\n{confirm}"
+                );
+            }
+            assert!(!confirm.contains("listed above"), "{size:?}:\n{confirm}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn approval_reason_wrap_shortens_an_oversized_word_before_the_last_row() {
+        use unicode_width::UnicodeWidthStr;
+
+        let width = 10;
+        let rows = wrap("理由理由理由 short words", width, 3);
+
+        assert!(rows.iter().all(|row| row.width() <= width), "{rows:?}");
+        assert_eq!(rows, ["理由理由…", "short", "words"]);
+    }
+
+    #[test]
+    fn a_long_list_of_risky_paths_still_fits_the_box_and_says_how_many_are_left() {
+        use super::super::state::update;
+        let (mut s, root) = approval_home("approval-many", (80, 24), |r| {
+            r.risky_paths = (0..40).map(|i| format!("auth/file-{i}.rs")).collect();
+            r.reason = "word ".repeat(40);
+        });
+        update(&mut s, Action::ApproveTask);
+        let confirm = screen(&s);
+        for needed in [
+            "word wor…",
+            "Risky paths (40)",
+            "auth/file-0.rs",
+            "more",
+            &format!("Commit: {SHA}"),
+            "> No     Yes (y)",
+        ] {
+            assert!(confirm.contains(needed), "box lacks {needed}:\n{confirm}");
+        }
+        assert!(!confirm.contains("auth/file-39.rs"), "{confirm}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_commit_with_no_recorded_paths_says_so_and_still_names_the_commit() {
+        use super::super::state::update;
+        let (mut s, root) = approval_home("approval-none", (80, 24), |r| r.risky_paths.clear());
+        update(&mut s, Action::ApproveTask);
+        let confirm = screen(&s);
+        for needed in [
+            "Risky paths: not recorded",
+            "read the diff",
+            &format!("Commit: {SHA}"),
+        ] {
+            assert!(confirm.contains(needed), "box lacks {needed}:\n{confirm}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_task_held_before_start_does_not_say_to_start_it_from_the_task_box() {
+        use super::super::state::{Effect, update};
+        for size in [(80, 24), (120, 40)] {
+            let (mut s, root) = approval_home("approval-held", size, |r| {
+                r.head_sha = None;
+                r.reviewed_sha = None;
+                r.checks.exit = None;
+                r.verdict = None;
+                r.risky_paths.clear();
+                r.reason = "the task text has the risky word 'migrat'".into();
+            });
+            let list = screen(&s);
+            assert!(!list.contains("task box"), "{size:?}:\n{list}");
+            for needed in [
+                "Status: Held before start",
+                "Nothing has run",
+                "Home cannot start it",
+                "In a shell, run igris run",
+                "one quoted --task",
+                "the risky word 'migrat'",
+            ] {
+                assert!(list.contains(needed), "{size:?} lacks {needed}:\n{list}");
+            }
+            assert_eq!(update(&mut s, Action::ApproveTask), Effect::None);
+            assert_eq!(
+                s.home_view.notice.as_deref(),
+                Some(
+                    "Home cannot start it. In a shell, run igris run --approved with the task as one quoted --task argument."
+                )
+            );
+            assert!(s.overlay.is_none());
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 }
 
