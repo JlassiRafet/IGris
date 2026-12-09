@@ -194,110 +194,57 @@ fn claim_path(home: &Path, held: &str) -> PathBuf {
     home.join("runs").join(held).join("started-as")
 }
 
-/// How long a claim may sit with no trace of its run before it counts as abandoned (Home was
-/// closed or crashed between taking the claim and starting the run).
-const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
-/// How long a claim marker may stay empty before it counts as an interrupted write.
-const INCOMPLETE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
-
-enum Claim {
-    None,
-    /// A run was started from this held task (or may be starting): the task is not approvable.
-    Active(String),
-    /// A marker nobody finished or no run followed: it holds nothing and can be taken over.
-    Stale,
-}
-
-/// Whether the run `run` left any trace: a report file of any kind, readable or not.
-fn run_left_trace(home: &Path, run: &str) -> bool {
-    !igris_core::orchestrate::valid_id(run)
-        || std::fs::symlink_metadata(home.join("tasks").join(format!("{run}.json"))).is_ok()
-}
-
-fn claim_state(home: &Path, held: &str) -> Claim {
+/// The run started from the held task `held`. Any marker counts, readable or not: a task whose
+/// start may have happened is never offered for approval again from Home (the shell route stays).
+pub fn started_as(home: &Path, held: &str) -> Option<String> {
     if !igris_core::orchestrate::valid_id(held) {
-        return Claim::None;
+        return None;
     }
     let path = claim_path(home, held);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return if path.exists() {
-            Claim::Stale
-        } else {
-            Claim::None
-        };
-    };
-    let age = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .unwrap_or_default();
-    let run = text.trim();
-    if run.is_empty() {
-        // Written in a moment: an empty marker that has stayed empty is an interrupted write.
-        return if age > INCOMPLETE_AFTER {
-            Claim::Stale
-        } else {
-            Claim::Active(String::new())
-        };
+    if std::fs::symlink_metadata(&path).is_err() {
+        return None;
     }
-    if !run_left_trace(home, run) && age > ABANDONED_AFTER {
-        return Claim::Stale;
-    }
-    Claim::Active(run.to_owned())
-}
-
-/// The run started from the held task `held`, while that claim stands.
-pub fn started_as(home: &Path, held: &str) -> Option<String> {
-    match claim_state(home, held) {
-        Claim::Active(run) => Some(run),
-        Claim::None | Claim::Stale => None,
-    }
+    Some(
+        std::fs::read_to_string(&path)
+            .map(|t| t.trim().to_owned())
+            .unwrap_or_default(),
+    )
 }
 
 /// Take the right to start the held task `held` as the run `run`. An error means it was already
-/// taken, or the marker could not be written; either way nothing is started. A marker that is
-/// stale (an interrupted write, or a start that left no trace for ten minutes) is taken over.
+/// taken, or the marker could not be made; either way nothing is started. The marker appears whole
+/// or not at all: its content is written to a file of its own and linked into place, and linking
+/// fails if the marker exists. There is no takeover: a marker stays until the run that took it
+/// proves it never started (see `release_start`), and otherwise the task is started from a shell.
 pub fn claim_start(home: &Path, held: &str, run: &str) -> std::io::Result<()> {
-    use std::io::Write;
     if !igris_core::orchestrate::valid_id(held) || !igris_core::orchestrate::valid_id(run) {
         return Err(std::io::Error::other("invalid id"));
     }
     let path = claim_path(home, held);
-    igris_core::private::create_dir_all(path.parent().expect("a claim has a folder"))?;
-    let create = || {
-        igris_core::private::file_options()
+    let dir = path.parent().expect("a claim has a folder");
+    igris_core::private::create_dir_all(dir)?;
+    let own = dir.join(format!("started-as.{run}.tmp"));
+    let result = (|| {
+        use std::io::Write;
+        let mut file = igris_core::private::file_options()
             .write(true)
             .create_new(true)
-            .open(&path)
-    };
-    let mut file = match create() {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !matches!(claim_state(home, held), Claim::Stale) {
-                return Err(e);
-            }
-            // Removing and creating again is still exclusive: of two Homes that both see the
-            // stale marker, only one `create_new` succeeds.
-            let _ = std::fs::remove_file(&path);
-            create()?
-        }
-        other => other?,
-    };
-    // A marker that could not be written whole would strand the task (it exists, so no one can
-    // claim again, and it names no run): take it back.
-    if let Err(e) = file
-        .write_all(run.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
+            .open(&own)?;
+        file.write_all(run.as_bytes())?;
+        file.sync_all()?;
         drop(file);
-        let _ = std::fs::remove_file(&path);
-        return Err(e);
-    }
-    Ok(())
+        std::fs::hard_link(&own, &path)
+    })();
+    let _ = std::fs::remove_file(&own);
+    result
 }
 
-/// Give the right back, when the run could not even be started.
-pub fn release_start(home: &Path, held: &str) {
-    if igris_core::orchestrate::valid_id(held) {
+/// Give the right back, only when the run that took it could not be started at all (the program
+/// did not run: nothing can be running), and only if the marker is still that run's own.
+pub fn release_start(home: &Path, held: &str, run: &str) {
+    if igris_core::orchestrate::valid_id(held)
+        && std::fs::read_to_string(claim_path(home, held)).is_ok_and(|t| t.trim() == run)
+    {
         let _ = std::fs::remove_file(claim_path(home, held));
     }
 }
@@ -422,7 +369,7 @@ fn approval_detail(report: &Report, home: Option<&Path>) -> String {
     let Some(sha) = &report.head_sha else {
         if let Some(run) = home.and_then(|h| started_as(h, &report.id)) {
             return format!(
-                "Task: {task}\nStatus: Started\nYou approved its start: it runs as a new task ({}).\nReason it was held: {reason}",
+                "Task: {task}\nStatus: Started\nYou approved its start: it runs as a new task ({}). If it did not run, start it from a shell with igris run --approved.\nReason it was held: {reason}",
                 clean(&run)
             );
         }
@@ -692,14 +639,14 @@ impl HomeUi {
                 }
             } else {
                 self.launches[index].failed = true;
-                // The run has ended. It used the start if it left any trace (a report file, even an
-                // unreadable one); a run that left none did not start, and the task can be
-                // approved again. A claim that cannot be decided stays, and ages out.
+                // A program that could not be started at all ran nothing: the task can be approved
+                // again. Any other end keeps the claim (a run may have started, or have left a
+                // report), and the task is then started from a shell.
                 let run = self.launches[index].id.clone();
                 if let (Some(held), Some(home)) = (self.launches[index].held.take(), &self.home)
-                    && !run_left_trace(home, &run)
+                    && !end.started
                 {
-                    release_start(home, &held);
+                    release_start(home, &held, &run);
                 }
                 if let Some(line) = end.tail.iter().rev().find(|line| !line.trim().is_empty()) {
                     let json = serde_json::from_str::<serde_json::Value>(line).ok();
@@ -2684,7 +2631,7 @@ mod tests {
         assert_eq!(display_status(Some(&root), &reloaded.reports[0]), "Started");
         assert!(approval_detail(&reloaded.reports[0], Some(&root)).contains("t2-new"));
         // A run that could not be started gives the right back.
-        release_start(&root, "t1-risky");
+        release_start(&root, "t1-risky", "t2-new");
         assert!(HomeUi::load(&root, &root).selected_held());
         assert!(
             claim_start(&root, "../escape", "t2-new").is_err(),
@@ -2823,111 +2770,88 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn a_failed_start_gives_its_claim_back_but_a_run_that_left_a_report_keeps_it() {
-        let (mut s, root) = held_home("start-release", (80, 24), "Migrate the users table");
-        let job = crate::job::JobId(0x8000_0001);
-        claim_start(&root, "t1-risky", "t2-fast").unwrap();
-        s.home_view.starting_held(
-            job,
-            "t2-fast".into(),
-            "Migrate the users table".into(),
-            "t1-risky".into(),
-        );
-        let end = crate::job::JobEnd {
+    fn ended(started: bool) -> crate::job::JobEnd {
+        crate::job::JobEnd {
             code: Some(1),
             tail: vec!["igris: boom".into()],
             timed_out: false,
-            started: true,
-        };
-        // The run saved a report and ended before Home looked: it used the start.
-        let mut fast = s.home_view.reports[0].clone();
-        fast.id = "t2-fast".into();
-        fast.status = Status::Failed;
-        std::fs::write(
-            root.join("tasks/t2-fast.json"),
-            serde_json::to_vec(&fast).unwrap(),
-        )
-        .unwrap();
-        assert!(s.home_view.finish_job(job, &end));
-        assert!(
-            started_as(&root, "t1-risky").is_some(),
-            "kept: the run existed"
-        );
-        // A run that never produced a report did not start: the task can be approved again.
-        std::fs::remove_file(root.join("tasks/t2-fast.json")).unwrap();
-        let job = crate::job::JobId(0x8000_0002);
-        s.home_view.starting_held(
-            job,
-            "t3-never".into(),
-            "Migrate the users table".into(),
-            "t1-risky".into(),
-        );
-        assert!(s.home_view.finish_job(job, &end));
-        assert!(started_as(&root, "t1-risky").is_none(), "given back");
+            started,
+        }
+    }
+
+    #[test]
+    fn only_a_program_that_could_not_start_gives_the_claim_back() {
+        let (mut s, root) = held_home("start-release", (80, 24), "Migrate the users table");
+        let task = "Migrate the users table";
+        // The program ran (it may have saved a report, or have been killed first): the claim stays,
+        // with no report, with a good one and with one that cannot be read.
+        for (n, report) in [(1, None), (2, Some("{}")), (3, Some("{ not a report"))] {
+            let run = format!("t{n}-ran");
+            claim_start(&root, "t1-risky", &run).unwrap();
+            let job = crate::job::JobId(0x8000_0010 + n);
+            s.home_view
+                .starting_held(job, run.clone(), task.into(), "t1-risky".into());
+            if let Some(text) = report {
+                std::fs::write(root.join(format!("tasks/{run}.json")), text).unwrap();
+            }
+            assert!(s.home_view.finish_job(job, &ended(true)));
+            assert_eq!(started_as(&root, "t1-risky").as_deref(), Some(run.as_str()));
+            release_start(&root, "t1-risky", "someone-else");
+            assert!(
+                started_as(&root, "t1-risky").is_some(),
+                "not another run's to take"
+            );
+            std::fs::remove_file(root.join("runs/t1-risky/started-as")).unwrap();
+        }
+        // The program could not be started at all: nothing ran, so it is given back.
+        claim_start(&root, "t1-risky", "t4-spawn").unwrap();
+        let job = crate::job::JobId(0x8000_0020);
+        s.home_view
+            .starting_held(job, "t4-spawn".into(), task.into(), "t1-risky".into());
+        assert!(s.home_view.finish_job(job, &ended(false)));
+        assert_eq!(started_as(&root, "t1-risky"), None);
+        assert!(s.home_view.selected_held() || HomeUi::load(&root, &root).selected_held());
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn age(path: &Path, secs: u64) {
-        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+    #[test]
+    fn a_claim_is_whole_or_absent_and_nothing_takes_it_over() {
+        let (_s, root) = held_home("start-whole", (80, 24), "Migrate the users table");
+        let marker = root.join("runs/t1-risky/started-as");
+        claim_start(&root, "t1-risky", "t2-a").unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "t2-a");
+        assert!(claim_start(&root, "t1-risky", "t3-b").is_err());
+        let left: Vec<_> = std::fs::read_dir(root.join("runs/t1-risky"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["started-as"], "no temporary file is left behind");
+        // However old it is, and whatever state it is in, it still counts as a start.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(90_000);
         std::fs::OpenOptions::new()
             .write(true)
-            .open(path)
+            .open(&marker)
             .unwrap()
-            .set_modified(when)
+            .set_modified(old)
             .unwrap();
-    }
-
-    #[test]
-    fn a_report_that_exists_but_cannot_be_read_still_counts_as_a_started_run() {
-        let (mut s, root) = held_home("start-unreadable", (80, 24), "Migrate the users table");
-        claim_start(&root, "t1-risky", "t2-odd").unwrap();
-        let job = crate::job::JobId(0x8000_0003);
-        s.home_view.starting_held(
-            job,
-            "t2-odd".into(),
-            "Migrate the users table".into(),
-            "t1-risky".into(),
-        );
-        std::fs::write(root.join("tasks/t2-odd.json"), "{ not a report").unwrap();
-        let end = crate::job::JobEnd {
-            code: Some(1),
-            tail: vec![],
-            timed_out: false,
-            started: true,
-        };
-        assert!(s.home_view.finish_job(job, &end));
-        assert!(
-            started_as(&root, "t1-risky").is_some(),
-            "an unreadable report is still a trace: the claim stays"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_claim_that_was_abandoned_or_never_finished_can_be_taken_over_but_a_live_one_cannot() {
-        let (_s, root) = held_home("start-stale", (80, 24), "Migrate the users table");
-        let claim = root.join("runs/t1-risky/started-as");
-        // A fresh claim stands.
-        claim_start(&root, "t1-risky", "t2-a").unwrap();
-        assert!(claim_start(&root, "t1-risky", "t3-b").is_err());
-        // Ten minutes later with no trace of its run (Home died before the child started): stale.
-        age(&claim, 601);
-        assert_eq!(started_as(&root, "t1-risky"), None);
-        claim_start(&root, "t1-risky", "t3-b").unwrap();
-        assert_eq!(started_as(&root, "t1-risky").as_deref(), Some("t3-b"));
-        // An old claim whose run left a report is a started task, however old.
-        std::fs::write(root.join("tasks/t3-b.json"), "{}").unwrap();
-        age(&claim, 86_400);
-        assert_eq!(started_as(&root, "t1-risky").as_deref(), Some("t3-b"));
+        assert_eq!(started_as(&root, "t1-risky").as_deref(), Some("t2-a"));
         assert!(claim_start(&root, "t1-risky", "t4-c").is_err());
-        // An empty marker is a write in progress for a few seconds, then an interrupted one.
-        std::fs::write(&claim, "").unwrap();
-        assert!(started_as(&root, "t1-risky").is_some());
-        age(&claim, 30);
-        assert_eq!(started_as(&root, "t1-risky"), None);
-        claim_start(&root, "t1-risky", "t5-d").unwrap();
-        assert_eq!(started_as(&root, "t1-risky").as_deref(), Some("t5-d"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(
+                started_as(&root, "t1-risky").is_some(),
+                "unreadable still counts"
+            );
+            assert!(claim_start(&root, "t1-risky", "t5-d").is_err());
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::remove_file(&marker).unwrap();
+            // A dangling link in its place is a marker too, and is not replaced.
+            std::os::unix::fs::symlink(root.join("nowhere"), &marker).unwrap();
+            assert!(started_as(&root, "t1-risky").is_some());
+            assert!(claim_start(&root, "t1-risky", "t6-e").is_err());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2941,7 +2865,8 @@ mod tests {
             "日本語のタスク 123 “quoted” — dash…",
         ] {
             let (mut s, root) = held_home("start-argv", (120, 60), task);
-            update_to_confirm(&mut s);
+            super::super::state::update(&mut s, Action::ApproveTask);
+            assert!(s.overlay.is_some(), "{task}");
             let shown = screen(&s);
             // Every word of the task is on the screen, in order, and the effect carries the text.
             // (A wide character takes two cells, so compare without the blanks between cells.)
@@ -2967,11 +2892,6 @@ mod tests {
             );
             std::fs::remove_dir_all(root).unwrap();
         }
-    }
-
-    fn update_to_confirm(s: &mut State) {
-        super::super::state::update(s, Action::ApproveTask);
-        assert!(s.overlay.is_some());
     }
 
     #[test]
