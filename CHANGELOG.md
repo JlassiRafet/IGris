@@ -1,8 +1,12 @@
 # Changelog
 
-All notable changes are listed here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions: [Semantic Versioning](https://semver.org/).
+All notable changes are listed here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions: [Semantic Versioning](https://semver.org/). Before 1.0, a patch (0.1.x) is for compatible fixes and small changes, and a minor (0.x.0) is for a substantial feature or a breaking change; the notes then say what to change.
 
 ## [Unreleased]
+
+### Fixed
+- `igris run` saves its report before Herdr creates the worktree, so a stop in that window leaves a task to see and refuse (#251, #260).
+- Shortened text and the approval reason in Home never come out wider than the width they were cut to: an emoji sequence counts as two columns, a row never gets a second omission marker, and the approval box keeps its Reason label when there is no room for the text (#261).
 
 ## [0.1.2] - 2026-12-08
 
