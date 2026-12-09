@@ -50,10 +50,10 @@ irm https://raw.githubusercontent.com/JlassiRafet/IGris/main/scripts/install.ps1
 **From source** (needs Rust)
 
 ```sh
-cargo install --git https://github.com/JlassiRafet/IGris igris
+cargo install --git https://github.com/JlassiRafet/IGris --tag v0.1.2 igris
 ```
 
-This builds the `main` branch, which can be ahead of the latest release. Add `--tag` and a release tag (for example `--tag v0.1.1`) to build that release.
+This builds the release `v0.1.2`. Without `--tag` it builds the `main` branch, which can be ahead of the latest release and may hold unreleased changes.
 
 Set `IGRIS_VERSION` (for example `v0.1.0`) to pick a version. On Linux the download needs glibc 2.35 or newer; on an older system, build from source.
 
