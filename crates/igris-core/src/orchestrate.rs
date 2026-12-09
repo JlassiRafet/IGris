@@ -229,6 +229,17 @@ pub struct Report {
     pub builder: Option<String>,
 }
 
+impl Report {
+    /// The run has saved its startup report but has no workspace yet.
+    pub fn never_started(&self) -> bool {
+        self.status == Status::Running
+            && self.workspace.is_empty()
+            && self.worktree.as_os_str().is_empty()
+    }
+}
+
+pub const WORKSPACE_SETUP_RESUME_ERROR: &str = "Task workspace setup did not complete. If the original run has stopped, start a new `igris run`.";
+
 /// Agent screen text made safe to put in a report: terminal escape sequences and other control
 /// characters removed, the last five non-empty lines, each cut at 160 characters, joined by ` / `.
 pub fn sanitize(text: &str) -> String {
@@ -742,10 +753,28 @@ impl Orchestrator<'_> {
             self.save(&r)?;
             return Ok(r);
         }
-        let wt = self.herdr.worktree_create(repo, &r.branch, &r.base)?;
+        r.reason = "Workspace setup incomplete".into();
+        r.next = "If the run has stopped, start a new igris run.".into();
+        self.save(&r)?;
+        let wt = match self.herdr.worktree_create(repo, &r.branch, &r.base) {
+            Ok(wt) => wt,
+            Err(e) => {
+                r.status = Status::Failed;
+                r.reason = sanitize(&e.to_string());
+                r.next = format!(
+                    "Workspace setup failed and may have left a worktree or branch {0}; start a new igris run. To clean up, remove any leftover worktree first (`git worktree list`), then run `git branch -D {0}`.",
+                    r.branch
+                );
+                // Preserve the Herdr error even if saving the failure also fails.
+                let _ = self.save(&r);
+                return Err(e.into());
+            }
+        };
         r.workspace = wt.workspace_id;
         r.panes.builder = Some(wt.root_pane);
         r.worktree = wt.path;
+        r.reason.clear();
+        r.next.clear();
         self.save(&r)?;
         self.drive(&mut r)?;
         Ok(r)
@@ -754,6 +783,9 @@ impl Orchestrator<'_> {
     /// Continue a blocked or interrupted task from where it stopped.
     pub fn resume(&self, id: &str) -> Result<Report, OrchError> {
         let mut r = self.load(id)?;
+        if r.never_started() {
+            return Err(OrchError::Invalid(WORKSPACE_SETUP_RESUME_ERROR.into()));
+        }
         match r.status {
             Status::Done | Status::Merged => return Ok(r),
             Status::NeedsApproval if r.head_sha.is_some() => {
@@ -794,6 +826,9 @@ impl Orchestrator<'_> {
             return self.resume(id);
         }
         let mut r = self.load(id)?;
+        if r.never_started() {
+            return Err(OrchError::Invalid(WORKSPACE_SETUP_RESUME_ERROR.into()));
+        }
         if r.status != Status::Blocked {
             return Err(OrchError::Invalid(format!(
                 "task {id} is not blocked: --yes only answers the folder-trust dialog of a blocked task"

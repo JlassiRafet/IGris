@@ -33,7 +33,10 @@ use igris_core::decide::igris_home;
 use igris_core::events;
 use igris_core::git;
 use igris_core::herdr::Herdr;
-use igris_core::orchestrate::{Orchestrator, Report, Status, list_reports_with_ids, load_report};
+use igris_core::orchestrate::{
+    OrchError, Orchestrator, Report, Status, WORKSPACE_SETUP_RESUME_ERROR, list_reports_with_ids,
+    load_report,
+};
 use serde_json::{Value, json};
 use std::error::Error;
 use std::io::{BufRead, IsTerminal};
@@ -252,6 +255,9 @@ fn run(
 fn resume(id: &str, config: Option<&Path>, yes: bool) -> Out {
     let home = igris_home();
     let r = load_report(&home, id)?;
+    if r.never_started() {
+        return Err(OrchError::Invalid(WORKSPACE_SETUP_RESUME_ERROR.into()).into());
+    }
     // A task carries on under the config it started with, unless `--config` names another one.
     let saved = if config.is_none() {
         r.config.clone()

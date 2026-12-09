@@ -4,7 +4,7 @@ use common::{FIXTURES, FakeHerdr};
 use igris_core::config::Config;
 use igris_core::herdr::Herdr;
 use igris_core::judge::{Judge, JudgeError, Judgment, QUESTIONS};
-use igris_core::orchestrate::{Orchestrator, Stage, Status, parse_verdict};
+use igris_core::orchestrate::{OrchError, Orchestrator, Report, Stage, Status, parse_verdict};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -119,6 +119,79 @@ impl World {
 }
 
 const APPROVE: &str = "The change looks right.\n@TAG@: APPROVE\n";
+
+#[test]
+fn checkpoint_survives_stop_after_worktree_create() {
+    let w = world(true);
+    w.fake.queue_raw_ok("agent-read", APPROVE);
+    let snapshot = w.fake.dir.join("checkpoint.json");
+    let side = format!(
+        "cp {} {}",
+        igris_core::herdr::sh_quote(&w.home.join("tasks/checkpoint.json").to_string_lossy()),
+        igris_core::herdr::sh_quote(&snapshot.to_string_lossy())
+    );
+    let c = cfg();
+    let mut o = w.orch(&c);
+    o.herdr.bin = herdr_with_side_effect_on(&w, ("worktree", "create", "--cwd"), "", &side);
+    let r = o
+        .run_with_id(&w.repo, "add a dark mode toggle", false, Some("checkpoint"))
+        .unwrap();
+
+    let checkpoint: Report =
+        serde_json::from_slice(&fs::read(snapshot).expect("report saved before worktree create"))
+            .unwrap();
+    assert_eq!(
+        (checkpoint.status, checkpoint.stage),
+        (Status::Running, Stage::Build)
+    );
+    assert!(checkpoint.workspace.is_empty());
+    assert!(checkpoint.worktree.as_os_str().is_empty());
+    assert_eq!(checkpoint.panes, Default::default());
+    assert_eq!(checkpoint.reason, "Workspace setup incomplete");
+    assert_eq!(
+        checkpoint.next,
+        "If the run has stopped, start a new igris run."
+    );
+    assert_eq!(r.status, Status::Done);
+    assert!(r.reason.is_empty());
+    assert_eq!(r.next, "igris merge checkpoint");
+}
+
+#[test]
+fn worktree_create_error_records_failed() {
+    let w = world(false);
+    w.fake.fail_raw(
+        "worktree-create",
+        r#"{"error":{"code":"worktree_error","message":"\u001b[31mbranch already exists\u001b[0m"}}"#,
+    );
+    let c = cfg();
+    let o = w.orch(&c);
+    let err = o
+        .run_with_id(
+            &w.repo,
+            "add a dark mode toggle",
+            false,
+            Some("create-error"),
+        )
+        .unwrap_err();
+    let OrchError::Herdr(err) = err else {
+        panic!("expected the original Herdr error, got {err}");
+    };
+    assert_eq!(err.code, "worktree_error");
+    assert_eq!(err.message, "\u{1b}[31mbranch already exists\u{1b}[0m");
+
+    let r = o.load("create-error").unwrap();
+    assert_eq!(r.status, Status::Failed);
+    assert_eq!(
+        r.reason,
+        "herdr worktree_error: branch already exists (see `herdr status`; calls that change state are never retried automatically)"
+    );
+    assert_eq!(
+        r.next,
+        "Workspace setup failed and may have left a worktree or branch igris/create-error; start a new igris run. To clean up, remove any leftover worktree first (`git worktree list`), then run `git branch -D igris/create-error`."
+    );
+    assert_eq!(names(&events(&w, &r.id)), ["decided", "failed"]);
+}
 
 #[test]
 fn supplied_run_id_is_used_and_existing_or_invalid_ids_are_refused() {

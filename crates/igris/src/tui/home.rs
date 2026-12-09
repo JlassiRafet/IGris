@@ -271,7 +271,10 @@ fn held_before_start(report: &Report) -> bool {
 const HELD_HOW: &str = "Nothing has run. Home cannot start it. In a shell, run igris run --approved and give the task as one quoted --task argument.";
 
 fn interrupted(home: Option<&Path>, report: &Report) -> bool {
-    if report.status != Status::Running || !igris_core::orchestrate::valid_id(&report.id) {
+    if report.status != Status::Running
+        || report.never_started()
+        || !igris_core::orchestrate::valid_id(&report.id)
+    {
         return false;
     }
     let Some(home) = home else { return false };
@@ -793,6 +796,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
     );
     let mut detail = detail;
     if report.status == Status::Running
+        && !report.never_started()
         && let Some(note) = ui.stopped.get(&report.id)
         && detail.height > 0
     {
@@ -1218,6 +1222,7 @@ mod tests {
         std::fs::create_dir_all(root.join("tasks")).unwrap();
         let mut report = fixture("task-id", &root);
         report.status = Status::Running;
+        report.workspace = "workspace".into();
         let path = root.join("tasks/task-id.json");
         std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
         let marker = root.join("runs/task-id/interrupted");
@@ -1270,6 +1275,74 @@ mod tests {
             .unwrap();
         assert!(render().contains("Status: Running"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_report_with_neither_workspace_nor_worktree_never_started() {
+        let root = igris_core::testdir::make("never-started");
+        let mut report = fixture("never", &root);
+        report.status = Status::Running;
+        assert!(report.never_started());
+        report.worktree = root.join("wt");
+        assert!(!report.never_started());
+        report.worktree = Default::default();
+        report.workspace = "w".into();
+        assert!(!report.never_started());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_shows_startup_details_even_with_an_interrupted_marker() {
+        use super::super::state::{Effect, Screen, update};
+        let root = igris_core::testdir::make("checkpoint-view");
+        let mut report = fixture("checkpoint", &root);
+        report.status = Status::Running;
+        report.reason = "Workspace setup incomplete".into();
+        report.next = "If the run has stopped, start a new igris run.".into();
+        igris_core::orchestrate::save_report(&root, &report).unwrap();
+        let mut s = State::new((80, 24));
+        s.screen = Screen::Home;
+
+        for marked in [false, true] {
+            if marked {
+                let marker = root.join("runs/checkpoint/interrupted");
+                std::fs::write(marker, "1234567890").unwrap();
+            }
+            s.home_view = HomeUi::load(&root, &root);
+            for show_log in [false, true] {
+                if show_log {
+                    s.home_view.apply_log(LogView {
+                        id: report.id.clone(),
+                        report: Some(report.clone()),
+                        ..Default::default()
+                    });
+                    if marked {
+                        s.home_view.stopped.insert(
+                            report.id.clone(),
+                            "igris run stopped (code 7); see igris status".into(),
+                        );
+                    }
+                }
+                let view = screen(&s);
+                assert!(view.contains("| Running |"), "{view}");
+                assert!(view.contains("Status: Running"), "{view}");
+                assert!(
+                    view.contains("Reason: Workspace setup incomplete"),
+                    "{view}"
+                );
+                assert!(
+                    view.contains("Next: If the run has stopped, start a new igris run."),
+                    "{view}"
+                );
+                assert!(!view.contains("Interrupted"), "{view}");
+                assert!(!view.contains("igris continue"), "{view}");
+            }
+            assert_eq!(update(&mut s, Action::OpenAgent), Effect::None);
+            assert_eq!(
+                s.home_view.notice.as_deref(),
+                Some("This task has no agent pane.")
+            );
+        }
     }
 
     pub(super) fn fixture(id: &str, repo: &Path) -> Report {
