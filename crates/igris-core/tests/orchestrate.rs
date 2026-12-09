@@ -188,7 +188,7 @@ fn worktree_create_error_records_failed() {
     );
     assert_eq!(
         r.next,
-        "Workspace setup failed and may have left a worktree or branch igris/create-error; start a new igris run, and remove a leftover with `git branch -D` if needed."
+        "Workspace setup failed and may have left a worktree or branch igris/create-error; start a new igris run. To clean up, remove any leftover worktree first (`git worktree list`), then run `git branch -D igris/create-error`."
     );
     assert_eq!(names(&events(&w, &r.id)), ["decided", "failed"]);
 }

@@ -762,7 +762,7 @@ impl Orchestrator<'_> {
                 r.status = Status::Failed;
                 r.reason = sanitize(&e.to_string());
                 r.next = format!(
-                    "Workspace setup failed and may have left a worktree or branch {}; start a new igris run, and remove a leftover with `git branch -D` if needed.",
+                    "Workspace setup failed and may have left a worktree or branch {0}; start a new igris run. To clean up, remove any leftover worktree first (`git worktree list`), then run `git branch -D {0}`.",
                     r.branch
                 );
                 // Preserve the Herdr error even if saving the failure also fails.
