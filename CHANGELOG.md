@@ -10,6 +10,8 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 ### Changed
 - A task started with `igris run --approved` is now held for approval after the work if its final commit touches risky paths, like any other task, and waits for `igris merge <id> --approved` on that exact commit. Before, the start approval also waived the check of the paths, so a task that edited `.env` or `.github` ended `done` and merged without a second yes. A risky word in the task text is still covered by the start approval, and a task that finished as `done` before this change keeps that status. The merge outcome in `decisions.jsonl` records `start_approved` and `commit_approved` (#264).
 
+- Home: each list row now starts with the task's state and the task text, and ends with the file count and the last eight characters of its run ID. Before, a row started with the whole 44-character run ID, which left almost no room for the task at 80 columns. A row never wraps; a long task is cut with an ellipsis and the count and ID stay. The state word is painted by its state (waiting for you, finished, running) and is always shown as a word, so colour is never the only cue. The selected task's detail shows the full ID on its Status line.
+
 ### Fixed
 - `igris run` saves its report before Herdr creates the worktree, so a stop in that window leaves a task to see and refuse (#251, #260).
 - Shortened text and the approval reason in Home never come out wider than the width they were cut to: an emoji sequence counts as two columns, a row never gets a second omission marker, and the approval box keeps its Reason label when there is no room for the text (#261).
