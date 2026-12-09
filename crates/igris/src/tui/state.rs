@@ -63,6 +63,8 @@ pub enum Confirm {
     Install,
     SampleTask,
     ApproveTask(super::home::Approval),
+    /// Approve starting a task that was held before it started (the exact text is in the box).
+    ApproveStart(super::home::StartApproval),
     /// Install this tool from the Tools step, in the background.
     InstallTool(&'static str),
     /// Pull this model (a place in the fit table) with Ollama, in the background.
@@ -342,6 +344,8 @@ pub enum Effect {
     None,
     Quit,
     SubmitTask(String),
+    /// Start the held task with `igris run --approved`, as a new run, with exactly this text.
+    StartApproved(super::home::StartApproval),
     MergeTask(String, String),
     OpenAgent(String),
     Rescan,
@@ -406,6 +410,30 @@ fn update_inner(s: &mut State, a: Action) -> Effect {
     let discard = Some(Overlay::Confirm(Confirm::Discard));
     match a {
         Action::ApproveTask
+            if s.screen == Screen::Home
+                && s.overlay.is_none()
+                && !s.home_view.focused
+                && s.home_view.selected_held() =>
+        {
+            // A task held before it started: the box shows its whole text, and a yes starts
+            // exactly that text. Text that cannot be shown whole, or a window too small for it,
+            // gets a notice instead of a box.
+            match s.home_view.start_approval() {
+                Ok(approval) => {
+                    let inner =
+                        usize::from(super::approval_overlay_width(s.size.0).saturating_sub(4));
+                    if super::home::start_approval_fits(&approval, inner, s.size.1) {
+                        s.cursor = 0;
+                        s.overlay = Some(Overlay::Confirm(Confirm::ApproveStart(approval)));
+                    } else {
+                        s.home_view.open_notice(super::home::START_TOO_BIG);
+                    }
+                }
+                Err(reason) => s.home_view.open_notice(reason),
+            }
+            Effect::None
+        }
+        Action::ApproveTask
             if s.screen == Screen::Home && s.overlay.is_none() && !s.home_view.focused =>
         {
             match s.home_view.approval() {
@@ -423,7 +451,12 @@ fn update_inner(s: &mut State, a: Action) -> Effect {
             Effect::None
         }
         Action::Up | Action::Down
-            if matches!(s.overlay, Some(Overlay::Confirm(Confirm::ApproveTask(_)))) =>
+            if matches!(
+                s.overlay,
+                Some(Overlay::Confirm(
+                    Confirm::ApproveTask(_) | Confirm::ApproveStart(_)
+                ))
+            ) =>
         {
             s.cursor = 1 - s.cursor.min(1);
             Effect::None
@@ -431,6 +464,21 @@ fn update_inner(s: &mut State, a: Action) -> Effect {
         Action::Yes if matches!(s.overlay, Some(Overlay::Confirm(Confirm::ApproveTask(_)))) => {
             if let Some(Overlay::Confirm(Confirm::ApproveTask(a))) = s.overlay.take() {
                 Effect::MergeTask(a.id, a.sha)
+            } else {
+                Effect::None
+            }
+        }
+        Action::Yes if matches!(s.overlay, Some(Overlay::Confirm(Confirm::ApproveStart(_)))) => {
+            // The window may have shrunk since the box opened: the whole text must still show.
+            let inner = usize::from(super::approval_overlay_width(s.size.0).saturating_sub(4));
+            let fits = matches!(&s.overlay, Some(Overlay::Confirm(Confirm::ApproveStart(a)))
+                if super::home::start_approval_fits(a, inner, s.size.1));
+            if !fits {
+                s.home_view.open_notice(super::home::START_TOO_BIG);
+                return Effect::None;
+            }
+            if let Some(Overlay::Confirm(Confirm::ApproveStart(a))) = s.overlay.take() {
+                Effect::StartApproved(a)
             } else {
                 Effect::None
             }

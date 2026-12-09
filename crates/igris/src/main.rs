@@ -440,12 +440,15 @@ mod tests {
             "first\nsecond",
             "a\x1b[31mb",
         ] {
-            for run_id in ["run-1", "-x1"] {
-                let args = std::iter::once(std::ffi::OsString::from("igris"))
-                    .chain(crate::job::task_args(task, Path::new("."), run_id));
+            for (run_id, approved) in [("run-1", false), ("-x1", false), ("run-1", true)] {
+                let args = std::iter::once(std::ffi::OsString::from("igris")).chain(
+                    crate::job::task_args(task, Path::new("."), run_id, approved, None),
+                );
                 let cli = super::Cli::try_parse_from(args).unwrap();
+                // The task is one argument whatever it says, and `--approved` is the flag only
+                // when the owner approved this start, never because the text says so.
                 assert!(
-                    matches!(cli.cmd, Some(super::Cmd::Run { task: parsed, run_id: Some(id), .. }) if parsed == task && id == run_id)
+                    matches!(cli.cmd, Some(super::Cmd::Run { task: parsed, run_id: Some(id), approved: a, .. }) if parsed == task && id == run_id && a == approved)
                 );
             }
         }
