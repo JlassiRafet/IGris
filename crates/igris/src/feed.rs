@@ -16,17 +16,19 @@ use igris_core::orchestrate::{load_report, valid_id};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::error::Error;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
 const REASON_CHARS: usize = 80;
 const TEXT_CHARS: usize = 120;
 
-/// What the stream has read of one task: whole lines seen, and the file size at that read.
+/// What the stream has read of one task: whole lines seen, the bytes they take, and the file size
+/// at that read.
 #[derive(Default)]
 struct Seen {
     lines: usize,
+    offset: u64,
     len: u64,
     repo: Option<String>,
 }
@@ -61,9 +63,16 @@ fn runs(home: &Path) -> Vec<String> {
     let Ok(dir) = std::fs::read_dir(home.join("runs")) else {
         return Vec::new();
     };
-    dir.filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|id| valid_id(id))
-        .collect()
+    // `file_type` does not follow links: a link in the place of a task folder is not a task.
+    dir.filter_map(|e| {
+        let e = e.ok()?;
+        e.file_type()
+            .ok()?
+            .is_dir()
+            .then_some(e.file_name().into_string().ok()?)
+    })
+    .filter(|id| valid_id(id))
+    .collect()
 }
 
 /// The new complete lines of one task's event file as `(seq, ts, envelope)`, filtered.
@@ -82,21 +91,28 @@ fn fresh(
     if len == st.len {
         return Vec::new();
     }
+    // A file shorter than what was read was replaced: start it over.
+    if len < st.offset {
+        st.lines = 0;
+        st.offset = 0;
+    }
+    // Read only what is new. A line still being written has no newline yet: it is read again on
+    // the next pass, from where the last whole line ended.
     let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
+    if file.seek(SeekFrom::Start(st.offset)).is_err() || file.read_to_end(&mut bytes).is_err() {
         return Vec::new();
     }
     st.len = len;
-    // A line still being written has no newline yet: leave it for the next pass.
     let lines: Vec<&[u8]> = bytes
         .split_inclusive(|b| *b == b'\n')
         .filter(|l| l.ends_with(b"\n"))
         .collect();
-    let first = st.lines.min(lines.len());
-    st.lines = lines.len();
+    let first = st.lines;
+    st.lines += lines.len();
+    st.offset += lines.iter().map(|l| l.len() as u64).sum::<u64>();
     let mut out = Vec::new();
-    for (i, raw) in lines.iter().enumerate().skip(first) {
-        let seq = i + 1;
+    for (i, raw) in lines.iter().enumerate() {
+        let seq = first + i + 1;
         let Some(Value::Object(fields)) = crate::log::parse_line(raw) else {
             continue;
         };

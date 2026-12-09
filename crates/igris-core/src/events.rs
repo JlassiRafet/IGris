@@ -104,14 +104,11 @@ fn status_event(before: Option<&Report>, after: &Report) -> Option<(&'static str
 }
 
 /// The file is not empty and its last byte is not a newline. Reads that one byte, not the file.
-fn ends_mid_line(file: &Path) -> bool {
+fn ends_mid_line(f: &mut std::fs::File) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let mut b = [0u8; 1];
-    std::fs::File::open(file)
-        .and_then(|mut f| {
-            f.seek(SeekFrom::End(-1))?;
-            f.read_exact(&mut b)
-        })
+    f.seek(SeekFrom::End(-1))
+        .and_then(|_| f.read_exact(&mut b))
         .is_ok_and(|()| b[0] != b'\n')
 }
 
@@ -128,21 +125,39 @@ pub fn record(home: &Path, before: Option<&Report>, after: &Report) {
     let file = path(home, &after.id);
     let write = || -> std::io::Result<()> {
         crate::private::create_dir_all(file.parent().expect("event path has a parent"))?;
-        let mut f = crate::private::file_options().append(true).open(&file)?;
-        // An earlier append that failed half-way leaves a line without its newline: end it, so the
-        // first new record does not glue onto it.
-        if ends_mid_line(&file) {
-            f.write_all(b"\n")?;
+        let mut options = crate::private::file_options();
+        options.read(true).append(true);
+        no_block_no_follow(&mut options);
+        let mut f = options.open(&file)?;
+        // Checked on the opened handle: a FIFO or a link put in the file's place must not stall the
+        // task or send its events elsewhere.
+        if !f.metadata()?.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        // One write for the whole batch (in append mode it lands in one piece, so two saves of the
+        // same task cannot interleave their lines). An earlier append that failed half-way leaves a
+        // line without its newline: end it, so the first new record does not glue onto it.
+        let mut out = String::new();
+        if ends_mid_line(&mut f) {
+            out.push('\n');
         }
         for (name, mut fields) in events {
             fields["ts"] = json!(ts);
             fields["run"] = json!(after.id);
             fields["event"] = json!(name);
-            writeln!(f, "{fields}")?;
+            out.push_str(&format!("{fields}\n"));
         }
-        Ok(())
+        f.write_all(out.as_bytes())
     };
     let _ = write();
+}
+
+/// Open without waiting on a FIFO and without following a link in the last path component.
+fn no_block_no_follow(options: &mut std::fs::OpenOptions) {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    #[cfg(not(unix))]
+    let _ = options;
 }
 
 /// How long a run took, from its first valid event to its last. Skip torn lines and leave timing
@@ -173,13 +188,13 @@ pub fn seconds(home: &Path, id: &str) -> Option<u64> {
     Some(last.saturating_sub(first))
 }
 
-/// Open a regular file for reading, or `None` for anything else (a directory, a FIFO, a device).
-/// On Unix the open does not block, so a FIFO put in the event file's place cannot stall a caller.
+/// Open a regular file for reading, or an error for anything else (a directory, a FIFO, a device,
+/// a link). On Unix the open does not block, so a FIFO put in the event file's place cannot stall
+/// a caller.
 pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    no_block_no_follow(&mut options);
     let file = options.open(path)?;
     if file.metadata()?.is_file() {
         Ok(file)
@@ -269,6 +284,66 @@ mod tests {
         assert_eq!(
             events[0].1,
             json!({ "reason": "it touches auth/", "head": "1a2b3c4d5e6f", "files": 3 })
+        );
+    }
+
+    #[test]
+    fn saves_of_one_task_at_the_same_time_never_interleave_their_lines() {
+        let home = crate::testdir::make("concurrent");
+        let after = report("needs_approval", "report");
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..40 {
+                        record(&home, None, &after);
+                    }
+                });
+            }
+        });
+        let text = read(&home, "t1-ab").unwrap();
+        // A save that finds another's line still being written may end it with a newline of its
+        // own: the readers skip such an empty line, so only the records are counted.
+        let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+        // Each save of a first state writes `decided` and `needs_approval`.
+        assert_eq!(lines.len(), 8 * 40 * 2);
+        assert!(
+            lines
+                .iter()
+                .all(|l| serde_json::from_str::<Value>(l).is_ok()),
+            "a line is torn"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_a_link_in_the_place_of_the_event_file_does_not_stall_or_redirect_a_save() {
+        let home = crate::testdir::make("record-fifo");
+        let file = path(&home, "t1-ab");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = home.clone();
+        std::thread::spawn(move || {
+            record(&h, None, &report("needs_approval", "report"));
+            let _ = tx.send(());
+        });
+        // Before the fix the open waits for a reader forever.
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(()));
+        std::fs::remove_file(&file).unwrap();
+        let elsewhere = home.join("elsewhere");
+        std::fs::write(&elsewhere, "").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        record(&home, None, &report("needs_approval", "report"));
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "");
+        assert!(
+            open_regular(&file).is_err(),
+            "a link is not opened for reading"
         );
     }
 

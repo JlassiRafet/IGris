@@ -1482,3 +1482,30 @@ fn events_follow_picks_up_a_new_line_and_ends_when_the_reader_goes_away() {
     }
     assert!(child.wait().unwrap().success());
 }
+
+#[cfg(unix)]
+#[test]
+fn events_ignores_a_link_in_the_place_of_a_task_folder_or_its_event_file() {
+    let e = env();
+    let a = task_with_events(
+        &e,
+        "run the db migration",
+        "{\"ts\":300,\"run\":\"x\",\"event\":\"merged\"}\n",
+    );
+    let b = task_with_events(&e, "run the db migration again", "");
+    let outside = e.home.parent().unwrap().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        outside.join("events.jsonl"),
+        "{\"ts\":900,\"run\":\"x\",\"event\":\"merged\"}\n",
+    )
+    .unwrap();
+    // One task's event file is a link to a file elsewhere; another's folder is a link.
+    let file_b = e.home.join("runs").join(&b).join("events.jsonl");
+    fs::remove_file(&file_b).unwrap();
+    std::os::unix::fs::symlink(outside.join("events.jsonl"), &file_b).unwrap();
+    std::os::unix::fs::symlink(&outside, e.home.join("runs").join("t9-linked")).unwrap();
+    let got = lines_of(&e.igris(&["events"]));
+    let ids: Vec<_> = got.iter().map(|l| l["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [format!("{a}:1")]);
+}
