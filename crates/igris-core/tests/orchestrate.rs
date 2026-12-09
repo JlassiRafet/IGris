@@ -2056,7 +2056,15 @@ fn a_task_started_with_approved_still_waits_when_the_work_touches_a_risky_path()
         .unwrap();
     assert_eq!(r.status, Status::NeedsApproval, "{}", r.reason);
     assert!(r.approved, "the start approval is still on record");
-    assert!(r.head_sha.is_some(), "the exact commit the yes would cover");
+    let head = Command::new("git")
+        .args(["-C", w.wt.to_str().unwrap(), "rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        r.head_sha.as_deref(),
+        Some(String::from_utf8(head.stdout).unwrap().trim()),
+        "the exact commit the yes would cover"
+    );
     assert_eq!(r.risky_paths, vec!["db/migrations/001.sql".to_string()]);
     assert!(
         r.reason.contains("not these risky paths") && r.reason.contains("db/migrations/001.sql"),

@@ -136,9 +136,9 @@ pub fn run(
             "checks_exit": 0,
             "verdict": "approve",
             // Two different yeses: one before the work (`igris run --approved`), one for this
-            // commit (`igris merge --approved`, needed when the work touches risky paths).
+            // commit (`igris merge --approved`, required when the task waited for it).
             "start_approved": r.approved,
-            "commit_approved": waits,
+            "commit_approved": approved,
         }),
     )?;
     say!(

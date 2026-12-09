@@ -48,6 +48,10 @@ mod finish_tests {
     }
 
     fn finish_with_reviewed_sha(unreadable: bool) -> Report {
+        finish_with(unreadable, false)
+    }
+
+    fn finish_with(unreadable: bool, approved: bool) -> Report {
         let root = crate::testdir::make("finish-reviewed");
         let repo = root.join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -82,6 +86,7 @@ mod finish_tests {
         report.task = "speed up the user list".into();
         report.worktree = repo;
         report.base = base;
+        report.approved = approved;
         report.reviewed_sha = Some(if unreadable {
             "invalid-commit".into()
         } else {
@@ -100,6 +105,25 @@ mod finish_tests {
             ["db/migrations/later.sql", "db/migrations/reviewed.sql"]
         );
         assert!(report.reason.contains("db/migrations/later.sql"));
+    }
+
+    #[test]
+    fn a_start_approved_task_is_held_for_the_risky_paths_of_the_reviewed_commit() {
+        let report = finish_with(false, true);
+        assert_eq!(report.status, Status::NeedsApproval, "{}", report.reason);
+        assert_eq!(report.risky_paths, ["db/migrations/reviewed.sql"]);
+        assert!(
+            report.reason.contains("not these risky paths"),
+            "{}",
+            report.reason
+        );
+    }
+
+    #[test]
+    fn a_start_approved_task_whose_final_commit_cannot_be_read_is_held() {
+        let report = finish_with(true, true);
+        assert_eq!(report.status, Status::NeedsApproval, "{}", report.reason);
+        assert!(report.risky_paths.is_empty());
     }
 
     #[test]
@@ -1829,29 +1853,41 @@ impl Orchestrator<'_> {
         });
         // The paths are only known now. A yes given before the work (`--approved`) covered the
         // task, never these paths, so risky paths hold the work for a second yes either way.
+        // They are read twice, from the worktree as it is and from the commit being recorded, and
+        // a path risky in either holds the work; a commit that cannot be read holds it too.
         let files = decide::risky_files(self.cfg, &r.files_changed);
-        if if r.approved { !files.is_empty() } else { high } {
+        let at_head: Option<Vec<String>> = r.head_sha.as_deref().and_then(|sha| {
+            let base = crate::git::run(&r.worktree, &["merge-base", &r.base, sha]).ok()?;
+            let changed = crate::git::changed_files_at(&r.worktree, base.trim(), sha).ok()?;
+            Some(decide::risky_files(self.cfg, &changed))
+        });
+        let hold = if r.approved {
+            !files.is_empty() || at_head.as_ref().is_none_or(|v| !v.is_empty())
+        } else {
+            high
+        };
+        if hold {
             // The work is finished and checked, but the owner has not said yes to this commit:
             // the yes is the merge flag.
-            r.risky_paths = r
-                .head_sha
-                .as_deref()
-                .and_then(|sha| {
-                    let base = crate::git::run(&r.worktree, &["merge-base", &r.base, sha]).ok()?;
-                    crate::git::changed_files_at(&r.worktree, base.trim(), sha).ok()
-                })
-                .map_or_else(Vec::new, |changed| decide::risky_files(self.cfg, &changed));
-            r.status = Status::NeedsApproval;
-            r.reason = if files.is_empty() {
+            r.risky_paths = at_head.clone().unwrap_or_default();
+            let shown = if files.is_empty() {
+                at_head.clone().unwrap_or_default()
+            } else {
+                files
+            };
+            r.reason = if r.approved && at_head.is_none() && shown.is_empty() {
+                "you approved starting this task, but the paths of its final commit could not be checked".into()
+            } else if shown.is_empty() {
                 self.risk_reason(&r.task, &r.files_changed, r.judged.as_ref())
             } else if r.approved {
                 format!(
                     "you approved starting this task, not these risky paths: {}",
-                    leftovers(&files)
+                    leftovers(&shown)
                 )
             } else {
-                format!("the work touches risky paths: {}", leftovers(&files))
+                format!("the work touches risky paths: {}", leftovers(&shown))
             };
+            r.status = Status::NeedsApproval;
             r.next = format!(
                 "read the diff, then run `igris merge {} --approved` to land it ({})",
                 r.id, r.reason

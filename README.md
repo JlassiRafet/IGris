@@ -194,7 +194,7 @@ The history measures `seconds` between the first and last valid events. It shows
 
 **Is it safe to let agents write code?** Each task runs in its own git worktree, the reviewer sees the committed diff, and only that commit can merge. Task reports are readable by you alone. See [SECURITY.md](SECURITY.md).
 
-**Can an assistant merge by itself?** Its instructions say to wait for your yes, but that is an instruction, not a lock. For a risky task IGris refuses to merge without `--approved`, though it cannot tell who passed the flag, and a yes given at the start of a task does not cover the risky files it later changes. A green task that is not risky merges when anyone runs `igris merge <id>`.
+**Can an assistant merge by itself?** Its instructions say to wait for your yes, but that is an instruction, not a lock. IGris refuses to merge a task that finished on risky files without `--approved`, though it cannot tell who passed the flag, and a yes given at the start of a task does not cover the risky files it later changes. A green task that is not risky merges when anyone runs `igris merge <id>`.
 
 **Something went wrong.** Run `igris doctor` and open an issue with its output.
 
