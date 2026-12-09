@@ -27,6 +27,7 @@ What IGris writes under `~/.igris` (or `IGRIS_HOME`):
 - Task reports hold the task text, the reviewer's findings and the end of the agents' screens: up to five cleaned lines in the reason, and the last lines of a check command's output or of a blocked pane as the tool printed them. A secret that a test or an agent prints can land there.
 - The decision log (`decisions.jsonl`) holds each answer and the outcomes it recorded. An outcome's reason can quote that screen. It has no field for the task text, but a quoted screen can contain it.
 - The event files (`runs/<id>/events.jsonl`) hold no screen text.
+- `igris events` reads those files and prints them; it sends nothing. Its `text` field is built from fixed wording and holds no task text and no screen text, only the repository's folder name, the task id, a reason cut at 80 characters and the first 7 characters of a commit. Treat a notification service you pipe it into as a place those words go.
 
 On Linux and macOS, only you can read these files. IGris sets no permissions on Windows. If an earlier version created them, run `chmod -R go-rwx ~/.igris` (or your `IGRIS_HOME`) once.
 

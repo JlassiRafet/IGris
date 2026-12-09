@@ -13,12 +13,12 @@
 //! | `files_changed` | `files` |
 //! | `review_verdict` | `verdict`, `round` |
 //! | `checks_result` | `exit` (`null` when the check timed out) |
-//! | `needs_approval` | `reason` |
+//! | `needs_approval` | `reason`, `head` (the commit to approve), `files` (how many changed) |
 //! | `blocked` | `waiting` (`builder` or `reviewer`), `reason` |
 //! | `done` | `head` (the commit that was reviewed and checked) |
 //! | `failed` | `reason` |
 //! | `merged` | |
-use crate::orchestrate::{Report, Status};
+use crate::orchestrate::{Report, Stage, Status};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -67,7 +67,13 @@ pub fn derive(before: Option<&Report>, after: &Report) -> Vec<(&'static str, Val
     }
     let checked = after.checks.exit.is_some()
         && (after.checks.exit != b.checks.exit || after.checks.tail != b.checks.tail);
-    if checked {
+    // A check that timed out has no exit code and may have printed nothing, so it looks like no
+    // change at all: the failure at the checks stage is what tells it happened.
+    let timed_out = after.checks.exit.is_none()
+        && after.stage == Stage::Checks
+        && after.status == Status::Failed
+        && b.status != Status::Failed;
+    if checked || timed_out {
         v.push(("checks_result", json!({ "exit": after.checks.exit })));
     }
     v.extend(status_event(Some(b), after));
@@ -80,7 +86,10 @@ fn status_event(before: Option<&Report>, after: &Report) -> Option<(&'static str
     }
     let reason = without_screen(&after.reason);
     match after.status {
-        Status::NeedsApproval => Some(("needs_approval", json!({ "reason": reason }))),
+        Status::NeedsApproval => Some((
+            "needs_approval",
+            json!({ "reason": reason, "head": after.head_sha, "files": after.files_changed.len() }),
+        )),
         Status::Blocked => Some((
             "blocked",
             json!({ "waiting": after.waiting, "reason": reason }),
@@ -208,6 +217,49 @@ mod tests {
         assert_eq!(seconds(&home, "t1-a"), Some(0), "one valid event: zero");
         std::fs::write(&file, "{\"ev\n").unwrap();
         assert_eq!(seconds(&home, "t1-a"), None, "no valid event: none");
+    }
+
+    fn report(status: &str, stage: &str) -> Report {
+        serde_json::from_value(json!({
+            "id": "t1-ab", "task": "secret task text", "status": status, "stage": stage,
+            "repo": "/r", "base": "main", "branch": "igris/t1-ab", "workspace": "w", "worktree": "/w",
+            "panes": {}, "files_changed": ["a", "b", "c"], "checks": {"exit": null, "tail": ""},
+            "verdict": null, "findings": "", "rounds": {"review": 0, "fix": 0}, "decisions": [],
+            "reason": "", "next": "", "builder_started": true, "reviewer_started": true,
+            "pending": null, "review_tag": null, "head_sha": "1a2b3c4d5e6f",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_check_that_timed_out_writes_a_checks_result_with_a_null_exit() {
+        let before = report("running", "checks");
+        let mut after = report("failed", "checks");
+        after.reason = "the check timed out after 600s; its pane is left open".into();
+        let events = derive(Some(&before), &after);
+        let names: Vec<_> = events.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["checks_result", "failed"]);
+        assert_eq!(events[0].1, json!({ "exit": null }));
+        // A task that failed for another reason has no check result to report.
+        let mut other = report("failed", "build");
+        other.reason = "the builder stopped".into();
+        let names: Vec<_> = derive(Some(&report("running", "build")), &other)
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        assert_eq!(names, ["failed"]);
+    }
+
+    #[test]
+    fn needs_approval_names_the_commit_and_counts_the_files() {
+        let mut after = report("needs_approval", "report");
+        after.reason = "it touches auth/".into();
+        let events = derive(Some(&report("running", "report")), &after);
+        assert_eq!(events[0].0, "needs_approval");
+        assert_eq!(
+            events[0].1,
+            json!({ "reason": "it touches auth/", "head": "1a2b3c4d5e6f", "files": 3 })
+        );
     }
 
     #[test]
