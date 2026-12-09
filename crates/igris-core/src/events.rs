@@ -68,11 +68,13 @@ pub fn derive(before: Option<&Report>, after: &Report) -> Vec<(&'static str, Val
     let checked = after.checks.exit.is_some()
         && (after.checks.exit != b.checks.exit || after.checks.tail != b.checks.tail);
     // A check that timed out has no exit code and may have printed nothing, so it looks like no
-    // change at all: the failure at the checks stage is what tells it happened.
+    // change at all: the failure at the checks stage is what tells it happened. Other failures
+    // at that stage (work left uncommitted) happen before the check runs.
     let timed_out = after.checks.exit.is_none()
         && after.stage == Stage::Checks
         && after.status == Status::Failed
-        && b.status != Status::Failed;
+        && b.status != Status::Failed
+        && after.reason.starts_with("the check timed out");
     if checked || timed_out {
         v.push(("checks_result", json!({ "exit": after.checks.exit })));
     }
@@ -240,6 +242,14 @@ mod tests {
         let names: Vec<_> = events.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, ["checks_result", "failed"]);
         assert_eq!(events[0].1, json!({ "exit": null }));
+        // A failure at the checks stage before the check ran (work left uncommitted) is no result.
+        let mut early = report("failed", "checks");
+        early.reason = "the builder left uncommitted changes".into();
+        let early: Vec<_> = derive(Some(&report("running", "checks")), &early)
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        assert_eq!(early, ["failed"]);
         // A task that failed for another reason has no check result to report.
         let mut other = report("failed", "build");
         other.reason = "the builder stopped".into();

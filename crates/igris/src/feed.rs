@@ -4,9 +4,13 @@
 //! Each line is the task's own event (see `igris_core::events`) in an envelope: `v` (the format
 //! version, 1), `id` (`<run>:<seq>`, stable, the key to dedupe on), `seq` (the line number in that
 //! task's event file, from 1), `repo` (the repository's folder name) and `text` (one sentence of at
-//! most 120 characters). `text` is built by IGris from fixed templates and never holds the task
-//! text or agent screen text, so it is safe to show on a phone. Delivery is at least once: after a
-//! restart, read with `--since` and drop the ids you already have.
+//! most 120 characters). `text` is built by IGris from fixed templates around the event's reason,
+//! cut and cleaned. It holds no task text and no agent screen text, but a reason can name a file.
+//! Only the fields each event is known to have are passed on. Events are recorded best effort (one
+//! that could not be written is not replayed), and a run of this command can print a task's event
+//! after a newer one from another task, so after a restart read with a `--since` a minute early
+//! and drop the ids you already have.
+use crate::clean::strip_escapes;
 use igris_core::events;
 use igris_core::orchestrate::{load_report, valid_id};
 use serde_json::{Map, Value, json};
@@ -129,10 +133,29 @@ fn repo_of(home: &Path, run: &str) -> String {
         .map_or_else(|| "unknown".into(), |n| clean(&n, 40))
 }
 
-fn envelope(run: &str, seq: usize, repo: &str, mut fields: Map<String, Value>) -> Value {
-    let text = text(run, repo, &fields);
-    // The reason is in `text`, cut and cleaned; the full one stays in the event file.
-    fields.remove("reason");
+/// The fields each event is written with (see `igris_core::events`); the reason is in `text`.
+fn keep(event: &str) -> &'static [&'static str] {
+    match event {
+        "decided" => &["decisions"],
+        "files_changed" => &["files"],
+        "review_verdict" => &["verdict", "round"],
+        "checks_result" => &["exit"],
+        "needs_approval" => &["head", "files"],
+        "blocked" => &["waiting"],
+        "done" => &["head"],
+        _ => &[],
+    }
+}
+
+fn envelope(run: &str, seq: usize, repo: &str, source: Map<String, Value>) -> Value {
+    let text = text(run, repo, &source);
+    let event = source.get("event").and_then(Value::as_str).unwrap_or("");
+    let mut fields = Map::new();
+    for key in ["ts", "run", "event"].iter().chain(keep(event)) {
+        if let Some(v) = source.get(*key) {
+            fields.insert((*key).into(), v.clone());
+        }
+    }
     fields.insert("v".into(), json!(1));
     fields.insert("id".into(), json!(format!("{run}:{seq}")));
     fields.insert("seq".into(), json!(seq));
@@ -159,6 +182,7 @@ fn text(run: &str, repo: &str, f: &Map<String, Value>) -> String {
         "done" => format!("{who} is done and checked{commit}"),
         "merged" => format!("{who} merged"),
         "checks_result" => match f.get("exit").and_then(Value::as_i64) {
+            Some(0) => format!("{who}: the checks passed"),
             Some(n) => format!("{who}: the checks failed (exit {n})"),
             None => format!("{who}: the checks timed out"),
         },
@@ -167,10 +191,10 @@ fn text(run: &str, repo: &str, f: &Map<String, Value>) -> String {
     clean(&sentence, TEXT_CHARS)
 }
 
-/// One line of printable text, at most `max` characters: control characters (an escape sequence
-/// starts with one) become spaces, runs of spaces become one, and a cut ends with `...`.
+/// One line of printable text, at most `max` characters: escape sequences are dropped, other
+/// control characters become spaces, runs of spaces become one, and a cut ends with `...`.
 fn clean(s: &str, max: usize) -> String {
-    let flat: String = s
+    let flat: String = strip_escapes(s)
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
@@ -200,7 +224,7 @@ mod tests {
         let t = text("t1-ab", "igris", &f);
         assert_eq!(
             t,
-            "igris t1-ab needs your yes: it touches [31mauth/ [0m and more (commit 1a2b3c4)"
+            "igris t1-ab needs your yes: it touches auth/ and more (commit 1a2b3c4)"
         );
         assert!(!t.chars().any(char::is_control));
         let long = obj(json!({ "event": "failed", "reason": "x".repeat(500) }));

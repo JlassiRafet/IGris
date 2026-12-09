@@ -149,15 +149,15 @@ While a task runs, `igris log <id> --follow` prints its steps as they happen, on
 
 ### Being told when a task needs you
 
-`igris events --follow` does the same for every task at once, on one stream, and prints only what needs you: a task that needs your yes, is blocked, failed, finished checked or merged, and a failed or timed-out check. `--all` adds the other events, and `--since <unix-seconds>` skips older ones. Each line is the task's event plus `v` (the format version, 1), `id` (`<task>:<line number>`, the same every time), `repo` (the repository's folder name) and `text`, one sentence of at most 120 characters built from fixed wording. `text` holds no task text and no agent screen text, so it is safe to show on a phone.
+`igris events --follow` does the same for every task at once, on one stream, and prints only what needs you: a task that needs your yes, is blocked, failed, finished checked or merged, and a failed or timed-out check. `--all` adds the other events, and `--since <unix-seconds>` skips older ones. Each line is the task's event plus `v` (the format version, 1), `id` (`<task>:<line number>`, the same every time), `repo` (the repository's folder name) and `text`, one sentence of at most 120 characters built from fixed wording. `text` holds no task text and no agent screen text. It can name a file, because the reason for an approval often does.
 
-IGris sends nothing itself. Pipe the stream into the notifier you already use and drop lines whose `id` you have seen (delivery is at least once, so a restart can repeat one):
+IGris sends nothing itself. Pipe the stream into the notifier you already use and drop lines whose `id` you have seen (a restart can repeat one: start it with `--since` a minute early, then dedupe):
 
 ```sh
 igris events --follow | jq --unbuffered -r .text | while read -r line; do notify-send IGris "$line"; done
 ```
 
-To act on a notification from your phone, SSH into the machine, run `igris --home`, and press `a` on the task. The approval stays on the machine that runs IGris.
+To act on a notification from your phone, SSH into the machine, run `igris --home`, and press `a` on the task. The approval stays on the machine that runs IGris. A task that has not started yet (it needs a yes before it begins) is approved with `igris run --approved` instead, because Home's `a` approves finished work. Events are recorded best effort: one that could not be written is not replayed.
 
 <p align="center"><img src="preview/how-it-runs.gif" alt="One task from request to report: decide, build, review, check"></p>
 

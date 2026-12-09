@@ -126,10 +126,11 @@ enum Cmd {
     ///
     /// By default only the events that need you or end a task: needs_approval, blocked, done,
     /// failed, merged and a failed or timed-out check. Each line carries `v`, `id` (the key to
-    /// dedupe on: delivery is at least once), `seq`, `repo` and a short `text` that holds no task
+    /// dedupe on: a restart can repeat a line), `seq`, `repo` and a short `text` that holds no task
     /// text and no agent screen text.
     Events {
-        /// Keep printing as tasks write new events; stop with Ctrl-C or a closed pipe.
+        /// Keep printing as tasks write new events; stop with Ctrl-C. A closed pipe ends it at the
+        /// next line it prints.
         #[arg(long)]
         follow: bool,
         /// Only events at or after this time, in Unix seconds.
