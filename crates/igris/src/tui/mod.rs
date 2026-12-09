@@ -328,6 +328,19 @@ fn draw_overlay(f: &mut Frame, area: Rect, o: &Overlay, s: &State, t: &Theme, hi
             Action::Select(i),
         );
     }
+    // The approval boxes end in "No   Yes (y)": the left part answers No, the rest Yes, so a click
+    // reaches the same two answers as the keys. The row is the last one inside the border.
+    if matches!(
+        o,
+        Overlay::Confirm(state::Confirm::ApproveTask(_) | state::Confirm::ApproveStart(_))
+    ) && r.height >= 3
+        && r.width >= 20
+    {
+        let row_y = r.y + r.height - 2;
+        let left = r.x + 2;
+        hits.add(Rect::new(left, row_y, 7, 1), Action::No);
+        hits.add(Rect::new(left + 7, row_y, 10, 1), Action::Yes);
+    }
     f.render_widget(Clear, r);
     f.render_widget(Block::new().style(t.backdrop()), r);
     let scroll = if matches!(o, Overlay::Help) {
@@ -681,7 +694,7 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                     Effect::StartApproved(a) => {
                         let home = state.home_view.home_dir();
                         if home.is_some_and(|h| state.home_view.start_approval_still_holds(h, &a)) {
-                            Some((a.task, true))
+                            Some((a.task, true, Some(a.id)))
                         } else {
                             state.home_view.open_notice(
                                 "That task changed or is no longer held; look at it again.",
@@ -689,10 +702,10 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                             None
                         }
                     }
-                    Effect::SubmitTask(task) => Some((task, false)),
+                    Effect::SubmitTask(task) => Some((task, false, None)),
                     _ => None,
                 };
-                if let Some((task, approved)) = picked {
+                if let Some((task, approved, held)) = picked {
                     let result = std::env::current_exe();
                     match result {
                         Ok(exe) => {
@@ -703,7 +716,28 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                             } else {
                                 next_task_job + 1
                             };
-                            state.home_view.starting(id, run_id.clone(), task.clone());
+                            // One start per held task, even with two Homes open: the claim is taken
+                            // before anything runs, and nothing starts without it.
+                            if let Some(held) = &held {
+                                let claimed = state
+                                    .home_view
+                                    .home_dir()
+                                    .is_some_and(|h| home::claim_start(h, held, &run_id).is_ok());
+                                if !claimed {
+                                    state.home_view.open_notice(
+                                    "That task was already started, or its start could not be recorded.",
+                                );
+                                    continue;
+                                }
+                                state.home_view.starting_held(
+                                    id,
+                                    run_id.clone(),
+                                    task.clone(),
+                                    held.clone(),
+                                );
+                            } else {
+                                state.home_view.starting(id, run_id.clone(), task.clone());
+                            }
                             jobs.lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .spawn_task(

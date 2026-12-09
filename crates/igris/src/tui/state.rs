@@ -426,7 +426,7 @@ fn update_inner(s: &mut State, a: Action) -> Effect {
                         s.cursor = 0;
                         s.overlay = Some(Overlay::Confirm(Confirm::ApproveStart(approval)));
                     } else {
-                        s.home_view.open_notice("Make the terminal bigger to see the whole task before approving, or read it with igris status and start it from a shell.");
+                        s.home_view.open_notice(super::home::START_TOO_BIG);
                     }
                 }
                 Err(reason) => s.home_view.open_notice(reason),
@@ -474,9 +474,7 @@ fn update_inner(s: &mut State, a: Action) -> Effect {
             let fits = matches!(&s.overlay, Some(Overlay::Confirm(Confirm::ApproveStart(a)))
                 if super::home::start_approval_fits(a, inner, s.size.1));
             if !fits {
-                s.home_view.open_notice(
-                    "Make the terminal bigger to see the whole task before approving.",
-                );
+                s.home_view.open_notice(super::home::START_TOO_BIG);
                 return Effect::None;
             }
             if let Some(Overlay::Confirm(Confirm::ApproveStart(a))) = s.overlay.take() {

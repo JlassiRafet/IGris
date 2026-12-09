@@ -32,6 +32,9 @@ struct Launch {
     task: String,
     failed: bool,
     started: bool,
+    /// The held task this run was approved from, when it was (its claim is given back if the run
+    /// cannot even be started).
+    held: Option<String>,
 }
 
 /// What the owner is asked to approve, cleaned for the screen.
@@ -54,45 +57,43 @@ pub struct StartApproval {
     pub reason: String,
 }
 
-/// Text that can be shown exactly as it is: one line, single spaces, no control character and none
-/// of the characters that reorder or hide text. Anything else could run as something other than
-/// what the confirm shows.
+/// Text that can be shown exactly as it is: one line, single plain spaces, and only characters
+/// whose appearance can be checked: ASCII printable, letters and digits of any script, and the
+/// ordinary general punctuation (quotes, dashes, ellipsis). Everything else (control characters,
+/// format characters such as a soft hyphen, zero-width or direction marks, combining marks, other
+/// spaces, emoji) could make the box show something other than what runs, so such a task is
+/// started from a shell after reading it.
 fn shown_exactly(text: &str) -> bool {
     !text.is_empty()
         && text == text.trim()
         && !text.contains("  ")
-        && !text.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        && text.chars().all(|c| {
+            c == ' '
+                || c.is_ascii_graphic()
+                || (c.is_alphanumeric() && !c.is_control())
+                || ('\u{2010}'..='\u{2027}').contains(&c)
         })
 }
 
-/// `text` in rows of at most `width` columns, all of it: a word wider than a row is broken.
-fn wrap_all(text: &str, width: usize) -> Vec<String> {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-    let width = width.max(1);
+/// `text` in rows of at most `width` columns, all of it, or `None` when a word is wider than a row.
+/// Words are never split, so a row break always stands for exactly one space and the rows
+/// cannot hide whether a space is there.
+fn wrap_all(text: &str, width: usize) -> Option<Vec<String>> {
+    use unicode_width::UnicodeWidthStr;
     let mut rows: Vec<String> = Vec::new();
     for word in text.split(' ') {
-        let fits = rows
-            .last()
-            .is_some_and(|l| l.width() + 1 + word.width() <= width);
-        if fits {
-            let last = rows.last_mut().expect("checked");
-            last.push(' ');
-            last.push_str(word);
-            continue;
+        if word.width() > width {
+            return None;
         }
-        let mut row = String::new();
-        for c in word.chars() {
-            let w = c.width().unwrap_or(0);
-            if row.width() + w > width {
-                rows.push(std::mem::take(&mut row));
+        match rows.last_mut() {
+            Some(last) if last.width() + 1 + word.width() <= width => {
+                last.push(' ');
+                last.push_str(word);
             }
-            row.push(c);
+            _ => rows.push(word.to_owned()),
         }
-        rows.push(row);
     }
-    rows
+    Some(rows)
 }
 
 /// The lines of the "Start this task?" box: the whole task text, why it was held, and the choice.
@@ -103,7 +104,8 @@ pub fn start_approval_lines(
 ) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::Line;
     let mut out = vec![Line::from("Task (the exact text that will run):")];
-    for row in wrap_all(&a.task, inner.saturating_sub(2)) {
+    // `start_approval_fits` has already refused a word wider than a row.
+    for row in wrap_all(&a.task, inner.saturating_sub(2)).unwrap_or_default() {
         out.push(Line::from(format!("  {row}")));
     }
     let reason = if a.reason.is_empty() {
@@ -133,9 +135,53 @@ pub fn start_approval_lines(
     out
 }
 
-/// Whether the whole box fits in a window `height` rows tall (two rows are its border).
+/// Whether the whole task shows in the box: no word wider than a row, and every row fits a window
+/// `height` rows tall (two rows are its border).
 pub fn start_approval_fits(a: &StartApproval, inner: usize, height: u16) -> bool {
-    start_approval_lines(a, false, inner).len() + 2 <= usize::from(height)
+    wrap_all(&a.task, inner.saturating_sub(2)).is_some()
+        && start_approval_lines(a, false, inner).len() + 2 <= usize::from(height)
+}
+
+/// What Home says when it cannot show a held task whole.
+pub const START_TOO_BIG: &str = "This task cannot be shown whole here (a word wider than a row, or a window too small). Read it with igris status and start it from a shell.";
+
+/// The marker that a held task was approved to start. It is created exclusively, so one start wins
+/// even with two Homes open, and it holds the id of the run that was started.
+fn claim_path(home: &Path, held: &str) -> PathBuf {
+    home.join("runs").join(held).join("started-as")
+}
+
+pub fn started_as(home: &Path, held: &str) -> Option<String> {
+    if !igris_core::orchestrate::valid_id(held) {
+        return None;
+    }
+    std::fs::read_to_string(claim_path(home, held))
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+}
+
+/// Take the right to start the held task `held` as the run `run`. An error means it was already
+/// taken, or the marker could not be written; either way nothing is started.
+pub fn claim_start(home: &Path, held: &str, run: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if !igris_core::orchestrate::valid_id(held) || !igris_core::orchestrate::valid_id(run) {
+        return Err(std::io::Error::other("invalid id"));
+    }
+    let path = claim_path(home, held);
+    igris_core::private::create_dir_all(path.parent().expect("a claim has a folder"))?;
+    igris_core::private::file_options()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(run.as_bytes())
+}
+
+/// Give the right back, when the run could not even be started.
+pub fn release_start(home: &Path, held: &str) {
+    if igris_core::orchestrate::valid_id(held) {
+        let _ = std::fs::remove_file(claim_path(home, held));
+    }
 }
 
 /// The lines of the "Approve merge?" box: the task, why it waits, the exact commit and the risky
@@ -252,10 +298,16 @@ fn wrap(text: &str, width: usize, rows: usize) -> Vec<String> {
 
 /// The detail under the task list for a task that waits for a yes. It carries the same evidence
 /// as the box (reason, commit, a few paths) so the list never hides what `a` will ask about.
-fn approval_detail(report: &Report) -> String {
+fn approval_detail(report: &Report, home: Option<&Path>) -> String {
     let task = clean(&report.task);
     let reason = clean(&report.reason);
     let Some(sha) = &report.head_sha else {
+        if let Some(run) = home.and_then(|h| started_as(h, &report.id)) {
+            return format!(
+                "Task: {task}\nStatus: Started\nYou approved its start: it runs as a new task ({}).\nReason it was held: {reason}",
+                clean(&run)
+            );
+        }
         return format!("Task: {task}\nStatus: Held before start\n{HELD_HOW}\nReason: {reason}");
     };
     let paths = if report.risky_paths.is_empty() {
@@ -398,7 +450,11 @@ fn display_status(home: Option<&Path>, report: &Report) -> &'static str {
     if interrupted(home, report) {
         "Interrupted"
     } else if held_before_start(report) {
-        "Held before start"
+        if home.is_some_and(|h| started_as(h, &report.id).is_some()) {
+            "Started"
+        } else {
+            "Held before start"
+        }
     } else {
         status(report.status)
     }
@@ -450,8 +506,23 @@ impl HomeUi {
                 task,
                 failed: false,
                 started: false,
+                held: None,
             },
         );
+    }
+
+    /// A run started from the held task `held`.
+    pub fn starting_held(
+        &mut self,
+        job: crate::job::JobId,
+        id: String,
+        task: String,
+        held: String,
+    ) {
+        self.starting(job, id, task);
+        if let Some(l) = self.launches.first_mut() {
+            l.held = Some(held);
+        }
     }
 
     pub fn finish_job(&mut self, job: crate::job::JobId, end: &crate::job::JobEnd) -> bool {
@@ -503,6 +574,9 @@ impl HomeUi {
                 }
             } else {
                 self.launches[index].failed = true;
+                if let (Some(held), Some(home)) = (self.launches[index].held.take(), &self.home) {
+                    release_start(home, &held);
+                }
                 if let Some(line) = end.tail.iter().rev().find(|line| !line.trim().is_empty()) {
                     let json = serde_json::from_str::<serde_json::Value>(line).ok();
                     let reason = json
@@ -598,9 +672,13 @@ impl HomeUi {
 
     /// The selected task is held before it started.
     pub fn selected_held(&self) -> bool {
-        self.reports
-            .get(self.selected)
-            .is_some_and(held_before_start)
+        self.reports.get(self.selected).is_some_and(|r| {
+            held_before_start(r)
+                && !self
+                    .home
+                    .as_deref()
+                    .is_some_and(|h| started_as(h, &r.id).is_some())
+        })
     }
 
     /// The held task under the cursor, as the start-approve box shows it. Refuses when the text
@@ -612,6 +690,13 @@ impl HomeUi {
             .ok_or("Select a task first.")?;
         if !held_before_start(r) {
             return Err("This task is not held before start.");
+        }
+        if self
+            .home
+            .as_deref()
+            .is_some_and(|h| started_as(h, &r.id).is_some())
+        {
+            return Err("This task was already started: look for the new run in the list.");
         }
         if !igris_core::orchestrate::valid_id(&r.id) {
             return Err("Invalid task ID.");
@@ -631,8 +716,12 @@ impl HomeUi {
     /// Whether the held task `id` is still held with exactly this text (the report can change
     /// between the box and the yes).
     pub fn start_approval_still_holds(&self, home: &Path, a: &StartApproval) -> bool {
-        load_report(home, &a.id)
-            .is_ok_and(|r| r.id == a.id && held_before_start(&r) && r.task == a.task)
+        load_report(home, &a.id).is_ok_and(|r| {
+            r.id == a.id
+                && held_before_start(&r)
+                && r.task == a.task
+                && started_as(home, &a.id).is_none()
+        })
     }
 
     pub fn home_dir(&self) -> Option<&Path> {
@@ -832,7 +921,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         let probe_area = Rect::new(0, 0, area.width, max_detail);
         let mut probe = Buffer::empty(probe_area);
         Paragraph::new(if report.status == Status::NeedsApproval {
-            approval_detail(report)
+            approval_detail(report, ui.home.as_deref())
         } else {
             format!(
                 "Task: {}\nStatus: {}\nNext: {}\nReason: {}",
@@ -950,7 +1039,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         detail.height -= 1;
     }
     if report.status == Status::NeedsApproval {
-        let text = approval_detail(report);
+        let text = approval_detail(report, ui.home.as_deref());
         if detail.width > 0 && detail.height > 0 {
             let probe_area = Rect::new(0, 0, detail.width, detail.height.saturating_add(1));
             let mut probe = Buffer::empty(probe_area);
@@ -2374,28 +2463,101 @@ mod tests {
         assert!(s.overlay.is_some());
         let confirm = screen(&s);
         assert!(confirm.contains("Start this task?"), "{confirm}");
-        assert!(wrap_all(&task, 72).len() > 1, "it wraps");
+        assert!(wrap_all(&task, 72).unwrap().len() > 1, "it wraps");
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn wrap_all_loses_nothing_and_never_exceeds_the_width() {
+    fn wrap_all_never_splits_a_word_so_a_row_break_is_always_one_space() {
         use unicode_width::UnicodeWidthStr;
         for (text, width) in [
             ("a b c", 1),
             ("short words wrap at the width given", 12),
-            ("averyveryverylongwordwithoutanyspaceinit and more", 10),
-            ("wide 日本語の文字 mixed", 9),
+            ("wide 日本語の文字 mixed", 14),
         ] {
-            let rows = wrap_all(text, width);
-            assert!(
-                rows.iter().all(|r| r.width() <= width.max(2)),
-                "{text}: {rows:?}"
-            );
-            let joined: String = rows.concat().chars().filter(|c| *c != ' ').collect();
-            let original: String = text.chars().filter(|c| *c != ' ').collect();
-            assert_eq!(joined, original, "no character is lost: {rows:?}");
+            let rows = wrap_all(text, width).unwrap();
+            assert!(rows.iter().all(|r| r.width() <= width), "{text}: {rows:?}");
+            assert_eq!(rows.join(" "), text, "rows joined by a space are the text");
         }
+        // A word wider than a row cannot be shown without hiding where it is cut.
+        assert_eq!(wrap_all("averyveryverylongword and more", 10), None);
+        // The two texts that used to look the same: now only one of them can be shown.
+        let spaced = format!("{} b", "a".repeat(70));
+        let joined = format!("{}b", "a".repeat(70));
+        assert_eq!(wrap_all(&spaced, 70).unwrap().len(), 2);
+        assert_eq!(wrap_all(&joined, 70), None);
+        let approval = |task: &str| StartApproval {
+            id: "t1-x".into(),
+            task: task.into(),
+            reason: String::new(),
+        };
+        assert!(start_approval_fits(&approval(&spaced), 72, 40));
+        assert!(!start_approval_fits(&approval(&joined), 72, 40));
+    }
+
+    #[test]
+    fn only_text_whose_appearance_can_be_checked_is_shown_exactly() {
+        for ok in [
+            "Migrate the users table",
+            "Fix the café menu (see “docs” — 2 items…)",
+            "日本語のタスク 123",
+            "rm -rf ./build; echo 'done'",
+        ] {
+            assert!(shown_exactly(ok), "{ok}");
+        }
+        for bad in [
+            "soft\u{ad}hyphen",
+            "arabic\u{61c}mark",
+            "zero\u{200b}width",
+            "bidi \u{202e}override",
+            "no\u{a0}break space",
+            "wide\u{3000}space",
+            "tab\there",
+            "combining e\u{301}",
+            "emoji 🐛",
+            "isolate \u{2066}x\u{2069}",
+            "bom\u{feff}",
+            " leading",
+            "trailing ",
+            "two  spaces",
+            "",
+        ] {
+            assert!(!shown_exactly(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_task_can_be_claimed_for_a_start_only_once_and_the_claim_can_be_given_back() {
+        let (s, root) = held_home("start-claim", (80, 24), "Migrate the users table");
+        assert!(s.home_view.selected_held());
+        let approval = s.home_view.start_approval().unwrap();
+        assert!(claim_start(&root, "t1-risky", "t2-new").is_ok());
+        assert!(
+            claim_start(&root, "t1-risky", "t3-other").is_err(),
+            "a second start of the same task is refused"
+        );
+        assert_eq!(started_as(&root, "t1-risky").as_deref(), Some("t2-new"));
+        // A second Home that still shows the box must not start it again.
+        assert!(!s.home_view.start_approval_still_holds(&root, &approval));
+        // Reloaded, the task reads as started and cannot be approved again.
+        let reloaded = HomeUi::load(&root, &root);
+        assert!(!reloaded.selected_held());
+        assert!(
+            reloaded
+                .start_approval()
+                .unwrap_err()
+                .contains("already started")
+        );
+        assert_eq!(display_status(Some(&root), &reloaded.reports[0]), "Started");
+        assert!(approval_detail(&reloaded.reports[0], Some(&root)).contains("t2-new"));
+        // A run that could not be started gives the right back.
+        release_start(&root, "t1-risky");
+        assert!(HomeUi::load(&root, &root).selected_held());
+        assert!(
+            claim_start(&root, "../escape", "t2-new").is_err(),
+            "ids are checked"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2421,6 +2583,77 @@ mod tests {
         other.id = "t9-none".into();
         assert!(!s.home_view.start_approval_still_holds(&root, &other));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_choices_of_both_approval_boxes_can_be_clicked_and_match_the_keys() {
+        use super::super::state::{Effect, update};
+        for held in [true, false] {
+            let (mut s, root) = if held {
+                held_home("click-start", (80, 24), "Migrate the users table")
+            } else {
+                approval_home("click-merge", (80, 24), |_| {})
+            };
+            update(&mut s, Action::ApproveTask);
+            assert!(s.overlay.is_some(), "held={held}");
+            let theme = Theme::detect(&Env::default());
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let mut hits = HitMap::default();
+            terminal.draw(|f| draw(f, &s, &theme, &mut hits)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let find = |want: Action| -> Vec<(u16, u16)> {
+                (0..24u16)
+                    .flat_map(|y| (0..80u16).map(move |x| (x, y)))
+                    .filter(|&(x, y)| hits.at(x, y) == Some(want))
+                    .collect()
+            };
+            // The choice row is the one that says "Yes (y)"; the footer has its own hints.
+            let row = (0..24u16)
+                .find(|&y| {
+                    let l: String = (0..80u16).map(|x| buf[(x, y)].symbol()).collect();
+                    l.contains("Yes (y)")
+                })
+                .expect("the choice row is drawn");
+            let (no, yes): (Vec<_>, Vec<_>) = (
+                find(Action::No)
+                    .into_iter()
+                    .filter(|c| c.1 == row)
+                    .collect(),
+                find(Action::Yes)
+                    .into_iter()
+                    .filter(|c| c.1 == row)
+                    .collect(),
+            );
+            assert!(
+                !no.is_empty() && !yes.is_empty(),
+                "held={held}: both are clickable on the choice row"
+            );
+            let at = |c: &(u16, u16)| buf[(c.0, c.1)].symbol().to_owned();
+            assert!(
+                no.iter().any(|c| at(c) == "N"),
+                "the word No is a No target"
+            );
+            assert!(
+                yes.iter().any(|c| at(c) == "Y"),
+                "the word Yes is a Yes target"
+            );
+            assert!(
+                no.iter().all(|c| at(c) != "Y"),
+                "no target of No sits on Yes"
+            );
+            // A click does what the key does: No closes, Yes starts (or merges) the shown task.
+            let mut no_click = s.clone();
+            assert_eq!(update(&mut no_click, Action::No), Effect::None);
+            assert!(no_click.overlay.is_none());
+            match update(&mut s, Action::Yes) {
+                Effect::StartApproved(a) if held => assert_eq!(a.task, "Migrate the users table"),
+                Effect::MergeTask(id, sha) if !held => {
+                    assert_eq!((id.as_str(), sha.as_str()), ("t1-risky", SHA))
+                }
+                other => panic!("held={held}: {other:?}"),
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
