@@ -537,6 +537,16 @@ fn merge_needs_your_yes_for_a_risky_task_that_finished_and_takes_it_with_approve
     let o = e.igris(&["merge", &id, "--approved"]);
     assert_eq!(o.status.code(), Some(0), "{} {}", json_of(&o), stderr(&o));
     assert!(e.repo.join("a.txt").exists(), "the work is on main");
+    // The yes for this commit is on record; nobody approved the start of this task.
+    let log = fs::read_to_string(e.home.join("decisions.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        (
+            last["outcome"]["start_approved"].as_bool(),
+            last["outcome"]["commit_approved"].as_bool()
+        ),
+        (Some(false), Some(true))
+    );
 }
 
 #[test]
@@ -625,6 +635,14 @@ fn merge_fast_forwards_cleans_up_and_logs_the_outcome() {
     assert_eq!(
         (last["kind"].as_str(), last["outcome"]["merged"].as_bool()),
         (Some("outcome"), Some(true))
+    );
+    // A plain merge of a task nobody had to approve records neither yes.
+    assert_eq!(
+        (
+            last["outcome"]["start_approved"].as_bool(),
+            last["outcome"]["commit_approved"].as_bool()
+        ),
+        (Some(false), Some(false))
     );
     assert_eq!(json_of(&e.igris(&["status", &id]))["status"], "merged");
 }

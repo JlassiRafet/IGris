@@ -2042,7 +2042,7 @@ fn a_task_whose_work_touches_a_risky_path_waits_for_approval_before_merge() {
 }
 
 #[test]
-fn a_task_started_with_approved_is_done_even_when_it_touches_a_risky_path() {
+fn a_task_started_with_approved_still_waits_when_the_work_touches_a_risky_path() {
     let w = world(false);
     fs::create_dir_all(w.wt.join("db/migrations")).unwrap();
     fs::write(w.wt.join("db/migrations/001.sql"), "SELECT 1;").unwrap();
@@ -2054,7 +2054,30 @@ fn a_task_started_with_approved_is_done_even_when_it_touches_a_risky_path() {
         .orch(&c)
         .run(&w.repo, "speed up the user list", true)
         .unwrap();
+    assert_eq!(r.status, Status::NeedsApproval, "{}", r.reason);
+    assert!(r.approved, "the start approval is still on record");
+    assert!(r.head_sha.is_some(), "the exact commit the yes would cover");
+    assert_eq!(r.risky_paths, vec!["db/migrations/001.sql".to_string()]);
+    assert!(
+        r.reason.contains("not these risky paths") && r.reason.contains("db/migrations/001.sql"),
+        "{}",
+        r.reason
+    );
+    assert!(r.next.contains("igris merge") && r.next.contains("--approved"));
+}
+
+#[test]
+fn a_task_started_with_approved_and_a_risky_word_but_safe_paths_is_done() {
+    // The yes before the work covers what the task text said; only the paths are new.
+    let w = world(true);
+    w.fake.queue_raw_ok("agent-read", APPROVE);
+    let c = cfg();
+    let r = w
+        .orch(&c)
+        .run(&w.repo, "run the db migration", true)
+        .unwrap();
     assert_eq!(r.status, Status::Done, "{}", r.reason);
+    assert!(r.risky_paths.is_empty());
 }
 
 #[test]

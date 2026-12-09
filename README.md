@@ -149,7 +149,7 @@ While a task runs, `igris log <id> --follow` prints its steps as they happen, on
 
 <p align="center"><img src="preview/how-it-runs.gif" alt="One task from request to report: decide, build, review, check"></p>
 
-**Risky work asks first.** Words like migration, auth, token, SQL or release stop a task before any work and ask. A finished task that touches risky files (`.env`, SQL, migrations, auth, `igris.toml`, `.github`) ends as `needs_approval`, and `igris merge <id> --approved` is your yes. A task you start with `--approved` is not held again for its files: it ends `done`, not `needs_approval`, and `igris merge <id>` needs no flag, so read its diff before you merge. The lists live in `igris.toml`, so you can change them for your project. A config that sets its own lists keeps them, so add the newer words and paths to an existing config.
+**Risky work asks first.** Words like migration, auth, token, SQL or release stop a task before any work and ask. A finished task that touches risky files (`.env`, SQL, migrations, auth, `igris.toml`, `.github`) ends as `needs_approval`, and `igris merge <id> --approved` is your yes. A yes given when you start a task (`igris run --approved`) covers starting it, not the files it later changes: if it touches risky files it still ends as `needs_approval` and waits for `igris merge <id> --approved` on that exact commit. The lists live in `igris.toml`, so you can change them for your project. A config that sets its own lists keeps them, so add the newer words and paths to an existing config.
 
 **Blocked.** An agent sometimes asks a question in its pane, for example whether to trust a folder. IGris reports `blocked`. Answer in Herdr, then run `igris continue <id>`. With `--yes`, IGris answers the known folder-trust dialogs for you; any other question is always yours. Codex in its default mode can ask before it runs its own commit, which ends the task as `blocked` near the end: answer in its pane and run `igris continue <id>`. `--yes` does not answer that question. IGris never changes an agent's permission mode.
 
@@ -194,7 +194,7 @@ The history measures `seconds` between the first and last valid events. It shows
 
 **Is it safe to let agents write code?** Each task runs in its own git worktree, the reviewer sees the committed diff, and only that commit can merge. Task reports are readable by you alone. See [SECURITY.md](SECURITY.md).
 
-**Can an assistant merge by itself?** Its instructions say to wait for your yes, but that is an instruction, not a lock. For a risky task IGris refuses to merge without `--approved`, though it cannot tell who passed the flag, and a task started with `--approved` is not held again. A green task that is not risky merges when anyone runs `igris merge <id>`.
+**Can an assistant merge by itself?** Its instructions say to wait for your yes, but that is an instruction, not a lock. For a risky task IGris refuses to merge without `--approved`, though it cannot tell who passed the flag, and a yes given at the start of a task does not cover the risky files it later changes. A green task that is not risky merges when anyone runs `igris merge <id>`.
 
 **Something went wrong.** Run `igris doctor` and open an issue with its output.
 

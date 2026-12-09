@@ -1827,10 +1827,12 @@ impl Orchestrator<'_> {
             Some(reviewed) => reviewed.clone(),
             None => git_head(&r.worktree)?,
         });
-        if high && !r.approved {
-            // The work is finished and checked, but the owner never said yes to a risky change:
+        // The paths are only known now. A yes given before the work (`--approved`) covered the
+        // task, never these paths, so risky paths hold the work for a second yes either way.
+        let files = decide::risky_files(self.cfg, &r.files_changed);
+        if if r.approved { !files.is_empty() } else { high } {
+            // The work is finished and checked, but the owner has not said yes to this commit:
             // the yes is the merge flag.
-            let files = decide::risky_files(self.cfg, &r.files_changed);
             r.risky_paths = r
                 .head_sha
                 .as_deref()
@@ -1842,6 +1844,11 @@ impl Orchestrator<'_> {
             r.status = Status::NeedsApproval;
             r.reason = if files.is_empty() {
                 self.risk_reason(&r.task, &r.files_changed, r.judged.as_ref())
+            } else if r.approved {
+                format!(
+                    "you approved starting this task, not these risky paths: {}",
+                    leftovers(&files)
+                )
             } else {
                 format!("the work touches risky paths: {}", leftovers(&files))
             };
