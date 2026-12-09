@@ -9,27 +9,26 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Shorten `s` to at most `width` display columns, ending in `ellipsis` when it was cut. Control
 /// characters are dropped; a wide character is never split.
 fn shorten(s: &str, width: usize, ellipsis: &str) -> String {
-    let clean: Vec<char> = s.chars().filter(|c| !c.is_control()).collect();
-    let w = |c: &char| c.width().unwrap_or(0);
-    if clean.iter().map(w).sum::<usize>() <= width {
-        return clean.into_iter().collect();
+    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+    if clean.width() <= width {
+        return clean;
     }
-    let room = width.saturating_sub(ellipsis.chars().count());
+    let ellipsis_width = ellipsis.width();
+    let room = width.saturating_sub(ellipsis_width);
     let mut out = String::new();
-    let mut used = 0;
-    for c in &clean {
-        if used + w(c) > room {
+    for c in clean.chars() {
+        out.push(c);
+        if out.width() > room {
+            out.pop();
             break;
         }
-        used += w(c);
-        out.push(*c);
     }
-    if width >= ellipsis.chars().count() {
+    if width >= ellipsis_width {
         out.push_str(ellipsis);
     }
     out
@@ -355,6 +354,18 @@ fn filled_style(t: &Theme, k: f32, shine: f32) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ellipsize_fits_emoji_presentation_sequences_to_the_column() {
+        let hearts = "\u{2764}\u{FE0F}".repeat(33);
+        let shortened = ellipsize(&hearts, 64);
+        assert!(shortened.width() <= 64, "{shortened:?}");
+        assert!(shortened.ends_with('…'), "{shortened:?}");
+
+        assert_eq!(ellipsize("hello world", 8), "hello w…");
+        assert_eq!(ellipsize_ascii("hello world", 8), "hello...");
+        assert_eq!(ellipsize("日本語テキスト", 7), "日本語…");
+    }
     use crate::tui::theme::Glyphs;
     use ratatui::{Terminal, backend::TestBackend};
     use unicode_width::UnicodeWidthStr;
