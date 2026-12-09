@@ -6,14 +6,17 @@
 //! folder name), `repo` (the repository's folder name) and `text` (one sentence of at most 120
 //! characters). The event file is read as untrusted data: an event is kept only if its name is
 //! known, and only fields of the type and shape that event is written with are passed on (a commit
-//! as hex, a count, a word from a short list). `text` is fixed wording; the one free-form part is
-//! the reason of a `needs_approval`, which IGris writes itself and which can name a risky file.
-//! Reasons of `blocked` and `failed` events are never forwarded: they can quote what a tool said.
+//! as hex, a count, a word from a short list). `text` is fixed wording: no free-form text of the
+//! event file is passed on, so what a reason or a tool said never reaches a notifier. A reason
+//! is only recognised as one of IGris's own kinds (a risky word, risky files, a model's doubt).
 //!
-//! `id` is stable for an event file that is only ever appended to. If a file is replaced or cut
-//! short, the stream says so on stderr and starts it again, and ids can repeat. Within one task
-//! the order is the file's; across tasks it follows the timestamps. A reader that wants to catch
-//! up after a restart reads everything again and drops the ids it has seen.
+//! `id` is stable for an event file that is only ever appended to. A replaced file is noticed by
+//! its identity where the system gives one (Unix) and otherwise only when it is shorter than what
+//! was read; a file cut and grown past the read position between two reads is not noticed. When it
+//! is noticed the stream says so on stderr and starts the file again, and ids can repeat. Within
+//! one task the order is the file's. Across tasks it follows the clock inside one read of up to
+//! 256 KiB per task; a larger backlog arrives chunk by chunk. A reader that wants to catch up
+//! after a restart reads everything again and drops the ids it has seen.
 use crate::clean::strip_escapes;
 use igris_core::events;
 use igris_core::orchestrate::{load_report, valid_id};
@@ -24,8 +27,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
-const REASON_CHARS: usize = 80;
 const TEXT_CHARS: usize = 120;
+/// The largest task report that is read to find the repository's name.
+const REPORT_BYTES: u64 = 4 * 1024 * 1024;
 /// What one read takes from one file: memory stays bounded however large the file is.
 const READ_BYTES: u64 = 256 * 1024;
 /// A line longer than this is not an event IGris wrote: it is skipped, and counted as a line.
@@ -240,6 +244,12 @@ fn is_default(fields: &Map<String, Value>) -> bool {
 
 /// The folder name of the task's repository: its path says too much about the machine.
 fn repo_of(home: &Path, run: &str) -> String {
+    // A report is read whole: not one that is far bigger than any IGris writes.
+    let small = std::fs::metadata(home.join("tasks").join(format!("{run}.json")))
+        .is_ok_and(|m| m.len() <= REPORT_BYTES);
+    if !small {
+        return "unknown".into();
+    }
     load_report(home, run)
         .ok()
         .and_then(|r| r.repo.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -279,15 +289,18 @@ fn envelope(run: &str, seq: usize, repo: &str, ts: u64, f: &Map<String, Value>) 
                 .get("decisions")
                 .and_then(Value::as_object)
                 .unwrap_or(&none);
-            for q in ["risk", "needs_approval", "agent", "tier"] {
-                if let Some(a) = d.get(q).and_then(Value::as_str) {
-                    kept.insert(q.into(), json!(clean(a, 24)));
+            // Only the two answers with a closed set of values: `agent` and `tier` are names.
+            for q in ["risk", "needs_approval"] {
+                if let Some(a) = word(d.get(q), &["low", "high", "yes", "no"]) {
+                    kept.insert(q.into(), json!(a));
                 }
             }
             out.insert("decisions".into(), Value::Object(kept));
         }
         "files_changed" => {
-            out.insert("files".into(), json!(count(f.get("files"))?));
+            // The writer cuts a long list and says how many there were.
+            let n = count(f.get("files_total")).or_else(|| count(f.get("files")))?;
+            out.insert("files".into(), json!(n));
         }
         "review_verdict" => {
             out.insert(
@@ -352,15 +365,8 @@ fn text(
     let who = format!("{repo} {run}");
     let sentence = match event {
         "needs_approval" => {
-            let reason = clean(
-                source.get("reason").and_then(Value::as_str).unwrap_or(""),
-                REASON_CHARS,
-            );
-            if reason.is_empty() {
-                format!("{who} needs your yes{commit}")
-            } else {
-                format!("{who} needs your yes: {reason}{commit}")
-            }
+            let why = reason_kind(source.get("reason").and_then(Value::as_str).unwrap_or(""));
+            format!("{who} needs your yes: {why}{commit}")
         }
         "blocked" => match kept.get("waiting").and_then(Value::as_str) {
             Some(w) => format!("{who} is blocked: its {w} needs you"),
@@ -377,6 +383,20 @@ fn text(
         other => format!("{who}: {}", other.replace('_', " ")),
     };
     clean(&sentence, TEXT_CHARS)
+}
+
+/// Which of IGris's own reasons an approval reason is, in fixed words. Anything else (an older
+/// build, a hand-written line) is just "see igris status".
+fn reason_kind(reason: &str) -> &'static str {
+    if reason.contains("not these risky paths") || reason.contains("touches risky paths") {
+        "the work touches risky files"
+    } else if reason.contains("risky word") {
+        "the task mentions a risky word"
+    } else if reason.contains("decision model") || reason.contains("rules judged") {
+        "the decision layer flagged the task as risky"
+    } else {
+        "see igris status"
+    }
 }
 
 /// One line of printable text, at most `max` characters: escape sequences are dropped, other
@@ -407,31 +427,39 @@ mod tests {
     }
 
     #[test]
-    fn text_follows_the_templates_and_never_carries_escapes_or_more_than_120_characters() {
+    fn text_follows_the_templates_and_never_carries_free_form_text_escapes_or_more_than_120_characters()
+     {
         let e = env(json!({
             "event": "needs_approval",
-            "reason": "it touches \u{1b}[31mauth/\u{1b}[0m\nand more",
+            "reason": "it touches \u{1b}[31mauth/\u{1b}[0m\nand more; the key is abc123",
             "head": "1A2B3C4D5E6F7A8B",
             "files": 2,
         }))
         .unwrap();
         assert_eq!(
             e["text"],
-            "igris t1-ab needs your yes: it touches auth/ and more (commit 1a2b3c4)"
+            "igris t1-ab needs your yes: see igris status (commit 1a2b3c4)"
         );
         assert_eq!(e["head"], "1a2b3c4d5e6f7a8b");
-        assert!(!e["text"].as_str().unwrap().chars().any(char::is_control));
+        let e =
+            env(json!({"event": "needs_approval", "reason": "the work touches risky paths: .env"}))
+                .unwrap();
+        assert_eq!(
+            e["text"],
+            "igris t1-ab needs your yes: the work touches risky files"
+        );
+        assert!(!e.to_string().contains(".env"), "no file name: {e}");
         let long = envelope(
             "t1-ab",
             1,
-            &"r".repeat(40),
+            &"r".repeat(200),
             1,
-            &obj(json!({ "event": "needs_approval", "reason": "x".repeat(500) })),
+            &obj(json!({ "event": "needs_approval", "reason": "risky word" })),
         )
         .unwrap();
         let t = long["text"].as_str().unwrap();
         assert!(t.chars().count() <= TEXT_CHARS, "{t}");
-        assert!(t.ends_with("..."));
+        assert!(!t.chars().any(char::is_control));
     }
 
     #[test]
@@ -468,6 +496,15 @@ mod tests {
             env(json!({"event": "files_changed", "files": ["a\u{1b}b", "c"]})).unwrap()["files"]
                 == 2
         );
+        assert!(
+            env(json!({"event": "files_changed", "files": ["a"], "files_total": 900})).unwrap()["files"]
+                == 900
+        );
+        // `agent` and `tier` are names, and a free-form answer is dropped.
+        let d = env(json!({"event": "decided", "decisions":
+            {"risk": "high", "needs_approval": "token abc123", "agent": "x", "tier": "y"}}))
+        .unwrap();
+        assert_eq!(d["decisions"], json!({"risk": "high"}));
         assert!(env(json!({"event": "checks_result", "exit": "1"})).is_none());
         assert!(env(json!({"event": "checks_result", "exit": null})).unwrap()["exit"].is_null());
         // The run is the folder's name, not what the record says it is.
@@ -536,6 +573,15 @@ mod tests {
         assert_eq!(drain(&home, &mut st), [1, 2, 3]);
         std::fs::write(home.join("runs/t1-ab/events.jsonl"), MERGED).unwrap();
         assert_eq!(drain(&home, &mut st), [1]);
+    }
+
+    #[test]
+    fn a_report_far_bigger_than_any_igris_writes_is_not_read_for_the_repository_name() {
+        let home = home_with("bigreport", MERGED.as_bytes());
+        std::fs::create_dir_all(home.join("tasks")).unwrap();
+        let f = std::fs::File::create(home.join("tasks/t1-ab.json")).unwrap();
+        f.set_len(REPORT_BYTES + 1).unwrap();
+        assert_eq!(repo_of(&home, "t1-ab"), "unknown");
     }
 
     #[test]

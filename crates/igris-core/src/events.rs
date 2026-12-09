@@ -10,7 +10,7 @@
 //! |---|---|
 //! | `decided` | `decisions`: question to answer (risk, needs_approval, agent, tier) |
 //! | `build_started` | |
-//! | `files_changed` | `files` |
+//! | `files_changed` | `files` (cut at 16 KiB), `files_total` (only when cut) |
 //! | `review_verdict` | `verdict`, `round` |
 //! | `checks_result` | `exit` (`null` when the check timed out) |
 //! | `needs_approval` | `reason`, `head` (the commit to approve), `files` (how many changed) |
@@ -38,6 +38,9 @@ pub fn without_screen(reason: &str) -> &str {
         .map_or(cut, |_| "the reviewer cannot review")
 }
 
+/// How many bytes of file names one `files_changed` event holds.
+const MAX_FILES_BYTES: usize = 16 * 1024;
+
 /// The events between two saved states of a task (`before` is `None` for its first save).
 pub fn derive(before: Option<&Report>, after: &Report) -> Vec<(&'static str, Value)> {
     let mut v = Vec::new();
@@ -54,7 +57,21 @@ pub fn derive(before: Option<&Report>, after: &Report) -> Vec<(&'static str, Val
         v.push(("build_started", json!({})));
     }
     if after.files_changed != b.files_changed && !after.files_changed.is_empty() {
-        v.push(("files_changed", json!({ "files": after.files_changed })));
+        // A long list is cut so that a line stays small; `files_total` says how many there were.
+        let mut size = 0;
+        let shown: Vec<&String> = after
+            .files_changed
+            .iter()
+            .take_while(|f| {
+                size += f.len() + 3;
+                size <= MAX_FILES_BYTES
+            })
+            .collect();
+        let mut fields = json!({ "files": shown });
+        if shown.len() < after.files_changed.len() {
+            fields["files_total"] = json!(after.files_changed.len());
+        }
+        v.push(("files_changed", fields));
     }
     // The verdict stays `changes` between rounds, so the round counts as a change too.
     if (after.verdict != b.verdict || after.rounds.review != b.rounds.review)
@@ -306,6 +323,26 @@ mod tests {
             .map(|(n, _)| *n)
             .collect();
         assert_eq!(names, ["failed"]);
+    }
+
+    #[test]
+    fn a_very_long_list_of_changed_files_is_cut_and_counted() {
+        let before = report("running", "build");
+        let mut after = report("running", "build");
+        after.files_changed = (0..5000)
+            .map(|i| format!("src/generated/file-{i:05}.rs"))
+            .collect();
+        let events = derive(Some(&before), &after);
+        let (name, fields) = &events[0];
+        assert_eq!(*name, "files_changed");
+        assert_eq!(fields["files_total"], 5000);
+        assert!(fields["files"].as_array().unwrap().len() < 5000);
+        assert!(fields.to_string().len() < 20 * 1024, "the line stays small");
+        // A short list is written whole, with no total.
+        after.files_changed.truncate(3);
+        let events = derive(Some(&before), &after);
+        assert!(events[0].1.get("files_total").is_none());
+        assert_eq!(events[0].1["files"].as_array().unwrap().len(), 3);
     }
 
     #[test]

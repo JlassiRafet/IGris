@@ -1360,7 +1360,7 @@ fn events_streams_every_task_in_time_order_with_a_stable_envelope() {
         &e,
         "run the db migration",
         "{\"ts\":300,\"run\":\"x\",\"event\":\"decided\"}\n\
-         {\"ts\":310,\"run\":\"x\",\"event\":\"needs_approval\",\"reason\":\"it touches auth/ \\u001b[31m\",\"head\":\"1a2b3c4d5e6f\",\"files\":3,\"task\":\"private words\"}\n\
+         {\"ts\":310,\"run\":\"x\",\"event\":\"needs_approval\",\"reason\":\"the work touches risky paths: auth/ \\u001b[31m\",\"head\":\"1a2b3c4d5e6f\",\"files\":3,\"task\":\"private words\"}\n\
          {\"ts\":320,\"run\":\"x\",\"event\":\"checks_result\",\"exit\":0}\n\
          {\"ts\":330,\"run\":\"x\",\"event\":\"checks_result\",\"exit\":null}\n\
          {\"ts\":340,\"ru",
@@ -1383,13 +1383,14 @@ fn events_streams_every_task_in_time_order_with_a_stable_envelope() {
     assert_eq!(got[1]["files"], 3);
     assert_eq!(
         got[1]["text"],
-        format!("repo {a} needs your yes: it touches auth/ (commit 1a2b3c4)")
+        format!("repo {a} needs your yes: the work touches risky files (commit 1a2b3c4)")
     );
     assert_eq!(got[2]["text"], format!("repo {a}: the checks timed out"));
     for l in &got {
         let text = l["text"].as_str().unwrap();
         assert!(text.chars().count() <= 120 && !text.chars().any(char::is_control));
         assert!(!text.contains("migration"), "no task text: {text}");
+        assert!(!text.contains("auth/"), "no file name: {text}");
         assert!(l.get("reason").is_none(), "the reason lives in text: {l}");
         assert!(
             l.get("task").is_none(),
