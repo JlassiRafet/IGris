@@ -65,10 +65,11 @@ pub fn approval_lines(
     } else {
         a.reason.clone()
     };
-    for (i, row) in wrap(&reason, inner.saturating_sub(8), 3)
-        .into_iter()
-        .enumerate()
-    {
+    let reason_rows = wrap(&reason, inner.saturating_sub(8), 3);
+    if reason_rows.is_empty() && inner > 0 {
+        out.push(Line::from("Reason:"));
+    }
+    for (i, row) in reason_rows.into_iter().enumerate() {
         out.push(Line::from(if i == 0 {
             format!("Reason: {row}")
         } else {
@@ -121,7 +122,9 @@ pub fn approval_lines(
 /// when words were left out.
 fn wrap(text: &str, width: usize, rows: usize) -> Vec<String> {
     use unicode_width::UnicodeWidthStr;
-    let width = width.max(8);
+    if width == 0 {
+        return Vec::new();
+    }
     let mut out: Vec<String> = Vec::new();
     let mut cut = false;
     for word in text.split_whitespace() {
@@ -139,7 +142,10 @@ fn wrap(text: &str, width: usize, rows: usize) -> Vec<String> {
             out.push(word.to_owned());
         }
     }
-    if cut && let Some(last) = out.last_mut() {
+    if cut
+        && let Some(last) = out.last_mut()
+        && !last.ends_with('…')
+    {
         last.push('…');
     }
     for row in &mut out {
@@ -2244,6 +2250,46 @@ mod tests {
 
         assert!(rows.iter().all(|row| row.width() <= width), "{rows:?}");
         assert_eq!(rows, ["理由理由…", "short", "words"]);
+    }
+
+    #[test]
+    fn approval_reason_wrap_returns_no_rows_at_zero_width() {
+        assert!(wrap("a reason", 0, 3).is_empty());
+    }
+
+    #[test]
+    fn approval_reason_wrap_respects_widths_below_eight() {
+        use unicode_width::UnicodeWidthStr;
+
+        for width in 1..8 {
+            let rows = wrap("abcdefgh short words", width, 3);
+            assert!(!rows.is_empty(), "{width}");
+            assert!(
+                rows.iter().all(|row| row.width() <= width),
+                "{width}: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_reason_wrap_uses_one_omission_marker() {
+        assert_eq!(wrap("… abcdefgh", 8, 1), ["…"]);
+    }
+
+    #[test]
+    fn approval_reason_keeps_its_label_when_there_is_no_room_for_text() {
+        let approval = Approval {
+            id: "task-id".into(),
+            sha: SHA.into(),
+            task: "a task".into(),
+            reason: "a reason".into(),
+            paths: Vec::new(),
+        };
+        let theme = Theme::detect(&Env::default());
+        for inner in 1..=8 {
+            let lines = approval_lines(&theme, &approval, false, inner, 24);
+            assert_eq!(lines[1].to_string(), "Reason:", "{inner}");
+        }
     }
 
     #[test]
