@@ -694,7 +694,7 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                     Effect::StartApproved(a) => {
                         let home = state.home_view.home_dir();
                         if home.is_some_and(|h| state.home_view.start_approval_still_holds(h, &a)) {
-                            Some((a.task, true, Some(a.id)))
+                            Some((a.task, true, Some(a.id), a.config))
                         } else {
                             state.home_view.open_notice(
                                 "That task changed or is no longer held; look at it again.",
@@ -702,10 +702,10 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                             None
                         }
                     }
-                    Effect::SubmitTask(task) => Some((task, false, None)),
+                    Effect::SubmitTask(task) => Some((task, false, None, None)),
                     _ => None,
                 };
-                if let Some((task, approved, held)) = picked {
+                if let Some((task, approved, held, config)) = picked {
                     let result = std::env::current_exe();
                     match result {
                         Ok(exe) => {
@@ -749,6 +749,7 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
                                         repo: state.repo.clone(),
                                         run_id,
                                         approved,
+                                        config,
                                     },
                                     activity.clone(),
                                 );
@@ -936,6 +937,7 @@ mod tests {
                 repo: dir.into(),
                 run_id: "id".into(),
                 approved: false,
+                config: None,
             },
             &script,
             Arc::new(Mutex::new(crate::activity::Activity::default())),

@@ -55,14 +55,32 @@ pub struct StartApproval {
     pub id: String,
     pub task: String,
     pub reason: String,
+    /// The `--config` the held task was run with: the approved run uses it too, and the box says so.
+    pub config: Option<PathBuf>,
+}
+
+/// Letters whose appearance can be checked: precomposed Latin, Greek and Cyrillic letters, Hebrew
+/// and Arabic letters, kana, Hangul syllables and CJK ideographs. Combining marks, fillers and
+/// other invisible letters are in none of these ranges.
+fn checkable_letter(c: char) -> bool {
+    matches!(c,
+        '\u{C0}'..='\u{24F}' if c != '\u{D7}' && c != '\u{F7}')
+        || matches!(c, '\u{1E00}'..='\u{1EFF}')
+        || matches!(c, '\u{391}'..='\u{3C9}')
+        || matches!(c, '\u{400}'..='\u{482}' | '\u{48A}'..='\u{52F}')
+        || matches!(c, '\u{5D0}'..='\u{5EA}')
+        || matches!(c, '\u{621}'..='\u{64A}')
+        || matches!(c, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}')
+        || matches!(c, '\u{4E00}'..='\u{9FFF}')
+        || matches!(c, '\u{AC00}'..='\u{D7A3}')
 }
 
 /// Text that can be shown exactly as it is: one line, single plain spaces, and only characters
-/// whose appearance can be checked: ASCII printable, letters and digits of any script, and the
+/// whose appearance can be checked: ASCII printable, the letters of `checkable_letter`, and the
 /// ordinary general punctuation (quotes, dashes, ellipsis). Everything else (control characters,
-/// format characters such as a soft hyphen, zero-width or direction marks, combining marks, other
-/// spaces, emoji) could make the box show something other than what runs, so such a task is
-/// started from a shell after reading it.
+/// format characters such as a soft hyphen, zero-width or direction marks, combining marks,
+/// fillers, other spaces, emoji) could make the box show something other than what runs, so such
+/// a task is started from a shell after reading it.
 fn shown_exactly(text: &str) -> bool {
     !text.is_empty()
         && text == text.trim()
@@ -70,7 +88,7 @@ fn shown_exactly(text: &str) -> bool {
         && text.chars().all(|c| {
             c == ' '
                 || c.is_ascii_graphic()
-                || (c.is_alphanumeric() && !c.is_control())
+                || checkable_letter(c)
                 || ('\u{2010}'..='\u{2027}').contains(&c)
         })
 }
@@ -123,6 +141,16 @@ pub fn start_approval_lines(
             format!("        {row}")
         }));
     }
+    if let Some(config) = &a.config {
+        out.push(Line::from(widgets::fit_path(
+            &Theme::detect(&super::theme::Env::default()),
+            &format!("Config: {}", clean(&config.to_string_lossy())),
+            inner,
+        )));
+    }
+    for row in config_rows(a, inner) {
+        out.push(Line::from(row));
+    }
     out.push(Line::from(
         "Starting runs the agents now, on your approval of this text only.",
     ));
@@ -135,10 +163,25 @@ pub fn start_approval_lines(
     out
 }
 
-/// Whether the whole task shows in the box: no word wider than a row, and every row fits a window
-/// `height` rows tall (two rows are its border).
+/// The lines that say which config file the approved run will use, when the held task had one.
+fn config_rows(a: &StartApproval, inner: usize) -> Vec<String> {
+    a.config
+        .as_ref()
+        .map(|c| {
+            let text = format!("Config: {}", clean(&c.to_string_lossy()));
+            wrap_all(&text, inner).unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether the whole task (and its config path) shows in the box: no word wider than a row, and
+/// every row fits a window `height` rows tall (two rows are its border).
 pub fn start_approval_fits(a: &StartApproval, inner: usize, height: u16) -> bool {
     wrap_all(&a.task, inner.saturating_sub(2)).is_some()
+        && a.config.as_ref().is_none_or(|c| {
+            clean(&c.to_string_lossy()) == c.to_string_lossy()
+                && wrap_all(&format!("Config: {}", c.to_string_lossy()), inner).is_some()
+        })
         && start_approval_lines(a, false, inner).len() + 2 <= usize::from(height)
 }
 
@@ -170,11 +213,21 @@ pub fn claim_start(home: &Path, held: &str, run: &str) -> std::io::Result<()> {
     }
     let path = claim_path(home, held);
     igris_core::private::create_dir_all(path.parent().expect("a claim has a folder"))?;
-    igris_core::private::file_options()
+    let mut file = igris_core::private::file_options()
         .write(true)
         .create_new(true)
-        .open(path)?
+        .open(&path)?;
+    // A marker that could not be written whole would strand the task (it exists, so no one can
+    // claim again, and it names no run): take it back.
+    if let Err(e) = file
         .write_all(run.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Give the right back, when the run could not even be started.
@@ -574,7 +627,12 @@ impl HomeUi {
                 }
             } else {
                 self.launches[index].failed = true;
-                if let (Some(held), Some(home)) = (self.launches[index].held.take(), &self.home) {
+                // Only a run that left no report at all was never started. A fast run can save its
+                // report and end before Home's next look, and that one has used the start.
+                let run = self.launches[index].id.clone();
+                if let (Some(held), Some(home)) = (self.launches[index].held.take(), &self.home)
+                    && load_report(home, &run).is_err()
+                {
                     release_start(home, &held);
                 }
                 if let Some(line) = end.tail.iter().rev().find(|line| !line.trim().is_empty()) {
@@ -710,6 +768,7 @@ impl HomeUi {
             id: r.id.clone(),
             task: r.task.clone(),
             reason: clean(&r.reason),
+            config: r.config.clone(),
         })
     }
 
@@ -720,6 +779,7 @@ impl HomeUi {
             r.id == a.id
                 && held_before_start(&r)
                 && r.task == a.task
+                && r.config == a.config
                 && started_as(home, &a.id).is_none()
         })
     }
@@ -2490,6 +2550,7 @@ mod tests {
             id: "t1-x".into(),
             task: task.into(),
             reason: String::new(),
+            config: None,
         };
         assert!(start_approval_fits(&approval(&spaced), 72, 40));
         assert!(!start_approval_fits(&approval(&joined), 72, 40));
@@ -2515,6 +2576,12 @@ mod tests {
             "tab\there",
             "combining e\u{301}",
             "emoji 🐛",
+            "hangul\u{3164}filler",
+            "alef\u{5d0}\u{5b0}vowel",
+            "greek\u{345}iota",
+            "cyrillic\u{483}mark",
+            "khmer\u{17b4}",
+            "greek question\u{37e}",
             "isolate \u{2066}x\u{2069}",
             "bom\u{feff}",
             " leading",
@@ -2654,6 +2721,106 @@ mod tests {
             }
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn the_approved_run_keeps_the_config_the_held_task_had_and_the_box_says_so() {
+        use super::super::state::{Effect, update};
+        let (mut s, root) = approval_home("start-config", (80, 24), |r| {
+            r.head_sha = None;
+            r.reviewed_sha = None;
+            r.checks.exit = None;
+            r.verdict = None;
+            r.risky_paths.clear();
+            r.task = "Migrate the users table".into();
+            r.config = Some(PathBuf::from("/work/team/igris-strict.toml"));
+        });
+        update(&mut s, Action::ApproveTask);
+        let confirm = screen(&s);
+        assert!(
+            confirm.contains("Config: /work/team/igris-strict.toml"),
+            "{confirm}"
+        );
+        match update(&mut s, Action::Yes) {
+            Effect::StartApproved(a) => {
+                assert_eq!(
+                    a.config,
+                    Some(PathBuf::from("/work/team/igris-strict.toml"))
+                );
+                // A report whose config changed since the box opened is not what was shown.
+                let mut other = a.clone();
+                other.config = None;
+                assert!(!s.home_view.start_approval_still_holds(&root, &other));
+            }
+            other => panic!("{other:?}"),
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_start_gives_its_claim_back_but_a_run_that_left_a_report_keeps_it() {
+        let (mut s, root) = held_home("start-release", (80, 24), "Migrate the users table");
+        let job = crate::job::JobId(0x8000_0001);
+        claim_start(&root, "t1-risky", "t2-fast").unwrap();
+        s.home_view.starting_held(
+            job,
+            "t2-fast".into(),
+            "Migrate the users table".into(),
+            "t1-risky".into(),
+        );
+        let end = crate::job::JobEnd {
+            code: Some(1),
+            tail: vec!["igris: boom".into()],
+            timed_out: false,
+            started: true,
+        };
+        // The run saved a report and ended before Home looked: it used the start.
+        let mut fast = s.home_view.reports[0].clone();
+        fast.id = "t2-fast".into();
+        fast.status = Status::Failed;
+        std::fs::write(
+            root.join("tasks/t2-fast.json"),
+            serde_json::to_vec(&fast).unwrap(),
+        )
+        .unwrap();
+        assert!(s.home_view.finish_job(job, &end));
+        assert!(
+            started_as(&root, "t1-risky").is_some(),
+            "kept: the run existed"
+        );
+        // A run that never produced a report did not start: the task can be approved again.
+        std::fs::remove_file(root.join("tasks/t2-fast.json")).unwrap();
+        let job = crate::job::JobId(0x8000_0002);
+        s.home_view.starting_held(
+            job,
+            "t3-never".into(),
+            "Migrate the users table".into(),
+            "t1-risky".into(),
+        );
+        assert!(s.home_view.finish_job(job, &end));
+        assert!(started_as(&root, "t1-risky").is_none(), "given back");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_confirmation_hidden_by_a_window_below_the_minimum_cannot_be_answered() {
+        use super::super::state::{Confirm, Effect, Overlay, update};
+        let (mut s, root) = held_home("start-tiny", (80, 24), "Migrate the users table");
+        update(&mut s, Action::ApproveTask);
+        assert!(matches!(
+            s.overlay,
+            Some(Overlay::Confirm(Confirm::ApproveStart(_)))
+        ));
+        for size in [(79, 24), (80, 23), (40, 10)] {
+            s.size = size;
+            s.cursor = 1;
+            assert_eq!(update(&mut s, Action::Yes), Effect::None, "{size:?}");
+            assert!(
+                matches!(s.overlay, Some(Overlay::Confirm(Confirm::ApproveStart(_)))),
+                "{size:?}: the box stays, nothing started"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

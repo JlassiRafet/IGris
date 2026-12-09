@@ -442,7 +442,7 @@ mod tests {
         ] {
             for (run_id, approved) in [("run-1", false), ("-x1", false), ("run-1", true)] {
                 let args = std::iter::once(std::ffi::OsString::from("igris")).chain(
-                    crate::job::task_args(task, Path::new("."), run_id, approved),
+                    crate::job::task_args(task, Path::new("."), run_id, approved, None),
                 );
                 let cli = super::Cli::try_parse_from(args).unwrap();
                 // The task is one argument whatever it says, and `--approved` is the flag only
