@@ -153,7 +153,7 @@ pub fn draw(f: &mut Frame, s: &State, t: &Theme, hits: &mut HitMap) {
             f,
             a.footer,
             s.home_view.focused,
-            s.home_view.approval().is_ok(),
+            s.home_view.approval().is_ok() || s.home_view.start_approval().is_ok(),
             t,
             hits,
         );
@@ -241,6 +241,13 @@ fn draw_overlay(f: &mut Frame, area: Rect, o: &Overlay, s: &State, t: &Theme, hi
             );
             let h = lines.len() as u16 + 2;
             ("Approve merge?".into(), lines, w, h)
+        }
+        Overlay::Confirm(state::Confirm::ApproveStart(a)) => {
+            let w = approval_overlay_width(area.width);
+            let lines =
+                home::start_approval_lines(a, s.cursor != 0, usize::from(w.saturating_sub(4)));
+            let h = lines.len() as u16 + 2;
+            ("Start this task?".into(), lines, w, h)
         }
         Overlay::Confirm(state::Confirm::Discard) => (
             "Discard changes?".into(),
@@ -457,7 +464,9 @@ fn run_id_parts(secs: u64, nanos: u32, pid: u32, counter: u64) -> String {
 fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
     if matches!(
         s.overlay,
-        Some(Overlay::Confirm(state::Confirm::ApproveTask(_)))
+        Some(Overlay::Confirm(
+            state::Confirm::ApproveTask(_) | state::Confirm::ApproveStart(_)
+        ))
     ) && k.modifiers == event::KeyModifiers::NONE
     {
         match k.code {
@@ -665,37 +674,57 @@ pub fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
         }
         match action.map(|a| update(&mut state, a)) {
             Some(Effect::Quit) => break,
-            Some(Effect::SubmitTask(task)) => {
-                let result = std::env::current_exe();
-                match result {
-                    Ok(exe) => {
-                        let run_id = new_run_id();
-                        let id = crate::job::JobId(next_task_job);
-                        next_task_job = if next_task_job == u32::MAX - 1 {
-                            0x8000_0000
+            Some(effect @ (Effect::SubmitTask(_) | Effect::StartApproved(_))) => {
+                // A start approval runs exactly the text the box showed, and only while the held
+                // task is still held with that text.
+                let picked = match effect {
+                    Effect::StartApproved(a) => {
+                        let home = state.home_view.home_dir();
+                        if home.is_some_and(|h| state.home_view.start_approval_still_holds(h, &a)) {
+                            Some((a.task, true))
                         } else {
-                            next_task_job + 1
-                        };
-                        state.home_view.starting(id, run_id.clone(), task.clone());
-                        jobs.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .spawn_task(
-                                tx.clone(),
-                                id,
-                                crate::job::TaskJob {
-                                    exe,
-                                    task,
-                                    repo: state.repo.clone(),
-                                    run_id,
-                                },
-                                activity.clone(),
+                            state.home_view.open_notice(
+                                "That task changed or is no longer held; look at it again.",
                             );
+                            None
+                        }
                     }
-                    Err(e) => {
-                        state.home_view.notice = Some(format!(
-                            "Could not start task: {}",
-                            crate::clean::strip_escapes(&e.to_string())
-                        ))
+                    Effect::SubmitTask(task) => Some((task, false)),
+                    _ => None,
+                };
+                if let Some((task, approved)) = picked {
+                    let result = std::env::current_exe();
+                    match result {
+                        Ok(exe) => {
+                            let run_id = new_run_id();
+                            let id = crate::job::JobId(next_task_job);
+                            next_task_job = if next_task_job == u32::MAX - 1 {
+                                0x8000_0000
+                            } else {
+                                next_task_job + 1
+                            };
+                            state.home_view.starting(id, run_id.clone(), task.clone());
+                            jobs.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .spawn_task(
+                                    tx.clone(),
+                                    id,
+                                    crate::job::TaskJob {
+                                        exe,
+                                        task,
+                                        repo: state.repo.clone(),
+                                        run_id,
+                                        approved,
+                                    },
+                                    activity.clone(),
+                                );
+                        }
+                        Err(e) => {
+                            state.home_view.notice = Some(format!(
+                                "Could not start task: {}",
+                                crate::clean::strip_escapes(&e.to_string())
+                            ))
+                        }
                     }
                 }
             }
@@ -872,6 +901,7 @@ mod tests {
                 task: "task".into(),
                 repo: dir.into(),
                 run_id: "id".into(),
+                approved: false,
             },
             &script,
             Arc::new(Mutex::new(crate::activity::Activity::default())),

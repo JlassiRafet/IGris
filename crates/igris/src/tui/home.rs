@@ -44,6 +44,100 @@ pub struct Approval {
     pub paths: Vec<String>,
 }
 
+/// What the owner is asked to approve before a task that was held before it started begins. The
+/// text is the exact text that will run: `task` is shown in full, never cut or cleaned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartApproval {
+    /// The held task's id (its report stays as it is; the approved run is a new one).
+    pub id: String,
+    pub task: String,
+    pub reason: String,
+}
+
+/// Text that can be shown exactly as it is: one line, single spaces, no control character and none
+/// of the characters that reorder or hide text. Anything else could run as something other than
+/// what the confirm shows.
+fn shown_exactly(text: &str) -> bool {
+    !text.is_empty()
+        && text == text.trim()
+        && !text.contains("  ")
+        && !text.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
+}
+
+/// `text` in rows of at most `width` columns, all of it: a word wider than a row is broken.
+fn wrap_all(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    let width = width.max(1);
+    let mut rows: Vec<String> = Vec::new();
+    for word in text.split(' ') {
+        let fits = rows
+            .last()
+            .is_some_and(|l| l.width() + 1 + word.width() <= width);
+        if fits {
+            let last = rows.last_mut().expect("checked");
+            last.push(' ');
+            last.push_str(word);
+            continue;
+        }
+        let mut row = String::new();
+        for c in word.chars() {
+            let w = c.width().unwrap_or(0);
+            if row.width() + w > width {
+                rows.push(std::mem::take(&mut row));
+            }
+            row.push(c);
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// The lines of the "Start this task?" box: the whole task text, why it was held, and the choice.
+pub fn start_approval_lines(
+    a: &StartApproval,
+    yes: bool,
+    inner: usize,
+) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::text::Line;
+    let mut out = vec![Line::from("Task (the exact text that will run):")];
+    for row in wrap_all(&a.task, inner.saturating_sub(2)) {
+        out.push(Line::from(format!("  {row}")));
+    }
+    let reason = if a.reason.is_empty() {
+        "none recorded".to_owned()
+    } else {
+        a.reason.clone()
+    };
+    for (i, row) in wrap(&reason, inner.saturating_sub(8), 3)
+        .into_iter()
+        .enumerate()
+    {
+        out.push(Line::from(if i == 0 {
+            format!("Reason: {row}")
+        } else {
+            format!("        {row}")
+        }));
+    }
+    out.push(Line::from(
+        "Starting runs the agents now, on your approval of this text only.",
+    ));
+    out.push(Line::from(""));
+    out.push(Line::from(if yes {
+        "  No   > Yes (y)"
+    } else {
+        "> No     Yes (y)"
+    }));
+    out
+}
+
+/// Whether the whole box fits in a window `height` rows tall (two rows are its border).
+pub fn start_approval_fits(a: &StartApproval, inner: usize, height: u16) -> bool {
+    start_approval_lines(a, false, inner).len() + 2 <= usize::from(height)
+}
+
 /// The lines of the "Approve merge?" box: the task, why it waits, the exact commit and the risky
 /// paths of that commit, then the choice. `max_height` is the whole box. Risky paths use up to 10
 /// rows, including any overflow summary, and give way first.
@@ -274,7 +368,7 @@ fn held_before_start(report: &Report) -> bool {
 }
 
 /// How a held task is started. Home cannot: it never passes `--approved`.
-const HELD_HOW: &str = "Nothing has run. Home cannot start it. In a shell, run igris run --approved and give the task as one quoted --task argument.";
+const HELD_HOW: &str = "Nothing has run. Press a to read the task and approve starting it.";
 
 fn interrupted(home: Option<&Path>, report: &Report) -> bool {
     if report.status != Status::Running
@@ -481,10 +575,9 @@ impl HomeUi {
         if r.status != Status::NeedsApproval {
             return Err("This task is not waiting for approval.");
         }
-        let sha = r
-            .head_sha
-            .as_deref()
-            .ok_or("Home cannot start it. In a shell, run igris run --approved with the task as one quoted --task argument.")?;
+        let sha = r.head_sha.as_deref().ok_or(
+            "This task is held before it starts: press a again on it to approve the start.",
+        )?;
         if r.checks.exit != Some(0) || r.verdict.as_deref() != Some("approve") {
             return Err("This task needs passing checks and an approving review.");
         }
@@ -501,6 +594,49 @@ impl HomeUi {
             reason: clean(&r.reason),
             paths: r.risky_paths.iter().map(|p| clean(p)).collect(),
         })
+    }
+
+    /// The selected task is held before it started.
+    pub fn selected_held(&self) -> bool {
+        self.reports
+            .get(self.selected)
+            .is_some_and(held_before_start)
+    }
+
+    /// The held task under the cursor, as the start-approve box shows it. Refuses when the text
+    /// could not be shown exactly: that task is started from a shell after reading it.
+    pub fn start_approval(&self) -> Result<StartApproval, &'static str> {
+        let r = self
+            .reports
+            .get(self.selected)
+            .ok_or("Select a task first.")?;
+        if !held_before_start(r) {
+            return Err("This task is not held before start.");
+        }
+        if !igris_core::orchestrate::valid_id(&r.id) {
+            return Err("Invalid task ID.");
+        }
+        if !shown_exactly(&r.task) {
+            return Err(
+                "This task's text cannot be shown exactly (control characters, extra spaces or hidden characters). Read it with igris status, then start it from a shell.",
+            );
+        }
+        Ok(StartApproval {
+            id: r.id.clone(),
+            task: r.task.clone(),
+            reason: clean(&r.reason),
+        })
+    }
+
+    /// Whether the held task `id` is still held with exactly this text (the report can change
+    /// between the box and the yes).
+    pub fn start_approval_still_holds(&self, home: &Path, a: &StartApproval) -> bool {
+        load_report(home, &a.id)
+            .is_ok_and(|r| r.id == a.id && held_before_start(&r) && r.task == a.task)
+    }
+
+    pub fn home_dir(&self) -> Option<&Path> {
+        self.home.as_deref()
     }
 
     pub fn merging(&mut self, job: crate::job::JobId) {
@@ -1827,13 +1963,16 @@ mod tests {
         report.checks.exit = Some(0);
         report.verdict = Some("approve".into());
         s.home_view.reports.push(report);
+        // Held before start, and its text has control characters: it cannot be shown exactly, so
+        // there is no box and nothing starts.
         assert_eq!(update(&mut s, Action::ApproveTask), Effect::None);
+        assert!(s.overlay.is_none());
         assert!(
             s.home_view
                 .notice
                 .as_ref()
                 .unwrap()
-                .contains("with the task as one quoted --task argument.")
+                .contains("cannot be shown exactly")
         );
         let sha = "0123456789abcdef0123456789abcdef01234567";
         s.home_view.reports[0].head_sha = Some(sha.into());
@@ -2153,6 +2292,157 @@ mod tests {
         (s, root)
     }
 
+    /// A held task (no commit) with this text, in a Home of the given size.
+    fn held_home(label: &str, size: (u16, u16), task: &str) -> (State, std::path::PathBuf) {
+        approval_home(label, size, |r| {
+            r.head_sha = None;
+            r.reviewed_sha = None;
+            r.checks.exit = None;
+            r.verdict = None;
+            r.risky_paths.clear();
+            r.task = task.into();
+            r.reason = "the task text has the risky word 'migrat'".into();
+        })
+    }
+
+    #[test]
+    fn the_start_box_defaults_to_no_and_only_an_explicit_yes_starts_exactly_the_shown_text() {
+        use super::super::state::{Confirm, Effect, Overlay, update};
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let (mut s, root) = held_home("start-yes", (80, 24), "Migrate the users table");
+        for code in [KeyCode::Esc, KeyCode::Char('n'), KeyCode::Enter] {
+            update(&mut s, Action::ApproveTask);
+            assert_eq!(s.cursor, 0, "No is selected first");
+            assert!(matches!(
+                s.overlay,
+                Some(Overlay::Confirm(Confirm::ApproveStart(_)))
+            ));
+            let action = super::super::event_key(&mut s, key(code)).unwrap();
+            assert_eq!(
+                update(&mut s, action),
+                Effect::None,
+                "{code:?} starts nothing"
+            );
+            assert!(s.overlay.is_none());
+        }
+        update(&mut s, Action::ApproveTask);
+        let yes = super::super::event_key(&mut s, key(KeyCode::Char('y'))).unwrap();
+        match update(&mut s, yes) {
+            Effect::StartApproved(a) => {
+                assert_eq!(a.id, "t1-risky");
+                assert_eq!(
+                    a.task, "Migrate the users table",
+                    "the shown text, unchanged"
+                );
+            }
+            other => panic!("expected a start, got {other:?}"),
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_task_that_does_not_fit_whole_or_cannot_be_shown_exactly_is_not_offered_for_approval() {
+        use super::super::state::{Effect, update};
+        let long = "word ".repeat(400).trim_end().to_owned();
+        for (label, task) in [
+            ("long", long.as_str()),
+            ("control", "do it\u{1b}[31m now"),
+            ("newline", "first\nsecond"),
+            ("spaces", "two  spaces"),
+            ("bidi", "refund \u{202e}tpircs\u{202c}"),
+            ("zero-width", "mig\u{200b}rate"),
+            ("empty", ""),
+        ] {
+            let (mut s, root) = held_home(&format!("start-no-{label}"), (80, 24), task);
+            assert_eq!(update(&mut s, Action::ApproveTask), Effect::None, "{label}");
+            assert!(
+                s.overlay.is_none(),
+                "{label}: no box for text that cannot be shown whole"
+            );
+            assert!(s.home_view.notice.is_some(), "{label}: it says why");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        // The same long task fits in a taller window, and is then shown to its last word.
+        let (mut s, root) = held_home(
+            "start-tall",
+            (120, 60),
+            "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+        );
+        let task = s.home_view.reports[0].task.clone();
+        update(&mut s, Action::ApproveTask);
+        assert!(s.overlay.is_some());
+        let confirm = screen(&s);
+        assert!(confirm.contains("Start this task?"), "{confirm}");
+        assert!(wrap_all(&task, 72).len() > 1, "it wraps");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wrap_all_loses_nothing_and_never_exceeds_the_width() {
+        use unicode_width::UnicodeWidthStr;
+        for (text, width) in [
+            ("a b c", 1),
+            ("short words wrap at the width given", 12),
+            ("averyveryverylongwordwithoutanyspaceinit and more", 10),
+            ("wide 日本語の文字 mixed", 9),
+        ] {
+            let rows = wrap_all(text, width);
+            assert!(
+                rows.iter().all(|r| r.width() <= width.max(2)),
+                "{text}: {rows:?}"
+            );
+            let joined: String = rows.concat().chars().filter(|c| *c != ' ').collect();
+            let original: String = text.chars().filter(|c| *c != ' ').collect();
+            assert_eq!(joined, original, "no character is lost: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_yes_runs_only_while_the_task_is_still_held_with_the_same_text() {
+        let (s, root) = held_home("start-holds", (80, 24), "Migrate the users table");
+        let approval = s.home_view.start_approval().unwrap();
+        assert!(s.home_view.start_approval_still_holds(&root, &approval));
+        // The text changed after the box opened.
+        let mut changed = approval.clone();
+        changed.task = "Migrate the users table and drop it".into();
+        assert!(!s.home_view.start_approval_still_holds(&root, &changed));
+        // The task is not held any more (it finished, or another run took it).
+        let mut r = s.home_view.reports[0].clone();
+        r.status = Status::Done;
+        std::fs::write(
+            root.join("tasks/t1-risky.json"),
+            serde_json::to_vec(&r).unwrap(),
+        )
+        .unwrap();
+        assert!(!s.home_view.start_approval_still_holds(&root, &approval));
+        // A task that was never saved holds nothing.
+        let mut other = approval;
+        other.id = "t9-none".into();
+        assert!(!s.home_view.start_approval_still_holds(&root, &other));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_resize_that_hides_part_of_the_task_keeps_the_start_from_being_answered() {
+        use super::super::state::{Confirm, Effect, Overlay, update};
+        let task = "word ".repeat(300).trim_end().to_owned();
+        let (mut s, root) = held_home("start-resize", (120, 60), &task);
+        update(&mut s, Action::ApproveTask);
+        assert!(matches!(
+            s.overlay,
+            Some(Overlay::Confirm(Confirm::ApproveStart(_)))
+        ));
+        s.size = (80, 24);
+        s.cursor = 1;
+        assert_eq!(update(&mut s, Action::Yes), Effect::None);
+        assert!(
+            matches!(s.overlay, Some(Overlay::Confirm(Confirm::ApproveStart(_)))),
+            "the box stays until it can show everything"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn screen(s: &State) -> String {
         let (w, h) = s.size;
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -2332,8 +2622,8 @@ mod tests {
     }
 
     #[test]
-    fn a_task_held_before_start_does_not_say_to_start_it_from_the_task_box() {
-        use super::super::state::{Effect, update};
+    fn a_task_held_before_start_opens_the_start_box_from_the_key_a() {
+        use super::super::state::{Confirm, Effect, Overlay, update};
         for size in [(80, 24), (120, 40)] {
             let (mut s, root) = approval_home("approval-held", size, |r| {
                 r.head_sha = None;
@@ -2348,21 +2638,30 @@ mod tests {
             for needed in [
                 "Status: Held before start",
                 "Nothing has run",
-                "Home cannot start it",
-                "In a shell, run igris run",
-                "one quoted --task",
+                "Press a to read the task and approve starting it",
                 "the risky word 'migrat'",
             ] {
                 assert!(list.contains(needed), "{size:?} lacks {needed}:\n{list}");
             }
+            // `a` opens the start box: the whole task, why it was held, and No selected.
             assert_eq!(update(&mut s, Action::ApproveTask), Effect::None);
-            assert_eq!(
-                s.home_view.notice.as_deref(),
-                Some(
-                    "Home cannot start it. In a shell, run igris run --approved with the task as one quoted --task argument."
-                )
+            assert!(
+                matches!(s.overlay, Some(Overlay::Confirm(Confirm::ApproveStart(_)))),
+                "{size:?}"
             );
-            assert!(s.overlay.is_none());
+            let confirm = screen(&s);
+            for needed in [
+                "Start this task?",
+                "Task (the exact text that will run):",
+                "Migrate the users table",
+                "the risky word 'migrat'",
+                "> No     Yes (y)",
+            ] {
+                assert!(
+                    confirm.contains(needed),
+                    "{size:?} box lacks {needed}:\n{confirm}"
+                );
+            }
             std::fs::remove_dir_all(root).unwrap();
         }
     }

@@ -4,6 +4,9 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+### Added
+- Home: press `a` on a task that was held before it started. A box shows the whole task text (and why it was held) with No selected; a yes starts that exact text as a new run with `igris run --approved`, and only if the held task is still held with the same text. Text that cannot be shown exactly (control characters, extra spaces, characters that reorder or hide text) or a window too small to show all of it gets a notice instead, and the task is started from a shell as before. The held task's own report stays as it was (#265).
+
 ### Changed
 - A task started with `igris run --approved` is now held for approval after the work if its final commit touches risky paths, like any other task, and waits for `igris merge <id> --approved` on that exact commit. Before, the start approval also waived the check of the paths, so a task that edited `.env` or `.github` ended `done` and merged without a second yes. A risky word in the task text is still covered by the start approval, and a task that finished as `done` before this change keeps that status. The merge outcome in `decisions.jsonl` records `start_approved` and `commit_approved` (#264).
 

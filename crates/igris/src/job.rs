@@ -38,20 +38,30 @@ pub struct TaskJob {
     pub task: String,
     pub repo: PathBuf,
     pub run_id: String,
+    /// The owner said yes to starting this exact text (`igris run --approved`). Only Home's
+    /// start-approve confirm sets it.
+    pub approved: bool,
 }
 
+/// The arguments of `igris run`. `approved` adds `--approved`: the task text is one argument, never
+/// split or run through a shell.
 pub(crate) fn task_args(
     task: &str,
     repo: &std::path::Path,
     run_id: &str,
+    approved: bool,
 ) -> Vec<std::ffi::OsString> {
-    vec![
-        "run".into(),
+    let mut args: Vec<std::ffi::OsString> = vec!["run".into()];
+    if approved {
+        args.push("--approved".into());
+    }
+    args.extend([
         format!("--task={task}").into(),
         "--repo".into(),
         repo.into(),
         format!("--run-id={run_id}").into(),
-    ]
+    ]);
+    args
 }
 
 #[derive(Default)]
@@ -176,6 +186,7 @@ impl JobSet {
             task,
             repo,
             run_id,
+            approved,
         } = job;
         let home = absolute_home();
         self.slots.retain(|(_, s)| !s.done.load(Ordering::SeqCst));
@@ -198,7 +209,7 @@ impl JobSet {
             } else {
                 let mut cmd = Command::new(exe);
                 cmd.env("IGRIS_HOME", home.unwrap())
-                    .args(task_args(&task, &repo, &run_id));
+                    .args(task_args(&task, &repo, &run_id, approved));
                 run(cmd, None, &slot, None, |_| {})
             };
             slot.done.store(true, Ordering::SeqCst);
@@ -342,6 +353,7 @@ pub(crate) fn spawn_test_script(
                 task: job.task.clone(),
                 repo: job.repo.clone(),
                 run_id: job.run_id.clone(),
+                approved: job.approved,
             },
             log.clone(),
         );
@@ -672,6 +684,7 @@ mod tests {
                 task: "test".into(),
                 repo: dir.clone(),
                 run_id: "task-id".into(),
+                approved: false,
             },
             "#!/bin/sh\nprintf '%s\\n' \"$IGRIS_HOME\"\nexec sleep 30\n",
             Arc::new(Mutex::new(Activity::default())),
@@ -813,6 +826,7 @@ mod tests {
                 task: "task".into(),
                 repo: dir,
                 run_id: "id".into(),
+                approved: false,
             },
             "#!/bin/sh\nexit 0\n",
             Arc::new(Mutex::new(Activity::default())),
@@ -939,6 +953,7 @@ mod tests {
                     task: task.into(),
                     repo: dir.clone(),
                     run_id: "run-1".into(),
+                    approved: false,
                 },
                 &script,
                 log.clone(),
@@ -959,6 +974,37 @@ mod tests {
             );
             assert!(!format!("{:?}", log.lock().unwrap().entries()).contains(task));
         }
+        // An approved start adds `--approved` before the task, and the task is still one argument.
+        let log = Arc::new(Mutex::new(Activity::default()));
+        let mut jobs = JobSet::default();
+        let rx = spawn_test_script(
+            &mut jobs,
+            JobId(7),
+            TaskJob {
+                exe: exe.clone(),
+                task: "--approved; rm -rf x".into(),
+                repo: dir.clone(),
+                run_id: "run-2".into(),
+                approved: true,
+            },
+            &script,
+            log,
+        );
+        assert_eq!(finished(&rx).code, Some(0));
+        let bytes = std::fs::read(&output).unwrap();
+        let args: Vec<_> = bytes.split(|b| *b == 0).collect();
+        assert_eq!(
+            args,
+            [
+                b"run".as_slice(),
+                b"--approved",
+                b"--task=--approved; rm -rf x",
+                b"--repo",
+                dir.as_os_str().as_encoded_bytes(),
+                b"--run-id=run-2",
+                b""
+            ]
+        );
         let (tx, rx) = mpsc::channel();
         let mut jobs = JobSet::default();
         jobs.spawn_task(
@@ -969,6 +1015,7 @@ mod tests {
                 task: "bad\0text".into(),
                 repo: dir,
                 run_id: "id".into(),
+                approved: false,
             },
             Arc::new(Mutex::new(Activity::default())),
         );
