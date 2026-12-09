@@ -348,7 +348,8 @@ impl Herdr {
                     .ok_or_else(|| HerdrError::new("bad_output", "could not read the exit code"))?;
                 Ok((Some(code), tail()?))
             }
-            Err(e) if e.code == "timeout" => Ok((None, tail()?)),
+            // The timeout is the outcome. A pane that cannot be read afterwards must not hide it.
+            Err(e) if e.code == "timeout" => Ok((None, tail().unwrap_or_default())),
             Err(e) => Err(e),
         }
     }

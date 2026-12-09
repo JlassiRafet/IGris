@@ -1335,3 +1335,178 @@ fn status_list_caps_event_reads_but_explicit_log_prints_the_whole_file() {
         format!("{first}\n{last}\n")
     );
 }
+
+/// Write the event file of a task by hand, as a task would have, with its report saved.
+fn task_with_events(e: &Env, task: &str, lines: &str) -> String {
+    let id = json_of(&e.igris(&["run", "--repo", e.repo(), "--task", task]))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(e.home.join("runs").join(&id).join("events.jsonl"), lines).unwrap();
+    id
+}
+
+fn lines_of(o: &Output) -> Vec<Value> {
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn events_streams_every_task_in_time_order_with_a_stable_envelope() {
+    let e = env();
+    let a = task_with_events(
+        &e,
+        "run the db migration",
+        "{\"ts\":300,\"run\":\"x\",\"event\":\"decided\"}\n\
+         {\"ts\":310,\"run\":\"x\",\"event\":\"needs_approval\",\"reason\":\"the work touches risky paths: auth/ \\u001b[31m\",\"head\":\"1a2b3c4d5e6f\",\"files\":3,\"task\":\"private words\"}\n\
+         {\"ts\":320,\"run\":\"x\",\"event\":\"checks_result\",\"exit\":0}\n\
+         {\"ts\":330,\"run\":\"x\",\"event\":\"checks_result\",\"exit\":null}\n\
+         {\"ts\":340,\"ru",
+    );
+    let b = task_with_events(
+        &e,
+        "run the db migration again",
+        "not json at all\n{\"ts\":305,\"run\":\"y\",\"event\":\"failed\",\"reason\":\"boom\"}\n",
+    );
+    let o = e.igris(&["events"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let got = lines_of(&o);
+    // Time order across both tasks; the quiet events (`decided`, a passing check) and the torn
+    // last line are left out.
+    let ids: Vec<_> = got.iter().map(|l| l["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [format!("{b}:2"), format!("{a}:2"), format!("{a}:4"),]);
+    assert!(got.iter().all(|l| l["v"] == 1 && l["repo"] == "repo"));
+    assert_eq!(got[1]["seq"], 2);
+    assert_eq!(got[1]["head"], "1a2b3c4d5e6f");
+    assert_eq!(got[1]["files"], 3);
+    assert_eq!(
+        got[1]["text"],
+        format!("repo {a} needs your yes: the work touches risky files (commit 1a2b3c4)")
+    );
+    assert_eq!(got[2]["text"], format!("repo {a}: the checks timed out"));
+    for l in &got {
+        let text = l["text"].as_str().unwrap();
+        assert!(text.chars().count() <= 120 && !text.chars().any(char::is_control));
+        assert!(!text.contains("migration"), "no task text: {text}");
+        assert!(!text.contains("auth/"), "no file name: {text}");
+        assert!(l.get("reason").is_none(), "the reason lives in text: {l}");
+        assert!(
+            l.get("task").is_none(),
+            "an unknown field is not passed on: {l}"
+        );
+    }
+    // The same lines again: the ids are the same, so a reader can dedupe.
+    assert_eq!(e.igris(&["events"]).stdout, o.stdout);
+}
+
+#[test]
+fn events_all_adds_the_quiet_events_and_since_drops_the_old_ones() {
+    let e = env();
+    let a = task_with_events(
+        &e,
+        "run the db migration",
+        "{\"ts\":300,\"run\":\"x\",\"event\":\"decided\"}\n{\"ts\":310,\"run\":\"x\",\"event\":\"merged\"}\n",
+    );
+    let all = lines_of(&e.igris(&["events", "--all"]));
+    let names: Vec<_> = all.iter().map(|l| l["event"].as_str().unwrap()).collect();
+    assert_eq!(names, ["decided", "merged"]);
+    assert_eq!(all[0]["id"], format!("{a}:1"));
+    assert_eq!(all[0]["text"], format!("repo {a}: decided"));
+    let late = lines_of(&e.igris(&["events", "--all", "--since", "305"]));
+    assert_eq!(late.len(), 1);
+    assert_eq!(
+        late[0]["id"],
+        format!("{a}:2"),
+        "seq counts from the file, not from --since"
+    );
+}
+
+#[test]
+fn events_with_no_tasks_or_a_task_without_an_event_file_prints_nothing_and_succeeds() {
+    let e = env();
+    let o = e.igris(&["events"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(o.stdout.is_empty());
+    let id = task_with_events(&e, "run the db migration", "");
+    fs::remove_file(e.home.join("runs").join(&id).join("events.jsonl")).unwrap();
+    let o = e.igris(&["events"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(o.stdout.is_empty());
+}
+
+#[test]
+fn events_follow_picks_up_a_new_line_and_ends_when_the_reader_goes_away() {
+    let e = env();
+    let id = task_with_events(
+        &e,
+        "run the db migration",
+        "{\"ts\":300,\"run\":\"x\",\"event\":\"blocked\",\"waiting\":\"builder\",\"reason\":\"it asked\"}\n",
+    );
+    let file = e.home.join("runs").join(&id).join("events.jsonl");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_igris"))
+        .args(["events", "--follow"])
+        .env("IGRIS_HOME", &e.home)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut first).unwrap();
+    assert!(first.contains("\"blocked\""), "{first}");
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        f.write_all(b"{\"ts\":400,\"run\":\"x\",\"event\":\"done\",\"head\":\"abcdef0123\"}\n")
+            .unwrap();
+    }
+    let mut second = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut second).unwrap();
+    let second: Value = serde_json::from_str(&second).unwrap();
+    assert_eq!(second["id"], format!("{id}:2"));
+    // The reader goes away; the next event is the write that finds the pipe closed.
+    drop(reader);
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        f.write_all(b"{\"ts\":500,\"run\":\"x\",\"event\":\"merged\"}\n")
+            .unwrap();
+    }
+    let t = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if t.elapsed() > std::time::Duration::from_secs(8) {
+            let _ = child.kill();
+            panic!("the stream kept polling after its reader closed the pipe");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn events_ignores_a_link_in_the_place_of_a_task_folder_or_its_event_file() {
+    let e = env();
+    let a = task_with_events(
+        &e,
+        "run the db migration",
+        "{\"ts\":300,\"run\":\"x\",\"event\":\"merged\"}\n",
+    );
+    let b = task_with_events(&e, "run the db migration again", "");
+    let outside = e.home.parent().unwrap().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        outside.join("events.jsonl"),
+        "{\"ts\":900,\"run\":\"x\",\"event\":\"merged\"}\n",
+    )
+    .unwrap();
+    // One task's event file is a link to a file elsewhere; another's folder is a link.
+    let file_b = e.home.join("runs").join(&b).join("events.jsonl");
+    fs::remove_file(&file_b).unwrap();
+    std::os::unix::fs::symlink(outside.join("events.jsonl"), &file_b).unwrap();
+    std::os::unix::fs::symlink(&outside, e.home.join("runs").join("t9-linked")).unwrap();
+    let got = lines_of(&e.igris(&["events"]));
+    let ids: Vec<_> = got.iter().map(|l| l["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [format!("{a}:1")]);
+}

@@ -22,6 +22,7 @@ mod catalog;
 mod check;
 mod clean;
 mod doctor;
+mod feed;
 mod job;
 mod log;
 mod merge;
@@ -120,6 +121,24 @@ enum Cmd {
         /// Keep printing until the run ends or waits for you.
         #[arg(long)]
         follow: bool,
+    },
+    /// Print the events of every task, one JSON object per line, for a notifier to read.
+    ///
+    /// By default only the events that need you or end a task: needs_approval, blocked, done,
+    /// failed, merged and a failed or timed-out check. Each line carries `v`, `id` (the key to
+    /// dedupe on: a restart can repeat a line), `seq`, `repo` and a short `text` that holds no task
+    /// text and no agent screen text.
+    Events {
+        /// Keep printing as tasks write new events; stop with Ctrl-C. A closed pipe ends it at the
+        /// next line it prints.
+        #[arg(long)]
+        follow: bool,
+        /// Only events at or after this time, in Unix seconds.
+        #[arg(long, value_name = "UNIX_SECONDS", default_value_t = 0)]
+        since: u64,
+        /// Every event, not only the ones that need you.
+        #[arg(long)]
+        all: bool,
     },
     /// Merge an approved, green task into its base branch (fast-forward only).
     Merge {
@@ -323,7 +342,7 @@ fn dispatch(cmd: Cmd) -> Out {
         } => run(&repo, &task, approved, config.as_deref(), run_id.as_deref()),
         Cmd::Continue { id, config, yes } => resume(&id, config.as_deref(), yes),
         Cmd::Status { id } => status(id.as_deref()),
-        Cmd::Log { .. } => unreachable!("main runs `log` itself"),
+        Cmd::Log { .. } | Cmd::Events { .. } => unreachable!("main runs `log` and `events` itself"),
         Cmd::Merge {
             id,
             approved,
@@ -380,6 +399,9 @@ fn main() -> ExitCode {
     let out = match cmd {
         // `log` prints its own lines as they come; `Null` says there is no result to print.
         Cmd::Log { id, follow } => log::run(&igris_home(), &id, follow).map(|()| (Value::Null, 0)),
+        Cmd::Events { follow, since, all } => {
+            feed::run(&igris_home(), follow, since, all).map(|()| (Value::Null, 0))
+        }
         cmd => dispatch(cmd),
     };
     match out {

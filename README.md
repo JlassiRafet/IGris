@@ -147,6 +147,23 @@ IGris decides how risky the task is, starts the builder in its own worktree, has
 
 While a task runs, `igris log <id> --follow` prints its steps as they happen, one JSON object per line (decided, build started, files changed, review verdict, checks result, and how it ended). Without `--follow` it prints what is there. The events never hold an agent's screen text; they are written to `~/.igris/runs/<id>/events.jsonl`, readable by you alone on Linux and macOS, and the format is in `crates/igris-core/src/events.rs`. A task from an older build has none.
 
+### Being told when a task needs you
+
+`igris events --follow` does the same for every task at once, on one stream, and prints only what needs you: a task that needs your yes, is blocked, failed, finished checked or merged, and a failed or timed-out check. `--all` adds the other events, and `--since <unix-seconds>` skips older ones. Each line is the task's event plus `v` (the format version, 1), `id` (`<task>:<line number>`, the same every time for a file that is only appended to), `run` (the task), `repo` (the repository's folder name) and `text`, one sentence of at most 120 characters built from fixed wording. `text` holds no task text, no agent screen text and no file names: why a task needs your yes is one of a few fixed phrases (risky files, a risky word, the decision layer's doubt), and the reasons of blocked and failed tasks are not printed (`igris status <id>` shows them). Changed files are counted, not named. Events within one task are in file order; across tasks they follow the clock within each read, and a very large backlog arrives in chunks.
+
+IGris sends nothing itself. Pipe the stream into the notifier you already use. After a restart, read everything again (no `--since`) and drop the `id`s you have already shown: that is the only catch-up that cannot miss an event. Keep the `id` when you pipe:
+
+```sh
+seen="$HOME/.cache/igris-events-seen"; touch "$seen"
+igris events --follow | jq --unbuffered -r '[.id, .text] | @tsv' | while IFS=$'\t' read -r id text; do
+  grep -qxF "$id" "$seen" || { echo "$id" >> "$seen"; notify-send IGris "$text"; }
+done
+```
+
+If an event file is replaced or cut short, `igris events` says so on stderr and reads it again from its start, so ids can repeat.
+
+To act on a notification from your phone, SSH into the machine, run `igris --home`, and press `a` on the task. The approval stays on the machine that runs IGris. A task that has not started yet (it needs a yes before it begins) is approved with `igris run --approved` instead, because Home's `a` approves finished work. Events are recorded best effort: one that could not be written is not replayed.
+
 <p align="center"><img src="preview/how-it-runs.gif" alt="One task from request to report: decide, build, review, check"></p>
 
 **Risky work asks first.** Words like migration, auth, token, SQL or release stop a task before any work and ask. A finished task that touches risky files (`.env`, SQL, migrations, auth, `igris.toml`, `.github`) ends as `needs_approval`, and `igris merge <id> --approved` is your yes. A yes given when you start a task (`igris run --approved`) covers starting it, not the files it later changes: if it touches risky files it still ends as `needs_approval` and waits for `igris merge <id> --approved` on that exact commit. The lists live in `igris.toml`, so you can change them for your project. A config that sets its own lists keeps them, so add the newer words and paths to an existing config.
@@ -179,6 +196,7 @@ Results are JSON on stdout, and the exit code says what happened.
 | `igris run --task "…"` | Runs one task: build, review, check. |
 | `igris status [id]` | Lists task history with agents, duration and reason, or shows one full report. |
 | `igris log <id> [--follow]` | Prints the events of one run. |
+| `igris events [--follow] [--since <time>] [--all]` | Prints the events that need you, from every task, for a notifier. |
 | `igris continue <id>` | Continues a blocked or interrupted task. |
 | `igris merge <id>` | Merges a finished task into its base branch (fast-forward only). |
 
