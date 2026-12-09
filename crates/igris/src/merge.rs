@@ -130,7 +130,16 @@ pub fn run(
     log_outcome(
         &home.join("decisions.jsonl"),
         id,
-        &json!({"merged": true, "commit": commit, "checks_exit": 0, "verdict": "approve"}),
+        &json!({
+            "merged": true,
+            "commit": commit,
+            "checks_exit": 0,
+            "verdict": "approve",
+            // Two different yeses: one before the work (`igris run --approved`), one for this
+            // commit (`igris merge --approved`, required when the task waited for it).
+            "start_approved": r.approved,
+            "commit_approved": approved,
+        }),
     )?;
     say!(
         "merged {} into {} ({commit}); cleanup: {cleanup}",
