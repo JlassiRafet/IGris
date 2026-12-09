@@ -149,13 +149,18 @@ While a task runs, `igris log <id> --follow` prints its steps as they happen, on
 
 ### Being told when a task needs you
 
-`igris events --follow` does the same for every task at once, on one stream, and prints only what needs you: a task that needs your yes, is blocked, failed, finished checked or merged, and a failed or timed-out check. `--all` adds the other events, and `--since <unix-seconds>` skips older ones. Each line is the task's event plus `v` (the format version, 1), `id` (`<task>:<line number>`, the same every time), `repo` (the repository's folder name) and `text`, one sentence of at most 120 characters built from fixed wording. `text` holds no task text and no agent screen text. It can name a file, because the reason for an approval often does.
+`igris events --follow` does the same for every task at once, on one stream, and prints only what needs you: a task that needs your yes, is blocked, failed, finished checked or merged, and a failed or timed-out check. `--all` adds the other events, and `--since <unix-seconds>` skips older ones. Each line is the task's event plus `v` (the format version, 1), `id` (`<task>:<line number>`, the same every time for a file that is only appended to), `run` (the task), `repo` (the repository's folder name) and `text`, one sentence of at most 120 characters built from fixed wording. `text` holds no task text and no agent screen text. The reason of a task that needs your yes is the one free-form part, because it often names the risky file or word; the reasons of a blocked or failed task are not printed (`igris status <id>` shows them). Changed files are counted, not named. Events within one task are in file order; across tasks they follow the clock.
 
-IGris sends nothing itself. Pipe the stream into the notifier you already use and drop lines whose `id` you have seen (a restart can repeat one: start it with `--since` a minute early, then dedupe):
+IGris sends nothing itself. Pipe the stream into the notifier you already use. After a restart, read everything again (no `--since`) and drop the `id`s you have already shown: that is the only catch-up that cannot miss an event. Keep the `id` when you pipe:
 
 ```sh
-igris events --follow | jq --unbuffered -r .text | while read -r line; do notify-send IGris "$line"; done
+seen="$HOME/.cache/igris-events-seen"; touch "$seen"
+igris events --follow | jq --unbuffered -r '[.id, .text] | @tsv' | while IFS=$'\t' read -r id text; do
+  grep -qxF "$id" "$seen" || { echo "$id" >> "$seen"; notify-send IGris "$text"; }
+done
 ```
+
+If an event file is replaced or cut short, `igris events` says so on stderr and reads it again from its start, so ids can repeat.
 
 To act on a notification from your phone, SSH into the machine, run `igris --home`, and press `a` on the task. The approval stays on the machine that runs IGris. A task that has not started yet (it needs a yes before it begins) is approved with `igris run --approved` instead, because Home's `a` approves finished work. Events are recorded best effort: one that could not be written is not replayed.
 

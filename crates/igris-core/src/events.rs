@@ -104,12 +104,15 @@ fn status_event(before: Option<&Report>, after: &Report) -> Option<(&'static str
 }
 
 /// The file is not empty and its last byte is not a newline. Reads that one byte, not the file.
-fn ends_mid_line(f: &mut std::fs::File) -> bool {
+fn ends_mid_line(f: &mut std::fs::File) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
+    if f.metadata()?.len() == 0 {
+        return Ok(false);
+    }
     let mut b = [0u8; 1];
-    f.seek(SeekFrom::End(-1))
-        .and_then(|_| f.read_exact(&mut b))
-        .is_ok_and(|()| b[0] != b'\n')
+    f.seek(SeekFrom::End(-1))?;
+    f.read_exact(&mut b)?;
+    Ok(b[0] != b'\n')
 }
 
 /// Append the events between two saved states. An event that cannot be written never stops the
@@ -124,7 +127,10 @@ pub fn record(home: &Path, before: Option<&Report>, after: &Report) {
         .map_or(0, |d| d.as_secs());
     let file = path(home, &after.id);
     let write = || -> std::io::Result<()> {
-        crate::private::create_dir_all(file.parent().expect("event path has a parent"))?;
+        let dir = file.parent().expect("event path has a parent");
+        crate::private::create_dir_all(dir)?;
+        // A link in the place of the task's folder would send its events elsewhere.
+        reject_link(dir)?;
         let mut options = crate::private::file_options();
         options.read(true).append(true);
         no_block_no_follow(&mut options);
@@ -134,11 +140,15 @@ pub fn record(home: &Path, before: Option<&Report>, after: &Report) {
         if !f.metadata()?.is_file() {
             return Err(std::io::Error::other("not a regular file"));
         }
-        // One write for the whole batch (in append mode it lands in one piece, so two saves of the
-        // same task cannot interleave their lines). An earlier append that failed half-way leaves a
-        // line without its newline: end it, so the first new record does not glue onto it.
+        // Looking at the end of the file and appending are one step: with another writer in
+        // between, a repaired newline could land after the other writer's half-written line, or the
+        // other writer's whole batch could glue onto this one's. A lock that cannot be taken is not
+        // fatal (a network share, say): the write is still one append.
+        let _ = f.lock();
+        // An earlier append that failed half-way leaves a line without its newline: end it, so the
+        // first new record does not glue onto it. A tail that cannot be read is an error, not "clean".
         let mut out = String::new();
-        if ends_mid_line(&mut f) {
+        if ends_mid_line(&mut f)? {
             out.push('\n');
         }
         for (name, mut fields) in events {
@@ -148,6 +158,7 @@ pub fn record(home: &Path, before: Option<&Report>, after: &Report) {
             out.push_str(&format!("{fields}\n"));
         }
         f.write_all(out.as_bytes())
+        // The lock goes when `f` is closed.
     };
     let _ = write();
 }
@@ -188,6 +199,26 @@ pub fn seconds(home: &Path, id: &str) -> Option<u64> {
     Some(last.saturating_sub(first))
 }
 
+/// An error for a link (a symbolic link, or a Windows reparse point) at `path` itself.
+fn reject_link(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a link where a plain file or folder belongs",
+        ));
+    }
+    Ok(())
+}
+
+/// The event file of a run, opened for reading: neither the run's folder nor the file may be a
+/// link, and the file must be a regular one (see `open_regular`).
+pub fn open_events(home: &Path, id: &str) -> std::io::Result<std::fs::File> {
+    let file = path(home, id);
+    reject_link(file.parent().expect("event path has a parent"))?;
+    reject_link(&file)?;
+    open_regular(&file)
+}
+
 /// Open a regular file for reading, or an error for anything else (a directory, a FIFO, a device,
 /// a link). On Unix the open does not block, so a FIFO put in the event file's place cannot stall
 /// a caller.
@@ -210,7 +241,9 @@ pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
 pub fn read(home: &Path, id: &str) -> Option<String> {
     // Bytes, not `read_to_string`: a write torn inside a multibyte character must not hide the
     // valid lines around it. The damaged line is not JSON and the reader skips it.
-    let bytes = std::fs::read(path(home, id)).ok()?;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    open_events(home, id).ok()?.read_to_end(&mut bytes).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -312,6 +345,59 @@ mod tests {
                 .all(|l| serde_json::from_str::<Value>(l).is_ok()),
             "a line is torn"
         );
+    }
+
+    #[test]
+    fn the_events_of_one_save_stay_together_when_many_tasks_save_at_once() {
+        // Each save writes two events (`decided`, then `needs_approval`) that name the writer.
+        // Written one by one, or torn, they would not sit in adjacent pairs.
+        let home = crate::testdir::make("pairs");
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let home = &home;
+                s.spawn(move || {
+                    let mut after = report("needs_approval", "report");
+                    after.reason = format!("writer {n}");
+                    after.decisions = serde_json::from_value(json!([
+                        {"question": "agent", "answer": format!("writer {n}"), "kind": "choice", "confidence": 1.0, "source": "rules"}
+                    ]))
+                    .unwrap();
+                    for _ in 0..40 {
+                        record(home, None, &after);
+                    }
+                });
+            }
+        });
+        let text = read(&home, "t1-ab").unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).expect("no torn line"))
+            .collect();
+        assert_eq!(lines.len(), 8 * 40 * 2);
+        for pair in lines.chunks(2) {
+            assert_eq!(pair[0]["event"], "decided", "{pair:?}");
+            assert_eq!(pair[1]["event"], "needs_approval", "{pair:?}");
+            assert_eq!(pair[0]["decisions"]["agent"], pair[1]["reason"], "{pair:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_place_of_the_runs_folder_is_neither_written_nor_read() {
+        let home = crate::testdir::make("run-link");
+        let elsewhere = home.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(home.join("runs")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, home.join("runs").join("t1-ab")).unwrap();
+        record(&home, None, &report("needs_approval", "report"));
+        assert!(
+            !elsewhere.join("events.jsonl").exists(),
+            "the events went through the link"
+        );
+        std::fs::write(elsewhere.join("events.jsonl"), "{\"ts\":1}\n").unwrap();
+        assert!(open_events(&home, "t1-ab").is_err());
+        assert_eq!(read(&home, "t1-ab"), None);
     }
 
     #[cfg(unix)]

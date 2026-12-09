@@ -1,15 +1,19 @@
 //! `igris events`: the events of every task under the IGris home on one stream, one JSON object per
 //! line, for something that tells you when a task needs you (a script, a push-notification tool).
 //!
-//! Each line is the task's own event (see `igris_core::events`) in an envelope: `v` (the format
-//! version, 1), `id` (`<run>:<seq>`, stable, the key to dedupe on), `seq` (the line number in that
-//! task's event file, from 1), `repo` (the repository's folder name) and `text` (one sentence of at
-//! most 120 characters). `text` is built by IGris from fixed templates around the event's reason,
-//! cut and cleaned. It holds no task text and no agent screen text, but a reason can name a file.
-//! Only the fields each event is known to have are passed on. Events are recorded best effort (one
-//! that could not be written is not replayed), and a run of this command can print a task's event
-//! after a newer one from another task, so after a restart read with a `--since` a minute early
-//! and drop the ids you already have.
+//! Each line is a known event of one task in an envelope: `v` (the format version, 1), `id`
+//! (`<run>:<seq>`), `seq` (the line number in that task's event file, from 1), `run` (the task's
+//! folder name), `repo` (the repository's folder name) and `text` (one sentence of at most 120
+//! characters). The event file is read as untrusted data: an event is kept only if its name is
+//! known, and only fields of the type and shape that event is written with are passed on (a commit
+//! as hex, a count, a word from a short list). `text` is fixed wording; the one free-form part is
+//! the reason of a `needs_approval`, which IGris writes itself and which can name a risky file.
+//! Reasons of `blocked` and `failed` events are never forwarded: they can quote what a tool said.
+//!
+//! `id` is stable for an event file that is only ever appended to. If a file is replaced or cut
+//! short, the stream says so on stderr and starts it again, and ids can repeat. Within one task
+//! the order is the file's; across tasks it follows the timestamps. A reader that wants to catch
+//! up after a restart reads everything again and drops the ids it has seen.
 use crate::clean::strip_escapes;
 use igris_core::events;
 use igris_core::orchestrate::{load_report, valid_id};
@@ -22,14 +26,22 @@ use std::time::Duration;
 
 const REASON_CHARS: usize = 80;
 const TEXT_CHARS: usize = 120;
+/// What one read takes from one file: memory stays bounded however large the file is.
+const READ_BYTES: u64 = 256 * 1024;
+/// A line longer than this is not an event IGris wrote: it is skipped, and counted as a line.
+const LINE_BYTES: usize = 64 * 1024;
 
-/// What the stream has read of one task: whole lines seen, the bytes they take, and the file size
-/// at that read.
+/// What the stream has read of one task.
 #[derive(Default)]
 struct Seen {
+    /// Whole lines passed, including skipped ones: the `seq` of the next is `lines + 1`.
     lines: usize,
+    /// Bytes passed: everything up to the end of the last whole line, and a skipped long line.
     offset: u64,
-    len: u64,
+    /// The rest of a line longer than `LINE_BYTES` is being skipped.
+    discarding: bool,
+    /// Which file this was (device and inode on Unix), to notice a replacement.
+    file: Option<(u64, u64)>,
     repo: Option<String>,
 }
 
@@ -37,9 +49,12 @@ pub fn run(home: &Path, follow: bool, since: u64, all: bool) -> Result<(), Box<d
     let mut seen: HashMap<String, Seen> = HashMap::new();
     loop {
         let mut batch: Vec<(u64, String, usize, String)> = Vec::new();
+        let mut more = false;
         for run in runs(home) {
             let st = seen.entry(run.clone()).or_default();
-            for (seq, ts, line) in fresh(home, &run, st, since, all) {
+            let (lines, behind) = fresh(home, &run, st, since, all);
+            more |= behind;
+            for (seq, ts, line) in lines {
                 batch.push((ts, run.clone(), seq, line));
             }
         }
@@ -50,6 +65,9 @@ pub fn run(home: &Path, follow: bool, since: u64, all: bool) -> Result<(), Box<d
                 Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
                 r => r?,
             }
+        }
+        if more {
+            continue;
         }
         if !follow {
             return Ok(());
@@ -75,68 +93,147 @@ fn runs(home: &Path) -> Vec<String> {
     .collect()
 }
 
-/// The new complete lines of one task's event file as `(seq, ts, envelope)`, filtered.
+/// Which file a handle is, where the system says (device and inode).
+fn identity(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
+    }
+}
+
+/// The new complete lines of one task's event file as `(seq, ts, envelope)`, filtered, from one
+/// bounded read; and whether more of the file is waiting.
 fn fresh(
     home: &Path,
     run: &str,
     st: &mut Seen,
     since: u64,
     all: bool,
-) -> Vec<(usize, u64, String)> {
-    // The handle is checked, not the path: a FIFO put in the file's place must not stall the stream.
-    let Ok(mut file) = events::open_regular(&events::path(home, run)) else {
-        return Vec::new();
+) -> (Vec<(usize, u64, String)>, bool) {
+    // The handle is checked, not the path: a FIFO put in the file's place must not stall the
+    // stream, and a link in the place of the file or of its folder is refused.
+    let Ok(mut file) = events::open_events(home, run) else {
+        return (Vec::new(), false);
     };
-    let len = file.metadata().map_or(0, |m| m.len());
-    if len == st.len {
-        return Vec::new();
+    let Ok(meta) = file.metadata() else {
+        return (Vec::new(), false);
+    };
+    let (len, id) = (meta.len(), identity(&meta));
+    // A different file, or a shorter one than what was read, is a replacement: start it over.
+    if (st.file.is_some() && id != st.file) || len < st.offset {
+        if st.lines > 0 || st.offset > 0 {
+            eprintln!(
+                "igris events: the event file of {run} was replaced or cut short; reading it again from its start, so ids may repeat"
+            );
+        }
+        *st = Seen {
+            repo: st.repo.take(),
+            ..Seen::default()
+        };
     }
-    // A file shorter than what was read was replaced: start it over.
-    if len < st.offset {
-        st.lines = 0;
-        st.offset = 0;
+    st.file = id;
+    if len == st.offset {
+        return (Vec::new(), false);
     }
-    // Read only what is new. A line still being written has no newline yet: it is read again on
-    // the next pass, from where the last whole line ended.
+    // Read only what is new, and no more than one chunk. A line still being written has no
+    // newline yet: it is read again on the next pass, from where the last whole line ended.
     let mut bytes = Vec::new();
-    if file.seek(SeekFrom::Start(st.offset)).is_err() || file.read_to_end(&mut bytes).is_err() {
-        return Vec::new();
+    if file.seek(SeekFrom::Start(st.offset)).is_err()
+        || file.take(READ_BYTES).read_to_end(&mut bytes).is_err()
+    {
+        return (Vec::new(), false);
     }
-    st.len = len;
-    let lines: Vec<&[u8]> = bytes
+    // A full chunk may have more behind it. A short one is the end of the file, even when it ends
+    // in a line still being written: that must not make the caller read again at once.
+    let full = bytes.len() as u64 == READ_BYTES;
+    let mut start = 0;
+    if st.discarding {
+        match bytes.iter().position(|b| *b == b'\n') {
+            // The long line ends here; it counts as one line.
+            Some(i) => {
+                st.discarding = false;
+                st.lines += 1;
+                st.offset += i as u64 + 1;
+                start = i + 1;
+            }
+            None => {
+                st.offset += bytes.len() as u64;
+                return (Vec::new(), full && st.offset < len);
+            }
+        }
+    }
+    let lines: Vec<&[u8]> = bytes[start..]
         .split_inclusive(|b| *b == b'\n')
         .filter(|l| l.ends_with(b"\n"))
         .collect();
     let first = st.lines;
     st.lines += lines.len();
-    st.offset += lines.iter().map(|l| l.len() as u64).sum::<u64>();
+    let used: usize = lines.iter().map(|l| l.len()).sum();
+    st.offset += used as u64;
+    // What follows the last newline is a line in progress, unless it is already too long.
+    let rest = bytes.len() - start - used;
+    if rest >= LINE_BYTES {
+        st.discarding = true;
+        st.offset += rest as u64;
+    }
     let mut out = Vec::new();
+    // A clock that went back must not reverse the order of one task's events.
+    let mut floor = 0;
     for (i, raw) in lines.iter().enumerate() {
         let seq = first + i + 1;
+        if raw.len() > LINE_BYTES {
+            continue;
+        }
         let Some(Value::Object(fields)) = crate::log::parse_line(raw) else {
             continue;
         };
-        let Some(ts) = fields
-            .get("ts")
-            .and_then(Value::as_u64)
-            .filter(|t| *t >= since)
-        else {
+        let Some(ts) = fields.get("ts").and_then(Value::as_u64) else {
             continue;
         };
-        if !all && !is_default(&fields) {
+        floor = floor.max(ts);
+        if ts < since || !is_known(&fields) || (!all && !is_default(&fields)) {
             continue;
         }
         let repo = st.repo.get_or_insert_with(|| repo_of(home, run)).clone();
-        out.push((seq, ts, envelope(run, seq, &repo, fields).to_string()));
+        if let Some(env) = envelope(run, seq, &repo, ts, &fields) {
+            out.push((seq, floor, env.to_string()));
+        }
     }
-    out
+    (out, full && st.offset < len)
+}
+
+fn event_name(fields: &Map<String, Value>) -> &str {
+    fields.get("event").and_then(Value::as_str).unwrap_or("")
+}
+
+/// An event IGris writes.
+fn is_known(fields: &Map<String, Value>) -> bool {
+    matches!(
+        event_name(fields),
+        "decided"
+            | "build_started"
+            | "files_changed"
+            | "review_verdict"
+            | "checks_result"
+            | "needs_approval"
+            | "blocked"
+            | "done"
+            | "failed"
+            | "merged"
+    )
 }
 
 /// The events that need you or end a task: the ones worth a notification.
 fn is_default(fields: &Map<String, Value>) -> bool {
-    match fields.get("event").and_then(Value::as_str) {
-        Some("needs_approval" | "blocked" | "done" | "failed" | "merged") => true,
-        Some("checks_result") => fields.get("exit").and_then(Value::as_i64) != Some(0),
+    match event_name(fields) {
+        "needs_approval" | "blocked" | "done" | "failed" | "merged" => true,
+        "checks_result" => fields.get("exit").and_then(Value::as_i64) != Some(0),
         _ => false,
     }
 }
@@ -149,60 +246,135 @@ fn repo_of(home: &Path, run: &str) -> String {
         .map_or_else(|| "unknown".into(), |n| clean(&n, 40))
 }
 
-/// The fields each event is written with (see `igris_core::events`); the reason is in `text`.
-fn keep(event: &str) -> &'static [&'static str] {
+/// A commit id as the hex it is, or nothing.
+fn hex(v: Option<&Value>) -> Option<String> {
+    let h = v?.as_str()?;
+    ((7..=64).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| h.to_ascii_lowercase())
+}
+
+fn count(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::Number(n) => n.as_u64(),
+        // A list of files is passed on as how many there are, never as names.
+        Value::Array(a) => Some(a.len() as u64),
+        _ => None,
+    }
+}
+
+fn word<'a>(v: Option<&'a Value>, allowed: &[&str]) -> Option<&'a str> {
+    let w = v?.as_str()?;
+    allowed.contains(&w).then_some(w)
+}
+
+/// The envelope of one event, built field by field from what that event is written with.
+fn envelope(run: &str, seq: usize, repo: &str, ts: u64, f: &Map<String, Value>) -> Option<Value> {
+    let event = event_name(f);
+    let mut out = Map::new();
     match event {
-        "decided" => &["decisions"],
-        "files_changed" => &["files"],
-        "review_verdict" => &["verdict", "round"],
-        "checks_result" => &["exit"],
-        "needs_approval" => &["head", "files"],
-        "blocked" => &["waiting"],
-        "done" => &["head"],
-        _ => &[],
-    }
-}
-
-fn envelope(run: &str, seq: usize, repo: &str, source: Map<String, Value>) -> Value {
-    let text = text(run, repo, &source);
-    let event = source.get("event").and_then(Value::as_str).unwrap_or("");
-    let mut fields = Map::new();
-    for key in ["ts", "run", "event"].iter().chain(keep(event)) {
-        if let Some(v) = source.get(*key) {
-            fields.insert((*key).into(), v.clone());
+        "decided" => {
+            let mut kept = Map::new();
+            let none = Map::new();
+            let d = f
+                .get("decisions")
+                .and_then(Value::as_object)
+                .unwrap_or(&none);
+            for q in ["risk", "needs_approval", "agent", "tier"] {
+                if let Some(a) = d.get(q).and_then(Value::as_str) {
+                    kept.insert(q.into(), json!(clean(a, 24)));
+                }
+            }
+            out.insert("decisions".into(), Value::Object(kept));
         }
+        "files_changed" => {
+            out.insert("files".into(), json!(count(f.get("files"))?));
+        }
+        "review_verdict" => {
+            out.insert(
+                "verdict".into(),
+                json!(word(f.get("verdict"), &["approve", "changes", "cannot"])?),
+            );
+            out.insert("round".into(), json!(count(f.get("round"))?));
+        }
+        "checks_result" => {
+            // A number, or null for a check that timed out.
+            let exit = match f.get("exit")? {
+                Value::Null => Value::Null,
+                v => json!(v.as_i64()?),
+            };
+            out.insert("exit".into(), exit);
+        }
+        "needs_approval" => {
+            if let Some(h) = hex(f.get("head")) {
+                out.insert("head".into(), json!(h));
+            }
+            if let Some(n) = count(f.get("files")) {
+                out.insert("files".into(), json!(n));
+            }
+        }
+        "blocked" => {
+            if let Some(w) = word(f.get("waiting"), &["builder", "reviewer"]) {
+                out.insert("waiting".into(), json!(w));
+            }
+        }
+        "done" => {
+            if let Some(h) = hex(f.get("head")) {
+                out.insert("head".into(), json!(h));
+            }
+        }
+        _ => {}
     }
-    fields.insert("v".into(), json!(1));
-    fields.insert("id".into(), json!(format!("{run}:{seq}")));
-    fields.insert("seq".into(), json!(seq));
-    fields.insert("repo".into(), json!(repo));
-    fields.insert("text".into(), json!(text));
-    Value::Object(fields)
+    out.insert("ts".into(), json!(ts));
+    out.insert("run".into(), json!(run));
+    out.insert("event".into(), json!(event));
+    out.insert("v".into(), json!(1));
+    out.insert("id".into(), json!(format!("{run}:{seq}")));
+    out.insert("seq".into(), json!(seq));
+    out.insert("repo".into(), json!(repo));
+    out.insert("text".into(), json!(text(run, repo, event, f, &out)));
+    Some(Value::Object(out))
 }
 
-fn text(run: &str, repo: &str, f: &Map<String, Value>) -> String {
-    let reason = clean(
-        f.get("reason").and_then(Value::as_str).unwrap_or(""),
-        REASON_CHARS,
-    );
-    let commit = f
+/// One sentence. The facts come from the already checked `kept` fields; only a `needs_approval`
+/// reason is passed on as written, cleaned and cut.
+fn text(
+    run: &str,
+    repo: &str,
+    event: &str,
+    source: &Map<String, Value>,
+    kept: &Map<String, Value>,
+) -> String {
+    let commit = kept
         .get("head")
         .and_then(Value::as_str)
-        .map(|h| format!(" (commit {})", h.chars().take(7).collect::<String>()))
+        .map(|h| format!(" (commit {})", &h[..7]))
         .unwrap_or_default();
     let who = format!("{repo} {run}");
-    let sentence = match f.get("event").and_then(Value::as_str).unwrap_or("") {
-        "needs_approval" => format!("{who} needs your yes: {reason}{commit}"),
-        "blocked" => format!("{who} is blocked: {reason}"),
-        "failed" => format!("{who} failed: {reason}"),
+    let sentence = match event {
+        "needs_approval" => {
+            let reason = clean(
+                source.get("reason").and_then(Value::as_str).unwrap_or(""),
+                REASON_CHARS,
+            );
+            if reason.is_empty() {
+                format!("{who} needs your yes{commit}")
+            } else {
+                format!("{who} needs your yes: {reason}{commit}")
+            }
+        }
+        "blocked" => match kept.get("waiting").and_then(Value::as_str) {
+            Some(w) => format!("{who} is blocked: its {w} needs you"),
+            None => format!("{who} is blocked"),
+        },
+        "failed" => format!("{who} failed (igris status {run} says why)"),
         "done" => format!("{who} is done and checked{commit}"),
         "merged" => format!("{who} merged"),
-        "checks_result" => match f.get("exit").and_then(Value::as_i64) {
+        "checks_result" => match kept.get("exit").and_then(Value::as_i64) {
             Some(0) => format!("{who}: the checks passed"),
             Some(n) => format!("{who}: the checks failed (exit {n})"),
             None => format!("{who}: the checks timed out"),
         },
-        other => format!("{who}: {}", clean(other, 40)),
+        other => format!("{who}: {}", other.replace('_', " ")),
     };
     clean(&sentence, TEXT_CHARS)
 }
@@ -230,23 +402,150 @@ mod tests {
         v.as_object().unwrap().clone()
     }
 
+    fn env(v: Value) -> Option<Value> {
+        envelope("t1-ab", 3, "igris", 10, &obj(v))
+    }
+
     #[test]
     fn text_follows_the_templates_and_never_carries_escapes_or_more_than_120_characters() {
-        let f = obj(json!({
+        let e = env(json!({
             "event": "needs_approval",
             "reason": "it touches \u{1b}[31mauth/\u{1b}[0m\nand more",
-            "head": "1a2b3c4d5e6f7a8b",
-        }));
-        let t = text("t1-ab", "igris", &f);
+            "head": "1A2B3C4D5E6F7A8B",
+            "files": 2,
+        }))
+        .unwrap();
         assert_eq!(
-            t,
+            e["text"],
             "igris t1-ab needs your yes: it touches auth/ and more (commit 1a2b3c4)"
         );
-        assert!(!t.chars().any(char::is_control));
-        let long = obj(json!({ "event": "failed", "reason": "x".repeat(500) }));
-        let t = text("t1-ab", &"r".repeat(40), &long);
+        assert_eq!(e["head"], "1a2b3c4d5e6f7a8b");
+        assert!(!e["text"].as_str().unwrap().chars().any(char::is_control));
+        let long = envelope(
+            "t1-ab",
+            1,
+            &"r".repeat(40),
+            1,
+            &obj(json!({ "event": "needs_approval", "reason": "x".repeat(500) })),
+        )
+        .unwrap();
+        let t = long["text"].as_str().unwrap();
         assert!(t.chars().count() <= TEXT_CHARS, "{t}");
         assert!(t.ends_with("..."));
+    }
+
+    #[test]
+    fn the_reason_of_a_failed_or_blocked_event_never_reaches_the_stream() {
+        let secret = "herdr said: /home/me/secret-project failed with token abc123";
+        for ev in ["failed", "blocked"] {
+            let e = env(json!({ "event": ev, "reason": secret, "waiting": "builder" })).unwrap();
+            assert!(!e.to_string().contains("secret-project"), "{e}");
+            assert!(!e.to_string().contains("abc123"), "{e}");
+        }
+        let e = env(json!({ "event": "blocked", "waiting": "reviewer", "reason": "x" })).unwrap();
+        assert_eq!(e["text"], "igris t1-ab is blocked: its reviewer needs you");
+    }
+
+    #[test]
+    fn only_fields_of_the_right_shape_are_passed_on() {
+        // Nested data, a wrong type, a head that is not hex and an unknown word are all dropped.
+        let e = env(json!({
+            "event": "needs_approval", "reason": "r",
+            "head": {"nested": "\u{1b}[31mx"}, "files": "many", "extra": "x",
+        }))
+        .unwrap();
+        for k in ["head", "files", "extra"] {
+            assert!(e.get(k).is_none(), "{k}: {e}");
+        }
+        assert!(
+            env(json!({"event": "done", "head": "not hex!"}))
+                .unwrap()
+                .get("head")
+                .is_none()
+        );
+        assert!(env(json!({"event": "review_verdict", "verdict": "maybe", "round": 1})).is_none());
+        assert!(
+            env(json!({"event": "files_changed", "files": ["a\u{1b}b", "c"]})).unwrap()["files"]
+                == 2
+        );
+        assert!(env(json!({"event": "checks_result", "exit": "1"})).is_none());
+        assert!(env(json!({"event": "checks_result", "exit": null})).unwrap()["exit"].is_null());
+        // The run is the folder's name, not what the record says it is.
+        let e = env(json!({"event": "merged", "run": "t9-other"})).unwrap();
+        assert_eq!(e["run"], "t1-ab");
+        assert!(!is_known(&obj(json!({"event": "format_c_drive"}))));
+    }
+
+    fn home_with(name: &str, text: &[u8]) -> std::path::PathBuf {
+        let home = std::env::temp_dir().join(format!("igris-feed-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("runs/t1-ab")).unwrap();
+        std::fs::write(home.join("runs/t1-ab/events.jsonl"), text).unwrap();
+        home
+    }
+
+    const MERGED: &str = "{\"ts\":5,\"run\":\"t1-ab\",\"event\":\"merged\"}\n";
+
+    /// Every pass over the file until nothing is left, as `run` does.
+    fn drain(home: &Path, st: &mut Seen) -> Vec<usize> {
+        let mut seqs = Vec::new();
+        loop {
+            let (lines, more) = fresh(home, "t1-ab", st, 0, true);
+            seqs.extend(lines.into_iter().map(|l| l.0));
+            if !more {
+                return seqs;
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_bigger_than_one_read_is_taken_in_chunks_without_losing_or_repeating_a_line() {
+        let n = (3 * READ_BYTES as usize) / MERGED.len() + 7;
+        let home = home_with("chunks", MERGED.repeat(n).as_bytes());
+        let mut st = Seen::default();
+        assert_eq!(drain(&home, &mut st), (1..=n).collect::<Vec<_>>());
+        assert!(drain(&home, &mut st).is_empty(), "nothing is read twice");
+    }
+
+    #[test]
+    fn a_line_longer_than_the_limit_is_skipped_counted_and_does_not_stall_the_lines_after_it() {
+        let mut text = MERGED.as_bytes().to_vec();
+        text.extend(std::iter::repeat_n(b'x', 3 * READ_BYTES as usize));
+        text.push(b'\n');
+        text.extend(MERGED.as_bytes());
+        let home = home_with("long", &text);
+        let mut st = Seen::default();
+        assert_eq!(drain(&home, &mut st), [1, 3]);
+        // The same when the long line is still being written, then ends.
+        let mut text = MERGED.as_bytes().to_vec();
+        text.extend(std::iter::repeat_n(b'x', LINE_BYTES + 10));
+        let home = home_with("long-open", &text);
+        let mut st = Seen::default();
+        assert_eq!(drain(&home, &mut st), [1]);
+        let mut more = std::fs::read(home.join("runs/t1-ab/events.jsonl")).unwrap();
+        more.extend(b"yy\n");
+        more.extend(MERGED.as_bytes());
+        std::fs::write(home.join("runs/t1-ab/events.jsonl"), more).unwrap();
+        assert_eq!(drain(&home, &mut st), [3]);
+    }
+
+    #[test]
+    fn a_file_that_is_replaced_by_a_shorter_one_is_read_again_from_its_start() {
+        let home = home_with("replace", MERGED.repeat(3).as_bytes());
+        let mut st = Seen::default();
+        assert_eq!(drain(&home, &mut st), [1, 2, 3]);
+        std::fs::write(home.join("runs/t1-ab/events.jsonl"), MERGED).unwrap();
+        assert_eq!(drain(&home, &mut st), [1]);
+    }
+
+    #[test]
+    fn a_clock_that_went_back_does_not_reverse_the_events_of_one_task() {
+        let text = "{\"ts\":900,\"event\":\"merged\"}\n{\"ts\":100,\"event\":\"merged\"}\n";
+        let home = home_with("clock", text.as_bytes());
+        let (lines, _) = fresh(&home, "t1-ab", &mut Seen::default(), 0, true);
+        let mut keyed: Vec<_> = lines.iter().map(|l| (l.1, l.0)).collect();
+        keyed.sort();
+        assert_eq!(keyed.iter().map(|k| k.1).collect::<Vec<_>>(), [1, 2]);
     }
 
     #[test]

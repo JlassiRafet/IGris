@@ -166,6 +166,20 @@ fn run_check_timeout_is_none_with_the_output_tail() {
 }
 
 #[test]
+fn run_check_timeout_stays_the_outcome_when_the_pane_cannot_be_read_afterwards() {
+    let fake = FakeHerdr::new();
+    fake.on("pane-run", "pane-run.json");
+    fake.fail("pane-wait-output", "error-wait-timeout.txt");
+    fake.fail_raw("pane-read", "the pane is gone");
+    let (code, tail) = herdr(&fake).run_check("w2:p2", "sleep 999", 1000).unwrap();
+    assert_eq!(
+        code, None,
+        "a confirmed timeout is not lost to a failed read"
+    );
+    assert!(tail.is_empty());
+}
+
+#[test]
 fn check_command_runs_under_sh_so_the_users_shell_does_not_matter() {
     let fake = FakeHerdr::new();
     fake.on("pane-run", "pane-run.json");
