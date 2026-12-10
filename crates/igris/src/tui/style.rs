@@ -8,7 +8,12 @@
 use super::theme::{ColorDepth, Theme};
 use ratatui::style::{Color, Modifier, Style};
 
+/// The cape of the art: the wordmark plume. Text uses `RED_TEXT`.
 pub const RED: (u8, u8, u8) = (0xff, 0x30, 0x38);
+/// Red text (your action, failure). The same hue as `RED`, lifted so that it keeps the 5.7:1 that
+/// decision 0017 records on black on `SURFACE`, `RAISED` and `HOVER` too (`RED` itself falls to 4.9:1 on
+/// `HOVER`).
+const RED_TEXT: (u8, u8, u8) = (0xff, 0x58, 0x60);
 pub const VIOLET: (u8, u8, u8) = (0xb0, 0x8c, 0xff);
 pub const ACCENT: (u8, u8, u8) = (0x6a, 0x3d, 0xf0);
 pub const GUIDE: (u8, u8, u8) = (0x6f, 0xa8, 0xff);
@@ -20,9 +25,16 @@ pub const BG: (u8, u8, u8) = (0x00, 0x00, 0x00);
 const TEXT: (u8, u8, u8) = (0xe6, 0xe1, 0xf2);
 pub const GUIDE_GLOW: (u8, u8, u8) = (0xbc, 0xd6, 0xff);
 pub const GLOW: (u8, u8, u8) = (0xee, 0xe5, 0xff);
-const DIM: (u8, u8, u8) = (0x8d, 0x88, 0xa8);
+/// Secondary text. Lightened from `#8d88a8` (decision 0017) so that it keeps 6.2:1 on `SURFACE`, `RAISED`
+/// and `HOVER`.
+const DIM: (u8, u8, u8) = (0x9c, 0x97, 0xb6);
 const BORDER: (u8, u8, u8) = (0x3a, 0x35, 0x52);
 const HOVER: (u8, u8, u8) = (0x1a, 0x15, 0x27);
+/// The fill of panels, cards and dialogs in truecolor: 4 % of the way from black to `TEXT`. Black
+/// stays the window. Decision 0022.
+pub const SURFACE: (u8, u8, u8) = (0x09, 0x09, 0x0a);
+/// The fill of the selected row in truecolor: 8 % of the way from black to `TEXT`.
+pub const RAISED: (u8, u8, u8) = (0x12, 0x12, 0x13);
 const INK: (u8, u8, u8) = (0x08, 0x04, 0x0f);
 /// The bright band of a sheen (wordmark and progress bar).
 pub const SHEEN: (u8, u8, u8) = (0xfa, 0xf7, 0xff);
@@ -44,6 +56,12 @@ pub enum Role {
     /// A key in a hint.
     Key,
     Hover,
+    /// A panel, card or dialog: a shade above the black window. Truecolor only; below it the region is
+    /// told apart by `Border` rules and the style is plain.
+    Surface,
+    /// The selected row or the focused field: a shade above `Surface`, with the `▎` stripe. Truecolor
+    /// only; below it the style is bold, and the caller adds the `>` marker. Shade is never the only cue.
+    Raised,
     /// The primary button: dark text on the violet.
     Primary,
     /// The one call to action of a chain question: bold violet text, no rectangle. The chain
@@ -88,13 +106,17 @@ impl Theme {
             (ColorDepth::True, Role::Ok) => fg(OK),
             (ColorDepth::Ansi16, Role::Ok) => Style::new().fg(Color::LightGreen),
             (ColorDepth::None, Role::Ok) => Style::new(),
-            (ColorDepth::True, Role::Bad) => fg(RED),
+            (ColorDepth::True, Role::Bad) => fg(RED_TEXT),
             (ColorDepth::Ansi16, Role::Bad) => Style::new().fg(Color::Red),
             (ColorDepth::None, Role::Bad) => Style::new().add_modifier(Modifier::BOLD),
             (ColorDepth::True, Role::Border) => fg(BORDER),
             (_, Role::Border) => dim,
             (ColorDepth::True, Role::Hover) => Style::new().bg(rgb(HOVER)),
             (_, Role::Hover) => Style::new().add_modifier(Modifier::BOLD),
+            (ColorDepth::True, Role::Surface) => Style::new().bg(rgb(SURFACE)),
+            (_, Role::Surface) => Style::new(),
+            (ColorDepth::True, Role::Raised) => Style::new().bg(rgb(RAISED)),
+            (_, Role::Raised) => Style::new().add_modifier(Modifier::BOLD),
             (ColorDepth::True, Role::Primary) => Style::new()
                 .fg(rgb(INK))
                 .bg(rgb(VIOLET))
@@ -121,6 +143,24 @@ impl Theme {
 }
 
 #[cfg(test)]
+/// WCAG contrast ratio of two colours.
+pub fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let lum = |(r, g, b): (u8, u8, u8)| {
+        let c = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b)
+    };
+    let (a, b) = (lum(a), lum(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tui::theme::Glyphs;
@@ -134,10 +174,10 @@ mod tests {
     }
 
     #[test]
-    fn needs_a_step_is_the_plume_red_in_truecolor_red_in_16_colours_and_bold_without_colour() {
+    fn needs_a_step_is_the_text_red_in_truecolor_red_in_16_colours_and_bold_without_colour() {
         assert_eq!(
             t(ColorDepth::True).style(Role::Bad).fg,
-            Some(Color::Rgb(0xff, 0x30, 0x38))
+            Some(Color::Rgb(0xff, 0x58, 0x60))
         );
         assert_eq!(t(ColorDepth::Ansi16).style(Role::Bad).fg, Some(Color::Red));
         let none = t(ColorDepth::None).style(Role::Bad);
@@ -188,7 +228,7 @@ mod tests {
     fn secondary_text_is_the_dim_tone_or_the_dim_attribute() {
         assert_eq!(
             t(ColorDepth::True).style(Role::Dim).fg,
-            Some(Color::Rgb(0x8d, 0x88, 0xa8))
+            Some(Color::Rgb(0x9c, 0x97, 0xb6))
         );
         for d in [ColorDepth::Ansi16, ColorDepth::None] {
             let s = t(d).style(Role::Dim);
@@ -211,6 +251,8 @@ mod tests {
             Role::BorderFocus,
             Role::Key,
             Role::Hover,
+            Role::Surface,
+            Role::Raised,
             Role::Primary,
             Role::Cta,
         ] {
@@ -260,37 +302,126 @@ mod tests {
     }
 
     #[test]
-    fn violet_text_and_the_dark_text_on_a_violet_button_both_have_enough_contrast() {
-        let lum = |(r, g, b): (u8, u8, u8)| {
-            let c = |v: u8| {
-                let v = f64::from(v) / 255.0;
-                if v <= 0.03928 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b)
-        };
-        let ratio = (lum(VIOLET) + 0.05) / (lum(INK) + 0.05);
-        assert!(ratio >= 4.5, "{ratio}");
+    fn the_two_shades_are_a_few_percent_from_black_toward_the_text_colour_and_only_in_truecolor() {
+        let tc = t(ColorDepth::True);
+        let (surface, raised) = (tc.style(Role::Surface), tc.style(Role::Raised));
+        assert_eq!(
+            surface.bg,
+            Some(Color::Rgb(SURFACE.0, SURFACE.1, SURFACE.2))
+        );
+        assert_eq!(raised.bg, Some(Color::Rgb(RAISED.0, RAISED.1, RAISED.2)));
+        // Black stays the window; each shade is lighter than the one below it and at most 10 % of the
+        // way to the text colour. Hover (a violet tint) stays the strongest of the three fills.
+        for (lower, upper) in [(BG, SURFACE), (SURFACE, RAISED), (RAISED, HOVER)] {
+            assert!(
+                lum_sum(lower) < lum_sum(upper),
+                "{lower:?} is not below {upper:?}"
+            );
+        }
+        for (shade, text) in [(SURFACE, TEXT), (RAISED, TEXT)] {
+            assert!(shade.0 <= text.0 / 10 && shade.1 <= text.1 / 10 && shade.2 <= text.2 / 10);
+        }
+        // Below truecolor there is no shade at all: no background colour on either role.
+        for d in [ColorDepth::Ansi16, ColorDepth::None] {
+            for role in [Role::Surface, Role::Raised] {
+                let s = t(d).style(role);
+                assert!(s.fg.is_none() && s.bg.is_none(), "{d:?} {role:?}: {s:?}");
+            }
+            // The selected row is bold there, a panel is plain: shade is never the only cue.
+            assert!(
+                t(d).style(Role::Raised)
+                    .add_modifier
+                    .contains(Modifier::BOLD)
+            );
+            assert_eq!(t(d).style(Role::Surface), Style::new());
+        }
+        assert!(!raised.add_modifier.contains(Modifier::BOLD));
+    }
+
+    fn lum_sum((r, g, b): (u8, u8, u8)) -> u32 {
+        u32::from(r) + u32::from(g) + u32::from(b)
+    }
+
+    /// The foreground a role draws with in truecolor; a role without one uses the backdrop's text colour.
+    fn fg_of(role: Role) -> (u8, u8, u8) {
+        let tc = t(ColorDepth::True);
+        match tc.style(role).fg.or(tc.backdrop().fg) {
+            Some(Color::Rgb(r, g, b)) => (r, g, b),
+            other => panic!("{role:?} has no RGB text colour: {other:?}"),
+        }
+    }
+
+    fn bg_of(role: Role) -> (u8, u8, u8) {
+        match t(ColorDepth::True).style(role).bg {
+            Some(Color::Rgb(r, g, b)) => (r, g, b),
+            other => panic!("{role:?} has no RGB fill: {other:?}"),
+        }
+    }
+
+    /// The lowest ratio of a text role on black that decision 0017 records: `DIM` 6.2:1 and `RED`
+    /// 5.7:1. Decision 0022 says the same holds on every fill a role is drawn on, so a role never
+    /// reads worse than it did on black. The other roles were recorded higher; they keep at least the
+    /// `DIM` bar.
+    fn floor_of(role: Role) -> f64 {
+        match role {
+            Role::Bad => 5.7,
+            _ => 6.2,
+        }
     }
 
     #[test]
-    fn dim_text_keeps_enough_contrast_on_the_palette_background() {
-        // WCAG relative luminance of #7d8790 against #0b1114: must be at least 4.5:1.
-        let lum = |(r, g, b): (u8, u8, u8)| {
-            let c = |v: u8| {
-                let v = f64::from(v) / 255.0;
-                if v <= 0.03928 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b)
-        };
-        let ratio = (lum(DIM) + 0.05) / (lum(INK) + 0.05);
-        assert!(ratio >= 4.5, "{ratio}");
+    fn every_text_role_keeps_its_0017_contrast_on_black_surface_raised_and_hover() {
+        let fills = [
+            ("black", BG),
+            ("Surface", bg_of(Role::Surface)),
+            ("Raised", bg_of(Role::Raised)),
+            ("Hover", bg_of(Role::Hover)),
+        ];
+        let roles = [
+            Role::Text,
+            Role::Dim,
+            Role::Optional,
+            Role::Link,
+            Role::Info,
+            Role::Key,
+            Role::Ok,
+            Role::Bad,
+            Role::Guide,
+            Role::Cta,
+        ];
+        for role in roles {
+            for (name, bg) in fills {
+                let ratio = contrast(fg_of(role), bg);
+                assert!(
+                    ratio >= floor_of(role),
+                    "{role:?} on {name}: {ratio:.2}:1 < {}:1",
+                    floor_of(role)
+                );
+            }
+        }
+        // The brand colours of the art (the glow of the wordmark) are text too.
+        for bg in fills {
+            assert!(contrast(GLOW, bg.1) >= 6.2, "GLOW on {}", bg.0);
+        }
+        // ACCENT and BORDER are frames and gradients, never text.
+    }
+
+    #[test]
+    fn the_plume_keeps_its_colour_and_text_red_is_the_same_hue() {
+        // The wordmark plume stays the cape colour of the art; only the text red is lifted.
+        let (pr, pg, pb) = RED;
+        let (tr, tg, tb) = fg_of(Role::Bad);
+        assert!(contrast(RED, BG) >= 5.7, "the plume on black");
+        assert!(
+            tr >= pr && tg >= pg && tb >= pb,
+            "lighter, not another colour"
+        );
+        // Hue: red stays dominant, and green and blue stay within 12 steps of each other.
+        assert!(tr == 0xff && tg.abs_diff(tb) <= 12, "{:?}", (tr, tg, tb));
+    }
+
+    #[test]
+    fn violet_text_and_the_dark_text_on_a_violet_button_both_have_enough_contrast() {
+        assert!(contrast(VIOLET, INK) >= 4.5);
     }
 }

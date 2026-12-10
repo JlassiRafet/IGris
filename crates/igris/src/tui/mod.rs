@@ -123,9 +123,21 @@ pub fn draw(f: &mut Frame, s: &State, t: &Theme, hits: &mut HitMap) {
         if let Some(strip) = a.strip {
             rail::draw_strip(f, strip, s, t, hits, clickable);
         }
-        let block = widgets::panel(t, s.screen.title(), clickable);
-        let body = block.inner(a.panel);
-        f.render_widget(block, a.panel);
+        let body = if s.screen == Screen::Home {
+            // Home is a card on the black window: Surface under its padding and rows. In truecolor
+            // the shade is the edge and there is no frame; below it the frame stays.
+            f.render_widget(Block::new().style(t.style(style::Role::Surface)), a.panel);
+            let body = home::body(t, a.panel);
+            if home::framed(t) {
+                f.render_widget(widgets::panel(t, s.screen.title(), clickable), a.panel);
+            }
+            body
+        } else {
+            let block = widgets::panel(t, s.screen.title(), clickable);
+            let body = block.inner(a.panel);
+            f.render_widget(block, a.panel);
+            body
+        };
         match s.screen {
             Screen::Home => home::draw(f, body, s, t, hits, clickable),
             Screen::Check => check::draw(f, body, s, t, hits, clickable),
@@ -342,7 +354,11 @@ fn draw_overlay(f: &mut Frame, area: Rect, o: &Overlay, s: &State, t: &Theme, hi
         hits.add(Rect::new(left + 7, row_y, 10, 1), Action::Yes);
     }
     f.render_widget(Clear, r);
-    f.render_widget(Block::new().style(t.backdrop()), r);
+    // A dialog sits on Surface in truecolor; its frame stays at every depth.
+    f.render_widget(
+        Block::new().style(t.backdrop().patch(t.style(style::Role::Surface))),
+        r,
+    );
     let scroll = if matches!(o, Overlay::Help) {
         s.cursor as u16
     } else {

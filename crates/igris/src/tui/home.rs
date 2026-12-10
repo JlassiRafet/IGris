@@ -1,10 +1,18 @@
 //! Task history for the current repository.
-use super::{action::Action, hit::HitMap, state::State, style::Role, theme::Theme, widgets};
+use super::{
+    action::Action,
+    hit::HitMap,
+    state::State,
+    style::Role,
+    theme::{ColorDepth, Glyphs, Theme},
+    widgets,
+};
 use igris_core::orchestrate::{Report, Status, load_report};
 use ratatui::{
     Frame,
     buffer::Buffer,
     layout::Rect,
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
@@ -700,6 +708,11 @@ fn status_line(t: &Theme, home: Option<&Path>, report: &Report, width: usize) ->
     )
 }
 
+/// Only the background of a style: a shade and nothing else, for text that must not turn bold.
+fn shade_of(style: Style) -> Style {
+    style.bg.map_or(Style::new(), |c| Style::new().bg(c))
+}
+
 /// The room a task keeps in a list row before the file count and then the short ID give way.
 const MIN_TASK: usize = 20;
 
@@ -732,16 +745,32 @@ fn list_row(
     let task_width = width.saturating_sub(lead + right.width() + gap);
     let task = widgets::fit(t, task, task_width);
     let pad = task_width.saturating_sub(task.width());
+    // The selected row is Raised (a shade in truecolor, bold below it) and starts with the stripe
+    // (truecolor, Unicode) or the `>` marker.
+    let raised = if selected {
+        t.style(Role::Raised)
+    } else {
+        Style::new()
+    };
     let body = t.style(if selected { Role::Text } else { Role::Dim });
+    let stripe = t.depth == ColorDepth::True && t.glyphs == Glyphs::Unicode;
+    let marker = match (selected, stripe) {
+        (false, _) => Span::styled("  ", body),
+        (true, false) => Span::styled("> ", body.patch(raised)),
+        (true, true) => Span::styled("\u{258e} ", t.style(Role::BorderFocus).patch(raised)),
+    };
     let mut spans = vec![
-        Span::styled(if selected { "> " } else { "  " }, body),
-        Span::styled(format!("{word:<state_width$}"), t.style(role)),
-        Span::raw("  "),
-        Span::styled(format!("{task}{}", " ".repeat(pad)), body),
+        marker,
+        Span::styled(format!("{word:<state_width$}"), t.style(role).patch(raised)),
+        Span::styled("  ", raised),
+        Span::styled(format!("{task}{}", " ".repeat(pad)), body.patch(raised)),
     ];
     if !right.is_empty() {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(right, t.style(Role::Dim)));
+        spans.push(Span::styled("  ", raised));
+        spans.push(Span::styled(
+            right,
+            t.style(Role::Dim).patch(shade_of(raised)),
+        ));
     }
     Line::from(spans)
 }
@@ -1123,6 +1152,27 @@ impl HomeUi {
     }
 }
 
+/// Whether Home is drawn inside the panel frame. In truecolor it is not (decision 0022): the
+/// `Surface` shade is the card's edge. Below truecolor there is no shade, so the frame stays.
+pub fn framed(t: &Theme) -> bool {
+    t.depth != ColorDepth::True
+}
+
+/// The area Home draws in, from the layout's panel: the inside of the frame, or in truecolor the
+/// panel less one column of padding on each side (the frame's rows and column are Home's).
+pub fn body(t: &Theme, panel: Rect) -> Rect {
+    if framed(t) {
+        widgets::panel(t, "", false).inner(panel)
+    } else {
+        Rect::new(
+            panel.x + 1,
+            panel.y,
+            panel.width.saturating_sub(2),
+            panel.height,
+        )
+    }
+}
+
 pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, clickable: bool) {
     let ui = &s.home_view;
     let mut area = area;
@@ -1150,7 +1200,17 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
             }
             column += w;
         }
-        f.render_widget(Paragraph::new(format!("{label}{visible}")), input_area);
+        // A focused field is Raised: a shade in truecolor, a bold label below it (and the label
+        // loses its "n:" hint), so focus never rests on shade alone.
+        let field = if ui.focused {
+            t.style(Role::Raised)
+        } else {
+            Style::new()
+        };
+        f.render_widget(
+            Paragraph::new(format!("{label}{visible}")).style(field),
+            input_area,
+        );
         if ui.focused && width > 0 {
             let x = input_area.x
                 + label.len() as u16
@@ -1256,7 +1316,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
             .max(4)
             .min(area.height.saturating_sub(list_height));
         let log_area = Rect::new(area.x, area.bottom() - height, area.width, height);
-        draw_log(f, log_area, log);
+        draw_log(f, log_area, log, t);
         area.height -= height;
     }
     draw_list(
@@ -1266,6 +1326,11 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         t,
         hits,
         clickable,
+    );
+    separator(
+        f,
+        Rect::new(area.x, area.y + list_height, area.width, 1).intersection(area),
+        t,
     );
     let detail_y = area.y + list_height + 1;
     let detail = Rect::new(
@@ -1297,7 +1362,7 @@ fn draw_wide(
     let top = Rect::new(area.x, area.y, area.width, area.height - log_height);
     let list = Rect::new(top.x, top.y, LIST_WIDTH.min(top.width), top.height);
     draw_list(f, list, ui, t, hits, clickable);
-    let rule = if t.glyphs == super::theme::Glyphs::Ascii {
+    let rule = if t.glyphs == Glyphs::Ascii {
         "|"
     } else {
         "\u{2502}"
@@ -1317,35 +1382,80 @@ fn draw_wide(
             f,
             Rect::new(area.x, top.bottom(), area.width, log_height),
             log,
+            t,
         );
     }
 }
 
 /// The live log of the selected task, newest lines last, cut to `log_area`.
-fn draw_log(f: &mut Frame, log_area: Rect, log: &LogView) {
+fn draw_log(f: &mut Frame, log_area: Rect, log: &LogView, t: &Theme) {
     let height = log_area.height;
-    let mut lines = vec![if log.omitted
+    let heading = if log.omitted
         || log.lines.len() + usize::from(log.message.is_some()) > height.saturating_sub(1) as usize
     {
-        "Live log (older events omitted)".to_owned()
+        "Live log (older events omitted)"
     } else {
-        "Live log".to_owned()
-    }];
+        "Live log"
+    };
     let available = height.saturating_sub(1) as usize;
     let mut entries: Vec<String> = log.lines.iter().cloned().collect();
     if let Some(message) = &log.message {
         entries.push(message.clone());
     }
-    lines.extend(
-        entries
-            .into_iter()
-            .rev()
-            .take(available)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev(),
+    let lines: Vec<String> = entries
+        .into_iter()
+        .rev()
+        .take(available)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    // The heading is bold; below truecolor a Border rule runs on from it, since no shade tells the
+    // log from the detail above it.
+    let mut spans = vec![Span::styled(
+        heading,
+        t.style(Role::Text).add_modifier(Modifier::BOLD),
+    )];
+    if t.depth != ColorDepth::True {
+        use unicode_width::UnicodeWidthStr;
+        let rest = (log_area.width as usize).saturating_sub(heading.width() + 1);
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            rule_glyph(t).repeat(rest),
+            t.style(Role::Border),
+        ));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect::new(log_area.x, log_area.y, log_area.width, height.min(1)),
     );
-    f.render_widget(Paragraph::new(lines.join("\n")), log_area);
+    if height > 1 {
+        f.render_widget(
+            Paragraph::new(lines.join("\n")),
+            Rect::new(log_area.x, log_area.y + 1, log_area.width, height - 1),
+        );
+    }
+}
+
+/// The horizontal rule character of the glyph set.
+fn rule_glyph(t: &Theme) -> &'static str {
+    if t.glyphs == Glyphs::Ascii {
+        "-"
+    } else {
+        "\u{2500}"
+    }
+}
+
+/// Below truecolor, a `Border` rule across `row`: the shades that tell the regions apart in
+/// truecolor do not exist there. Truecolor draws nothing.
+fn separator(f: &mut Frame, row: Rect, t: &Theme) {
+    if t.depth == ColorDepth::True || row.width == 0 || row.height == 0 {
+        return;
+    }
+    f.render_widget(
+        Paragraph::new(rule_glyph(t).repeat(row.width as usize)).style(t.style(Role::Border)),
+        Rect::new(row.x, row.y, row.width, 1),
+    );
 }
 
 /// The task rows of `area`, grouped under their headers, scrolled so the selection shows.
@@ -1392,8 +1502,7 @@ fn draw_list(
                 f.render_widget(
                     Paragraph::new(Span::styled(
                         text,
-                        t.style(Role::Text)
-                            .add_modifier(ratatui::style::Modifier::BOLD),
+                        t.style(Role::Text).add_modifier(Modifier::BOLD),
                     )),
                     row,
                 );
@@ -1411,7 +1520,12 @@ fn draw_list(
                     report.files_changed.len(),
                     &report.id,
                 );
-                f.render_widget(Paragraph::new(line), row);
+                let fill = if *i == ui.selected {
+                    shade_of(t.style(Role::Raised))
+                } else {
+                    Style::new()
+                };
+                f.render_widget(Paragraph::new(line).style(fill), row);
                 if clickable {
                     hits.add(row, Action::Select(*i));
                 }
@@ -2677,7 +2791,7 @@ mod tests {
             // The row rectangle: the panel's inner width, from the layout and not from the hits.
             let t = Theme::detect(&Env::default());
             let panel = super::super::layout::compute(Rect::new(0, 0, size.0, size.1), false).panel;
-            let inner = super::super::widgets::panel(&t, "", false).inner(panel);
+            let inner = body(&t, panel);
             for (i, task) in ["Fix the flaky", "Add pagination", "Rename every"]
                 .iter()
                 .enumerate()
@@ -4072,7 +4186,7 @@ mod tests {
         let big = size.1 >= super::super::layout::TALL_HEIGHT
             && t.glyphs == super::super::theme::Glyphs::Unicode;
         let panel = super::super::layout::compute(Rect::new(0, 0, size.0, size.1), big).panel;
-        super::super::widgets::panel(t, "", false).inner(panel)
+        body(t, panel)
     }
 
     /// The column of `needle` in a row, counted in cells.
@@ -4488,6 +4602,663 @@ mod tests {
                 }
             }
             std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    // ---- Depth (decision 0022, step U2): Surface, Raised and the selection stripe ----
+
+    use super::super::style::{RAISED, SURFACE, VIOLET, contrast, rgb};
+    use super::super::theme::{ColorDepth, Glyphs};
+    use ratatui::style::{Color, Modifier};
+
+    const MATRIX: [(ColorDepth, Glyphs); 6] = [
+        (ColorDepth::True, Glyphs::Unicode),
+        (ColorDepth::True, Glyphs::Ascii),
+        (ColorDepth::Ansi16, Glyphs::Unicode),
+        (ColorDepth::Ansi16, Glyphs::Ascii),
+        (ColorDepth::None, Glyphs::Unicode),
+        (ColorDepth::None, Glyphs::Ascii),
+    ];
+
+    fn theme_of(depth: ColorDepth, glyphs: Glyphs) -> Theme {
+        Theme {
+            depth,
+            glyphs,
+            motion: false,
+        }
+    }
+
+    /// The screen row of a task in the list (not the detail's heading).
+    fn task_y(b: &Buffer, task: &str) -> u16 {
+        (0..b.area.height)
+            .find(|&y| {
+                let r = row_text(b, y);
+                r.contains(&key(task)) && !r.contains("Task:")
+            })
+            .unwrap_or_else(|| panic!("no list row for {task}"))
+    }
+
+    /// The right end of the list: the panel's inner width, or the list column beside the detail.
+    fn list_right_of(size: (u16, u16), inner: Rect) -> u16 {
+        if size.0 >= WIDE_MIN_WIDTH {
+            inner.x + LIST_WIDTH
+        } else {
+            inner.right()
+        }
+    }
+
+    #[test]
+    fn in_truecolor_home_sits_on_surface_and_only_the_selected_row_is_raised_with_a_stripe() {
+        for glyphs in [Glyphs::Unicode, Glyphs::Ascii] {
+            let t = theme_of(ColorDepth::True, glyphs);
+            for size in [(100, 30), (160, 45)] {
+                let (b, _) = render_home(&fixed_state(size, true), size, &t);
+                let inner = inner_of(size, &t);
+                let right = list_right_of(size, inner);
+                let selected = task_y(&b, "Running the first build");
+                let marker = if glyphs == Glyphs::Unicode {
+                    "▎"
+                } else {
+                    ">"
+                };
+                assert_eq!(
+                    b[(inner.x, selected)].symbol(),
+                    marker,
+                    "{size:?} {glyphs:?}"
+                );
+                if glyphs == Glyphs::Unicode {
+                    assert_eq!(
+                        b[(inner.x, selected)].fg,
+                        rgb(VIOLET),
+                        "the stripe is BorderFocus"
+                    );
+                }
+                for x in inner.x..right {
+                    assert_eq!(b[(x, selected)].bg, rgb(RAISED), "{size:?} selected x={x}");
+                }
+                // Every other cell of the panel (list, detail, log, input) is on Surface.
+                for y in inner.y..inner.bottom() {
+                    for x in inner.x..inner.right() {
+                        if y == selected && x < right {
+                            continue;
+                        }
+                        assert_eq!(b[(x, y)].bg, rgb(SURFACE), "{size:?} {glyphs:?} ({x},{y})");
+                    }
+                }
+                // The other rows carry no stripe and no marker (some may be scrolled out of view).
+                let mut others = 0;
+                for task in [
+                    "Approval of a risky merge",
+                    "Failed the flaky check",
+                    "Done the small fix",
+                ] {
+                    let found = (0..b.area.height).find(|&y| {
+                        let r = row_text(&b, y);
+                        r.contains(&key(task)) && !r.contains("Task:")
+                    });
+                    if let Some(y) = found {
+                        others += 1;
+                        assert_eq!(b[(inner.x, y)].symbol(), " ", "{size:?} {task}");
+                    }
+                }
+                assert!(others > 0, "{size:?}: no other row was checked");
+                // The panel's padding and frame are on Surface too, so the card has one edge.
+                assert_eq!(b[(inner.x - 1, inner.y)].bg, rgb(SURFACE));
+            }
+        }
+    }
+
+    #[test]
+    fn below_truecolor_there_is_no_shade_and_the_selected_row_is_bold_with_a_marker() {
+        for (depth, glyphs) in MATRIX {
+            if depth == ColorDepth::True {
+                continue;
+            }
+            let t = theme_of(depth, glyphs);
+            for size in [(80, 24), (100, 30), (159, 45), (160, 45), (200, 50)] {
+                let (b, _) = render_home(&fixed_state(size, true), size, &t);
+                let inner = inner_of(size, &t);
+                for y in inner.y..inner.bottom() {
+                    for x in inner.x..inner.right() {
+                        assert_eq!(
+                            b[(x, y)].bg,
+                            Color::Reset,
+                            "{depth:?} {size:?} ({x},{y}) has a background"
+                        );
+                        assert_ne!(b[(x, y)].symbol(), "▎");
+                    }
+                }
+                let Some(y) = (inner.y..inner.bottom()).find(|&y| {
+                    let r = row_text(&b, y);
+                    r.contains("Running the first") && !r.contains("Task:")
+                }) else {
+                    // At 80x24 with the log open the selected row may be scrolled out of the
+                    // fixed list; every larger size must show it.
+                    assert!(
+                        size.1 < 30,
+                        "{depth:?} {size:?}: the selected row is missing"
+                    );
+                    continue;
+                };
+                // The marker and the task text are bold; the rows around them are not.
+                assert_eq!(b[(inner.x, y)].symbol(), ">", "{depth:?} {size:?}");
+                assert!(
+                    b[(inner.x, y)].modifier.contains(Modifier::BOLD),
+                    "{depth:?} {size:?}"
+                );
+                let task_x = col(&row_text(&b, y), "Running the first").unwrap();
+                assert!(
+                    b[(task_x, y)].modifier.contains(Modifier::BOLD),
+                    "{depth:?} {size:?}"
+                );
+                assert!(!b[(task_x, y)].modifier.contains(Modifier::DIM));
+                for other in ["Failed the flaky check", "Done the small fix"] {
+                    if let Some(oy) = (inner.y..inner.bottom()).find(|&oy| {
+                        row_text(&b, oy).contains(other) && !row_text(&b, oy).contains("Task:")
+                    }) {
+                        assert_eq!(b[(inner.x, oy)].symbol(), " ");
+                        let ox = col(&row_text(&b, oy), other).unwrap();
+                        assert!(!b[(ox, oy)].modifier.contains(Modifier::BOLD));
+                        assert!(b[(ox, oy)].modifier.contains(Modifier::DIM));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn without_truecolor_the_regions_of_home_are_told_apart_by_border_rules() {
+        // Stacked: a rule runs between the list and the detail (the row that was blank). Beside each
+        // other the vertical rule already does it. The live log's heading is a rule too.
+        for depth in [ColorDepth::Ansi16, ColorDepth::None] {
+            for glyphs in [Glyphs::Unicode, Glyphs::Ascii] {
+                let t = theme_of(depth, glyphs);
+                let rule = if glyphs == Glyphs::Ascii { "-" } else { "─" };
+                let size = (100, 30);
+                let (b, _) = render_home(&fixed_state(size, true), size, &t);
+                let inner = inner_of(size, &t);
+                let rows: Vec<String> = (0..size.1).map(|y| row_text(&b, y)).collect();
+                let detail = rows
+                    .iter()
+                    .position(|r| r.contains("Task: Running"))
+                    .unwrap();
+                // The row that was blank between the list and the detail is a rule now.
+                let y = (detail - 1) as u16;
+                assert_eq!(
+                    b[(inner.x + 3, y)].symbol(),
+                    rule,
+                    "{depth:?} {glyphs:?}:\n{}",
+                    rows.join("\n")
+                );
+                assert_eq!(
+                    b[(inner.right() - 1, y)].symbol(),
+                    rule,
+                    "{depth:?} {glyphs:?}"
+                );
+                assert_eq!(
+                    b[(inner.x + 3, y)].modifier,
+                    t.style(Role::Border).add_modifier,
+                    "{depth:?}"
+                );
+                let log = rows.iter().position(|r| r.contains("Live log")).unwrap() as u16;
+                assert_eq!(
+                    b[(inner.right() - 2, log)].symbol(),
+                    rule,
+                    "{depth:?} {glyphs:?}"
+                );
+            }
+        }
+        // In truecolor the shade does that job and no rule is drawn there.
+        let t = theme_of(ColorDepth::True, Glyphs::Unicode);
+        let (b, _) = render_home(&fixed_state((100, 30), true), (100, 30), &t);
+        let inner = inner_of((100, 30), &t);
+        let log = (0..30)
+            .find(|&y| row_text(&b, y).contains("Live log"))
+            .unwrap();
+        assert_ne!(b[(inner.right() - 2, log)].symbol(), "─");
+    }
+
+    #[test]
+    fn focus_on_the_task_box_is_visible_without_colour_and_raised_in_truecolor() {
+        for (depth, glyphs) in MATRIX {
+            let t = theme_of(depth, glyphs);
+            let size = (100, 30);
+            let at = |focused: bool| {
+                let mut s = fixed_state(size, true);
+                s.home_view.focused = focused;
+                let (b, _) = render_home(&s, size, &t);
+                let inner = inner_of(size, &t);
+                let y = (inner.y..inner.bottom())
+                    .find(|&y| row_text(&b, y).contains("Task >"))
+                    .unwrap();
+                (b, inner, y)
+            };
+            let (off, inner, y) = at(false);
+            let (on, _, _) = at(true);
+            let x = col(&row_text(&off, y), "Task >").unwrap();
+            if depth == ColorDepth::True {
+                assert_eq!(on[(x, y)].bg, rgb(RAISED), "{glyphs:?}");
+                assert_eq!(off[(x, y)].bg, rgb(SURFACE), "{glyphs:?}");
+            } else {
+                // The label is bold with focus and plain without it, and the words differ too.
+                let x = col(&row_text(&on, y), "Task >").unwrap();
+                assert!(on[(x, y)].modifier.contains(Modifier::BOLD), "{depth:?}");
+                assert!(
+                    !off[(inner.x + 3, y)].modifier.contains(Modifier::BOLD),
+                    "{depth:?}"
+                );
+                assert!(row_text(&off, y).contains("n: Task >"));
+                assert!(!row_text(&on, y).contains("n: Task >"));
+            }
+            assert_ne!(row_text(&on, y), row_text(&off, y), "{depth:?} {glyphs:?}");
+        }
+    }
+
+    #[test]
+    fn every_text_cell_of_home_keeps_its_contrast_on_surface_and_raised() {
+        let t = theme_of(ColorDepth::True, Glyphs::Unicode);
+        let rgb_of = |c: Color| match c {
+            Color::Rgb(r, g, b) => (r, g, b),
+            other => panic!("not a truecolor colour: {other:?}"),
+        };
+        for size in SIZES {
+            let mut screens = vec![fixed_state(size, true), rows_state(size)];
+            let mut focused = fixed_state(size, false);
+            focused.home_view.focused = true;
+            screens.push(focused);
+            for s in screens {
+                let (b, _) = render_home(&s, size, &t);
+                let inner = inner_of(size, &t);
+                let mut worst = f64::MAX;
+                for y in inner.y..inner.bottom() {
+                    for x in inner.x..inner.right() {
+                        let c = &b[(x, y)];
+                        if !c.symbol().chars().any(char::is_alphanumeric) {
+                            continue;
+                        }
+                        let ratio = contrast(rgb_of(c.fg), rgb_of(c.bg));
+                        worst = worst.min(ratio);
+                        assert!(
+                            ratio >= 5.0,
+                            "{size:?} ({x},{y}) {:?}: {ratio:.2}:1",
+                            c.symbol()
+                        );
+                    }
+                }
+                assert!(worst < f64::MAX, "{size:?}: some text was measured");
+                let on = |shade| {
+                    (inner.y..inner.bottom())
+                        .flat_map(|y| (inner.x..inner.right()).map(move |x| (x, y)))
+                        .filter(|&(x, y)| b[(x, y)].bg == rgb(shade) && b[(x, y)].symbol() != " ")
+                        .count()
+                };
+                assert!(
+                    on(SURFACE) > 0 && on(RAISED) > 0,
+                    "{size:?}: text sits on both shades"
+                );
+            }
+        }
+    }
+
+    /// The box of an overlay: the rows of its frame, from the layout's own width.
+    fn dialog_box(b: &Buffer, title: &str, size: (u16, u16)) -> Rect {
+        let w = super::super::approval_overlay_width(size.0);
+        let x = (size.0 - w) / 2;
+        let top = (0..size.1)
+            .find(|&y| row_text(b, y).contains(title))
+            .unwrap_or_else(|| panic!("no {title} box"));
+        let bottom = (top + 1..size.1)
+            .find(|&y| {
+                let s = b[(x, y)].symbol();
+                s == "╰" || s == "+" && b[(x + w - 1, y)].symbol() == "+"
+            })
+            .expect("the bottom of the box");
+        Rect::new(x, top, w, bottom - top + 1)
+    }
+
+    #[test]
+    fn both_approval_boxes_stay_framed_and_legible_at_every_depth_and_size() {
+        use super::super::state::{Effect, update};
+        for (depth, glyphs) in MATRIX {
+            let t = theme_of(depth, glyphs);
+            let (tl, tr, bl, br, side) = if glyphs == Glyphs::Ascii {
+                ("+", "+", "+", "+", "|")
+            } else {
+                ("╭", "╮", "╰", "╯", "│")
+            };
+            for size in [(80, 24), (100, 30), (159, 45), (160, 45), (200, 50)] {
+                for start in [false, true] {
+                    let (mut s, root) = if start {
+                        held_home("depth-start", size, "Migrate the users table")
+                    } else {
+                        approval_home("depth-merge", size, |_| {})
+                    };
+                    assert_eq!(update(&mut s, Action::ApproveTask), Effect::None);
+                    let (b, hits) = render_home(&s, size, &t);
+                    let title = if start {
+                        "Start this task?"
+                    } else {
+                        "Approve merge?"
+                    };
+                    let r = dialog_box(&b, title, size);
+                    let ctx = format!("{depth:?} {glyphs:?} {size:?} start={start}");
+                    // Framed: four corners and both sides, in the focus border style.
+                    assert_eq!(b[(r.x, r.y)].symbol(), tl, "{ctx}");
+                    assert_eq!(b[(r.right() - 1, r.y)].symbol(), tr, "{ctx}");
+                    assert_eq!(b[(r.x, r.bottom() - 1)].symbol(), bl, "{ctx}");
+                    assert_eq!(b[(r.right() - 1, r.bottom() - 1)].symbol(), br, "{ctx}");
+                    let frame = t.style(Role::BorderFocus);
+                    for y in r.y + 1..r.bottom() - 1 {
+                        assert_eq!(b[(r.x, y)].symbol(), side, "{ctx} y={y}");
+                        assert_eq!(b[(r.right() - 1, y)].symbol(), side, "{ctx} y={y}");
+                        assert_eq!(b[(r.x, y)].fg, frame.fg.unwrap_or(Color::Reset), "{ctx}");
+                    }
+                    // Legible: the exact commit or task, the paths, and No as the default.
+                    let body: Vec<String> = (r.y..r.bottom()).map(|y| row_text(&b, y)).collect();
+                    let body = body.join("\n");
+                    let needed: &[&str] = if start {
+                        &["Migrate the users table", "Reason:", "> No     Yes (y)"]
+                    } else {
+                        &[
+                            SHA,
+                            "Risky paths (2)",
+                            "db/migrations/001.sql",
+                            ".github/ci.yml",
+                            "> No     Yes (y)",
+                        ]
+                    };
+                    for n in needed {
+                        assert!(body.contains(n), "{ctx}: the box lacks {n}:\n{body}");
+                    }
+                    // The No and Yes answers are still the two click targets of the last row.
+                    let row = r.bottom() - 2;
+                    assert_eq!(hits.at(r.x + 2, row), Some(Action::No), "{ctx}");
+                    assert_eq!(hits.at(r.x + 9, row), Some(Action::Yes), "{ctx}");
+                    // On Surface in truecolor, nothing behind it shows through; no shade below.
+                    for y in r.y..r.bottom() {
+                        for x in r.x..r.right() {
+                            let want = if depth == ColorDepth::True {
+                                rgb(SURFACE)
+                            } else {
+                                Color::Reset
+                            };
+                            assert_eq!(b[(x, y)].bg, want, "{ctx} ({x},{y})");
+                        }
+                    }
+                    if depth == ColorDepth::True {
+                        // The commit (or the task) is read at the text standard of decision 0017.
+                        let needle = if start { "Migrate" } else { SHA };
+                        let cy =
+                            r.y + body.lines().position(|l| l.contains(needle)).unwrap() as u16;
+                        let cx = col(&row_text(&b, cy), needle).unwrap();
+                        let c = &b[(cx, cy)];
+                        let (Color::Rgb(a, g, h), Color::Rgb(i, j, k)) = (c.fg, c.bg) else {
+                            panic!("{ctx}: not truecolor")
+                        };
+                        assert!(contrast((a, g, h), (i, j, k)) >= 6.2, "{ctx}");
+                    }
+                    std::fs::remove_dir_all(root).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_capability_matrix_keeps_one_hit_map_and_the_same_task_rows_for_home() {
+        // Below truecolor, colour never moves a click target or changes a row's words. The ASCII fallback has its own
+        // layout (no tall wordmark), so each glyph set is compared with itself.
+        for size in SIZES {
+            for log in [false, true] {
+                let s = fixed_state(size, log);
+                for glyphs in [Glyphs::Unicode, Glyphs::Ascii] {
+                    let base_theme = theme_of(ColorDepth::Ansi16, glyphs);
+                    let (base, base_hits) = render_home(&s, size, &base_theme);
+                    let inner = inner_of(size, &base_theme);
+                    // Truecolor has no frame, so its rows sit elsewhere; its targets are pinned by
+                    // `in_truecolor_every_row_hint_and_click_target_follows_the_larger_body`.
+                    for depth in [ColorDepth::Ansi16, ColorDepth::None] {
+                        let (b, hits) = render_home(&s, size, &theme_of(depth, glyphs));
+                        let ctx = format!("{depth:?} {glyphs:?} {size:?} log={log}");
+                        for y in 0..size.1 {
+                            for x in 0..size.0 {
+                                assert_eq!(hits.at(x, y), base_hits.at(x, y), "{ctx} ({x},{y})");
+                            }
+                        }
+                        for r in &s.home_view.reports {
+                            let Some(y) = (inner.y..inner.bottom()).find(|&y| {
+                                let t = row_text(&base, y);
+                                t.contains(&key(&r.task)) && !t.contains("Task:")
+                            }) else {
+                                continue;
+                            };
+                            let marker = |t: String| t.replace('▎', ">");
+                            assert_eq!(
+                                marker(row_text(&b, y)),
+                                marker(row_text(&base, y)),
+                                "{ctx}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The panel of Home for a window, before any frame or padding.
+    fn panel_of(size: (u16, u16), t: &Theme) -> Rect {
+        let big = size.1 >= super::super::layout::TALL_HEIGHT && t.glyphs == Glyphs::Unicode;
+        super::super::layout::compute(Rect::new(0, 0, size.0, size.1), big).panel
+    }
+
+    /// The cells of one row inside the panel (the rail beside it also says "Home").
+    fn panel_row(b: &Buffer, panel: Rect, y: u16) -> String {
+        (panel.x..panel.right())
+            .map(|x| b[(x, y)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn in_truecolor_home_has_no_outer_frame_and_below_truecolor_the_frame_stays() {
+        for size in SIZES {
+            for (depth, glyphs) in MATRIX {
+                let t = theme_of(depth, glyphs);
+                let panel = panel_of(size, &t);
+                let (b, hits) = render_home(&fixed_state(size, true), size, &t);
+                let ctx = format!("{depth:?} {glyphs:?} {size:?}");
+                let (left, right) = (panel.x, panel.right() - 1);
+                let (top, bottom) = (panel.y, panel.bottom() - 1);
+                let corners = [
+                    (left, top, ["╭", "+"]),
+                    (right, top, ["╮", "+"]),
+                    (left, bottom, ["╰", "+"]),
+                    (right, bottom, ["╯", "+"]),
+                ];
+                if depth == ColorDepth::True {
+                    // No frame: not a corner, not an edge, no title on the top row.
+                    for (x, y, glyphs) in corners {
+                        assert!(
+                            !glyphs.contains(&b[(x, y)].symbol()),
+                            "{ctx}: a corner at ({x},{y})"
+                        );
+                    }
+                    for y in top..=bottom {
+                        for x in [left, right] {
+                            assert_eq!(b[(x, y)].symbol(), " ", "{ctx}: an edge at ({x},{y})");
+                            assert_eq!(
+                                b[(x, y)].bg,
+                                rgb(SURFACE),
+                                "{ctx}: ({x},{y}) is a card edge"
+                            );
+                        }
+                    }
+                    assert!(
+                        !panel_row(&b, panel, top).contains("Home"),
+                        "{ctx}: the title"
+                    );
+                    // The rows the frame took are Home's now: the body is the panel less one
+                    // column of padding on each side.
+                    assert_eq!(
+                        inner_of(size, &t),
+                        Rect::new(panel.x + 1, panel.y, panel.width - 2, panel.height),
+                        "{ctx}"
+                    );
+                    // The first body row, where the frame's top row was, has content.
+                    let body = inner_of(size, &t);
+                    let first = row_text(&b, body.y);
+                    assert!(
+                        first.chars().skip(body.x as usize).any(|c| c != ' '),
+                        "{ctx}: the first body row is empty: {first}"
+                    );
+                    let _ = &hits;
+                } else {
+                    let (tl, tr, bl, br) = if glyphs == Glyphs::Ascii {
+                        ("+", "+", "+", "+")
+                    } else {
+                        ("╭", "╮", "╰", "╯")
+                    };
+                    let side = if glyphs == Glyphs::Ascii { "|" } else { "│" };
+                    assert_eq!(b[(left, top)].symbol(), tl, "{ctx}");
+                    assert_eq!(b[(right, top)].symbol(), tr, "{ctx}");
+                    assert_eq!(b[(left, bottom)].symbol(), bl, "{ctx}");
+                    assert_eq!(b[(right, bottom)].symbol(), br, "{ctx}");
+                    for y in top + 1..bottom {
+                        assert_eq!(b[(left, y)].symbol(), side, "{ctx}");
+                        assert_eq!(b[(right, y)].symbol(), side, "{ctx}");
+                    }
+                    assert!(
+                        panel_row(&b, panel, top).contains(" Home "),
+                        "{ctx}: the title"
+                    );
+                    assert_eq!(
+                        inner_of(size, &t),
+                        Rect::new(panel.x + 2, panel.y + 1, panel.width - 4, panel.height - 2),
+                        "{ctx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_truecolor_every_row_hint_and_click_target_follows_the_larger_body() {
+        // Without the frame the body is 2 columns and 2 rows larger. Every task row is one line and a
+        // click target along the whole body width, the task input and its button are targets, and
+        // the body ends at the panel (nothing is drawn outside it).
+        for size in SIZES {
+            for log in [false, true] {
+                let t = theme_of(ColorDepth::True, Glyphs::Unicode);
+                let s = fixed_state(size, log);
+                let (b, hits) = render_home(&s, size, &t);
+                let rows: Vec<String> = (0..size.1).map(|y| row_text(&b, y)).collect();
+                let body = inner_of(size, &t);
+                let list_right = list_right_of(size, body);
+                for (i, r) in s.home_view.reports.iter().enumerate() {
+                    let ys = list_rows_of(&rows, &r.task);
+                    assert!(ys.len() <= 1, "{size:?}: {} wraps", r.task);
+                    for y in ys {
+                        assert!(y as u16 >= body.y && (y as u16) < body.bottom());
+                        for x in body.x..list_right {
+                            assert_eq!(
+                                hits.at(x, y as u16),
+                                Some(Action::Select(i)),
+                                "{size:?} x={x}"
+                            );
+                        }
+                        for x in list_right..body.right() {
+                            assert_eq!(hits.at(x, y as u16), None, "{size:?} x={x}");
+                        }
+                    }
+                }
+                let input = (0..rows.len())
+                    .find(|&y| rows[y].contains("Task >"))
+                    .unwrap();
+                assert_eq!(
+                    input as u16,
+                    body.bottom() - 1,
+                    "{size:?}: the input is the last body row"
+                );
+                let button = col(&rows[input], "[ Submit ]").unwrap();
+                assert_eq!(hits.at(body.x, input as u16), Some(Action::FocusTask));
+                assert_eq!(hits.at(button, input as u16), Some(Action::SubmitTask));
+                // Nothing leaves the body: the padding columns and the rows around it carry no target.
+                for y in body.y..body.bottom() {
+                    assert_eq!(hits.at(body.x - 1, y), None, "{size:?} row {y}");
+                    assert_eq!(hits.at(body.right(), y), None, "{size:?} row {y}");
+                }
+                // The key hints on the last row still work.
+                let foot = &rows[size.1 as usize - 1];
+                let x = col(foot, "quit").unwrap();
+                assert!(hits.at(x, size.1 - 1).is_some(), "{size:?} quit");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hovered_row_keeps_the_contrast_of_every_text_cell() {
+        // Hover is a third background of text. Every drawn cell of a hovered Home row, selected or
+        // not, measures at least 5.7:1 (decision 0017's lowest role, red) against the fill it sits on.
+        let t = theme_of(ColorDepth::True, Glyphs::Unicode);
+        let hover = rgb_of(t.style(Role::Hover).bg);
+        let text = rgb_of(t.backdrop().fg);
+        for size in SIZES {
+            let s = fixed_state(size, false);
+            let inner = inner_of(size, &t);
+            let (plain, _) = render_home(&s, size, &t);
+            let mut checked = 0;
+            for task in [
+                "Approval of a risky merge",
+                "Failed the flaky check",
+                "Running the first build",
+                "Done the small fix",
+            ] {
+                // At 80x24 the list is short and some rows are scrolled out of view.
+                let Some(y) = (inner.y..inner.bottom()).find(|&y| {
+                    let r = row_text(&plain, y);
+                    r.contains(&key(task)) && !r.contains("Task:")
+                }) else {
+                    assert!(size.1 < 30, "{size:?}: {task} is missing");
+                    continue;
+                };
+                checked += 1;
+                let mut s = fixed_state(size, false);
+                s.hover = Some((inner.x + 5, y));
+                let (b, hits) = render_home(&s, size, &t);
+                let Some(Action::Select(_)) = hits.at(inner.x + 5, y) else {
+                    panic!("{size:?} {task}: the row is not a target");
+                };
+                let mut measured = 0;
+                for x in inner.x..list_right_of(size, inner) {
+                    let c = &b[(x, y)];
+                    assert_eq!(
+                        rgb_of(Some(c.bg)),
+                        hover,
+                        "{size:?} {task} x={x}: not hovered"
+                    );
+                    if c.symbol() != " " {
+                        let fg = if c.fg == Color::Reset {
+                            text
+                        } else {
+                            rgb_of(Some(c.fg))
+                        };
+                        let ratio = contrast(fg, hover);
+                        assert!(
+                            ratio >= 5.7,
+                            "{size:?} {task} x={x} {:?}: {ratio:.2}:1",
+                            c.symbol()
+                        );
+                        measured += 1;
+                    }
+                }
+                assert!(measured > 5, "{size:?} {task}: no text measured");
+            }
+            assert!(checked >= 2, "{size:?}: only {checked} rows were hovered");
+        }
+    }
+
+    fn rgb_of(c: Option<Color>) -> (u8, u8, u8) {
+        match c {
+            Some(Color::Rgb(r, g, b)) => (r, g, b),
+            other => panic!("not an RGB colour: {other:?}"),
         }
     }
 }
