@@ -584,6 +584,12 @@ fn home_attach_allowed(cfg: &igris_core::config::Config, name: &str) -> Result<(
             "Home uses `herdr` from PATH only and this task uses a custom Herdr binary; open Herdr yourself and look for {name}."
         ));
     }
+    // Herdr 0.9.5: "direct terminal attach is not supported on Windows yet".
+    if cfg!(windows) {
+        return Err(format!(
+            "Herdr cannot attach to an agent on Windows yet; open Herdr (`herdr`) and look for {name}."
+        ));
+    }
     Ok(())
 }
 
@@ -989,6 +995,16 @@ mod tests {
         assert!(notice.contains("custom Herdr binary"), "{notice}");
         assert!(notice.contains("ib-123"), "{notice}");
         assert!(!notice.contains("trust"), "{notice}");
+    }
+
+    /// Herdr 0.9.5 on Windows: "direct terminal attach is not supported on Windows yet".
+    #[cfg(windows)]
+    #[test]
+    fn home_says_herdr_cannot_attach_on_windows() {
+        let notice = super::home_attach_allowed(&igris_core::config::Config::default(), "ib-123")
+            .unwrap_err();
+        assert!(notice.contains("Windows"), "{notice}");
+        assert!(notice.contains("ib-123"), "{notice}");
     }
 
     #[test]
