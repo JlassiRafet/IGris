@@ -10,6 +10,15 @@ use ratatui::{
 };
 use std::path::{Component, Path, PathBuf};
 
+/// From this window width the task list sits beside the detail; below it they stack. A starting
+/// value to validate (guide section 7.6), so it lives here and nowhere else.
+pub const WIDE_MIN_WIDTH: u16 = 160;
+/// The width of the list beside the detail. One column of air and a rule follow it, then one more
+/// column of air before the detail.
+const LIST_WIDTH: u16 = 40;
+/// The rows the list and detail keep above the live log when they sit side by side.
+const WIDE_MIN_TOP: u16 = 6;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HomeUi {
     pub(super) input: super::input::Input,
@@ -691,6 +700,9 @@ fn status_line(t: &Theme, home: Option<&Path>, report: &Report, width: usize) ->
     )
 }
 
+/// The room a task keeps in a list row before the file count and then the short ID give way.
+const MIN_TASK: usize = 20;
+
 /// One list row, never wider than `width` and never wrapped: the marker, the state word, the task
 /// (cut with an ellipsis when long), then the file count and the short ID, muted. When the row is
 /// narrow the ID goes first, then the file count, so the task keeps its room.
@@ -710,10 +722,10 @@ fn list_row(
     let plural = if files == 1 { "" } else { "s" };
     let lead = 2 + state_width + 2;
     let mut right = format!("{files} file{plural}  {}", short_id(id));
-    if width.saturating_sub(lead + right.width() + 2) < 12 {
+    if width.saturating_sub(lead + right.width() + 2) < MIN_TASK {
         right = format!("{files} file{plural}");
     }
-    if width.saturating_sub(lead + right.width() + 2) < 12 {
+    if width.saturating_sub(lead + right.width() + 2) < MIN_TASK {
         right.clear();
     }
     let gap = if right.is_empty() { 0 } else { 2 };
@@ -1206,6 +1218,10 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         );
         return;
     }
+    if f.area().width >= WIDE_MIN_WIDTH {
+        draw_wide(f, area, ui, t, hits, clickable);
+        return;
+    }
     // Reserve half the panel for details even at the minimum terminal size.
     let reserved_log = if ui.log.is_some() { 4 } else { 0 };
     let list_height = area
@@ -1240,41 +1256,117 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
             .max(4)
             .min(area.height.saturating_sub(list_height));
         let log_area = Rect::new(area.x, area.bottom() - height, area.width, height);
-        let mut lines = vec![if log.omitted
-            || log.lines.len() + usize::from(log.message.is_some())
-                > height.saturating_sub(1) as usize
-        {
-            "Live log (older events omitted)".to_owned()
-        } else {
-            "Live log".to_owned()
-        }];
-        let available = height.saturating_sub(1) as usize;
-        let mut entries: Vec<String> = log.lines.iter().cloned().collect();
-        if let Some(message) = &log.message {
-            entries.push(message.clone());
-        }
-        lines.extend(
-            entries
-                .into_iter()
-                .rev()
-                .take(available)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev(),
-        );
-        f.render_widget(Paragraph::new(lines.join("\n")), log_area);
+        draw_log(f, log_area, log);
         area.height -= height;
     }
+    draw_list(
+        f,
+        Rect::new(area.x, area.y, area.width, list_height),
+        ui,
+        t,
+        hits,
+        clickable,
+    );
+    let detail_y = area.y + list_height + 1;
+    let detail = Rect::new(
+        area.x,
+        detail_y,
+        area.width,
+        area.bottom().saturating_sub(detail_y),
+    );
+    draw_detail(f, detail, ui, t);
+}
+
+/// Beside each other: the list in a column of `LIST_WIDTH`, a rule, then the detail; the live log
+/// and the task input run the whole width below them. The same pieces as the stacked layout, in
+/// other rectangles.
+fn draw_wide(
+    f: &mut Frame,
+    area: Rect,
+    ui: &HomeUi,
+    t: &Theme,
+    hits: &mut HitMap,
+    clickable: bool,
+) {
+    // The top keeps at least `WIDE_MIN_TOP` rows; the log takes a third, between 4 and 10.
+    let room = area.height.saturating_sub(WIDE_MIN_TOP);
+    let log_height = match &ui.log {
+        Some(_) if room >= 2 => (area.height / 3).clamp(4, 10).min(room),
+        _ => 0,
+    };
+    let top = Rect::new(area.x, area.y, area.width, area.height - log_height);
+    let list = Rect::new(top.x, top.y, LIST_WIDTH.min(top.width), top.height);
+    draw_list(f, list, ui, t, hits, clickable);
+    let rule = if t.glyphs == super::theme::Glyphs::Ascii {
+        "|"
+    } else {
+        "\u{2502}"
+    };
+    let rule_x = top.x + LIST_WIDTH + 1;
+    if rule_x < top.right() {
+        f.render_widget(
+            Paragraph::new(vec![rule; top.height as usize].join("\n")).style(t.style(Role::Border)),
+            Rect::new(rule_x, top.y, 1, top.height),
+        );
+    }
+    let detail_x = (rule_x + 2).min(top.right());
+    let detail = Rect::new(detail_x, top.y, top.right() - detail_x, top.height);
+    draw_detail(f, detail, ui, t);
+    if let Some(log) = ui.log.as_ref().filter(|_| log_height > 0) {
+        draw_log(
+            f,
+            Rect::new(area.x, top.bottom(), area.width, log_height),
+            log,
+        );
+    }
+}
+
+/// The live log of the selected task, newest lines last, cut to `log_area`.
+fn draw_log(f: &mut Frame, log_area: Rect, log: &LogView) {
+    let height = log_area.height;
+    let mut lines = vec![if log.omitted
+        || log.lines.len() + usize::from(log.message.is_some()) > height.saturating_sub(1) as usize
+    {
+        "Live log (older events omitted)".to_owned()
+    } else {
+        "Live log".to_owned()
+    }];
+    let available = height.saturating_sub(1) as usize;
+    let mut entries: Vec<String> = log.lines.iter().cloned().collect();
+    if let Some(message) = &log.message {
+        entries.push(message.clone());
+    }
+    lines.extend(
+        entries
+            .into_iter()
+            .rev()
+            .take(available)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev(),
+    );
+    f.render_widget(Paragraph::new(lines.join("\n")), log_area);
+}
+
+/// The task rows of `area`, grouped under their headers, scrolled so the selection shows.
+fn draw_list(
+    f: &mut Frame,
+    area: Rect,
+    ui: &HomeUi,
+    t: &Theme,
+    hits: &mut HitMap,
+    clickable: bool,
+) {
     let items = list_items(ui.home.as_deref(), &ui.reports);
     let at = items
         .iter()
         .position(|item| matches!(item, Item::Task(i) if *i == ui.selected))
         .unwrap_or(0);
-    let offset = (at + 1).saturating_sub(list_height as usize);
+    let offset = (at + 1).saturating_sub(area.height as usize);
     let shown: Vec<&Item> = items
         .iter()
         .skip(offset)
-        .take(list_height as usize)
+        .take(area.height as usize)
         .collect();
     let state_width = shown
         .iter()
@@ -1326,14 +1418,12 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
             }
         }
     }
+}
+
+/// The detail of the selected task in `detail`: heading, next action, reason, or the approval's
+/// evidence.
+fn draw_detail(f: &mut Frame, detail: Rect, ui: &HomeUi, t: &Theme) {
     let report = &ui.reports[ui.selected];
-    let detail_y = area.y + list_height + 1;
-    let detail = Rect::new(
-        area.x,
-        detail_y,
-        area.width,
-        area.bottom().saturating_sub(detail_y),
-    );
     let mut detail = detail;
     if report.status == Status::Running
         && !report.never_started()
@@ -2483,7 +2573,7 @@ mod tests {
 
     #[test]
     fn list_rows_lead_with_the_state_and_the_task_and_end_with_the_files_and_a_short_id() {
-        for size in [(80, 24), (100, 30), (159, 45), (160, 45)] {
+        for size in [(80, 24), (100, 30), (159, 45)] {
             let s = rows_state(size);
             let (b, _) = render_home(&s, size, &Theme::detect(&Env::default()));
             let rows: Vec<String> = (0..size.1).map(|y| row_text(&b, y)).collect();
@@ -2580,7 +2670,7 @@ mod tests {
 
     #[test]
     fn every_list_row_is_one_line_and_clickable_along_its_whole_width() {
-        for width in [80u16, 100, 159, 160] {
+        for width in [80u16, 100, 159] {
             let size = (width, 45);
             let s = rows_state(size);
             let (b, hits) = render_home(&s, size, &Theme::detect(&Env::default()));
@@ -3392,7 +3482,7 @@ mod tests {
     #[test]
     fn the_approval_screen_shows_reason_commit_and_risky_paths_before_asking() {
         use super::super::state::{Effect, Overlay, update};
-        for size in [(80, 24), (100, 30), (120, 50)] {
+        for size in [(80, 24), (100, 30), (120, 50), (160, 45), (200, 50)] {
             let (mut s, root) = approval_home("approval-screen", size, |_| {});
             // The list's own detail already says what is being approved.
             let list = screen(&s);
@@ -3940,10 +4030,407 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A fixed state with the three groups, the running task selected and its live log open.
+    /// No folder is read, so the same call gives the same screen on every machine.
+    fn fixed_state(size: (u16, u16), log: bool) -> State {
+        let mut s = State::new(size);
+        s.screen = super::super::state::Screen::Home;
+        let mut list = Vec::new();
+        for (task, status, n) in [
+            ("Approval of a risky merge", Status::NeedsApproval, 1),
+            ("Failed the flaky check", Status::Failed, 2),
+            ("Running the first build", Status::Running, 3),
+            ("Done the small fix", Status::Done, 4),
+            ("Merged the docs change", Status::Merged, 5),
+        ] {
+            let mut r = fixture(&real_id(n), Path::new("."));
+            r.task = task.into();
+            r.status = status;
+            r.workspace = "w".into();
+            if status == Status::NeedsApproval {
+                r.head_sha = Some(SHA.into());
+            }
+            list.push(r);
+        }
+        s.home_view.reports = list;
+        s.home_view.selected = 2;
+        if log {
+            s.home_view.log = Some(LogView {
+                id: real_id(3),
+                report: Some(s.home_view.reports[2].clone()),
+                lines: ["build started", "edited 2 files", "checks running"]
+                    .map(String::from)
+                    .into(),
+                ..Default::default()
+            });
+        }
+        s
+    }
+
+    /// The panel's inner area for a window, from the layout and not from the hits.
+    fn inner_of(size: (u16, u16), t: &Theme) -> Rect {
+        let big = size.1 >= super::super::layout::TALL_HEIGHT
+            && t.glyphs == super::super::theme::Glyphs::Unicode;
+        let panel = super::super::layout::compute(Rect::new(0, 0, size.0, size.1), big).panel;
+        super::super::widgets::panel(t, "", false).inner(panel)
+    }
+
+    /// The column of `needle` in a row, counted in cells.
+    fn col(row: &str, needle: &str) -> Option<u16> {
+        row.find(needle).map(|i| row[..i].chars().count() as u16)
+    }
+
+    /// What a list row always shows of a task, even in the narrow list beside the detail.
+    fn key(task: &str) -> String {
+        task.chars().take(14).collect()
+    }
+
+    /// The column of the rule between the list and the detail.
+    fn rule_col(inner: Rect) -> u16 {
+        inner.x + LIST_WIDTH + 1
+    }
+
+    /// The screen rows that show a task in the list (not the detail's heading).
+    fn list_rows_of(rows: &[String], task: &str) -> Vec<usize> {
+        (0..rows.len())
+            .filter(|&y| rows[y].contains(&key(task)) && !rows[y].contains("Task:"))
+            .collect()
+    }
+
+    const SIZES: [(u16, u16); 5] = [(80, 24), (100, 30), (159, 45), (160, 45), (200, 50)];
+
+    /// One column below the wide width the list is above the detail, as it always was: the detail
+    /// starts on a row below the list's header and shares no row with it.
+    #[test]
+    fn below_the_wide_width_the_list_is_above_the_detail() {
+        let t = Theme::detect(&Env::default());
+        assert_eq!(WIDE_MIN_WIDTH, 160, "the sizes below sit just under it");
+        for size in [(159, 45), (159, 30)] {
+            let (b, _) = render_home(&fixed_state(size, size.1 > 40), size, &t);
+            let rows: Vec<String> = (0..size.1).map(|y| row_text(&b, y)).collect();
+            let header = rows
+                .iter()
+                .position(|r| r.contains("Needs you ("))
+                .expect("list header");
+            let detail = rows
+                .iter()
+                .position(|r| r.contains("Status:"))
+                .expect("detail");
+            assert!(
+                detail > header,
+                "{size:?}: the detail is not below the list:\n{}",
+                rows.join("\n")
+            );
+            assert!(
+                !rows[header].contains("Status:") && !rows[detail].contains("Needs you ("),
+                "{size:?}: list and detail share a row"
+            );
+        }
+    }
+
+    #[test]
+    fn at_the_wide_width_the_list_is_beside_the_detail_and_the_log_and_input_span_the_bottom() {
+        let t = Theme::detect(&Env::default());
+        for size in [(160, 45), (200, 50)] {
+            let (b, _) = render_home(&fixed_state(size, true), size, &t);
+            let rows: Vec<String> = (0..size.1).map(|y| row_text(&b, y)).collect();
+            let text = rows.join("\n");
+            let inner = inner_of(size, &t);
+            let find = |needle: &str| {
+                let hits: Vec<usize> = (0..rows.len())
+                    .filter(|&y| rows[y].contains(needle))
+                    .collect();
+                assert_eq!(hits.len(), 1, "{size:?} {needle}:\n{text}");
+                hits[0]
+            };
+            let sep = rule_col(inner);
+            let (header, task, log, input) = (
+                find("Needs you ("),
+                find("Task: Running the first build"),
+                find("Live log"),
+                find("Task >"),
+            );
+            // The list and the detail start on the same row, the list left of the detail.
+            assert_eq!((header as u16, task as u16), (inner.y, inner.y), "{text}");
+            assert_eq!(col(&rows[header], "Needs you ("), Some(inner.x), "{text}");
+            assert!(col(&rows[task], "Task:").unwrap() > sep, "{text}");
+            assert!(rows[header].contains("Needs you (2)"), "{text}");
+            // Every task is in the left column, above the log.
+            for name in [
+                "Approval of a",
+                "Failed the fl",
+                "> Running",
+                "Done the sma",
+                "Merged the d",
+            ] {
+                let y = find(name);
+                assert!(col(&rows[y], name).unwrap() < sep, "{name} at {y}:\n{text}");
+                assert!(y < log, "{name} is above the log:\n{text}");
+            }
+            // A row leads with the state, then the task (cut with an ellipsis here), then goes
+            // on no further than the list.
+            let row = &rows[find("Approval of a")];
+            assert!(
+                matches!((col(row, "Needs approval"), col(row, "Approval of"), col(row, "\u{2026}")),
+                    (Some(a), Some(b), Some(c)) if a < b && b < c && c < sep),
+                "{row}"
+            );
+            // The full ID is in the detail only.
+            assert_eq!(text.matches(&real_id(3)).count(), 1, "{text}");
+            // A rule between the two, as tall as both; colour is not what separates them.
+            let rule = if t.glyphs == super::super::theme::Glyphs::Ascii {
+                "|"
+            } else {
+                "│"
+            };
+            for y in inner.y..log as u16 {
+                assert_eq!(b[(sep, y)].symbol(), rule, "{size:?} row {y}:\n{text}");
+            }
+            // The log and the input run the whole width, below both.
+            assert_eq!(col(&rows[log], "Live log"), Some(inner.x), "{text}");
+            assert!(task < log && log < input, "{text}");
+            assert_eq!(input as u16, inner.bottom() - 1, "{text}");
+            assert!(rows[log + 1].contains("build started"), "{text}");
+            assert!(rows[input].contains("[ Submit ]"), "{text}");
+            // The detail is the one the stacked layout shows.
+            assert!(rows[task + 1].contains("Status: Running  ID: "), "{text}");
+            assert!(rows[task + 2].contains("Next: try again"), "{text}");
+            assert!(rows[task + 3].contains("Reason: bad reason"), "{text}");
+        }
+    }
+
+    /// The lines of a task's detail, each cut to the columns `from..to` of its row.
+    fn detail_lines(b: &Buffer, from: u16, to: u16) -> Vec<String> {
+        let labels = [
+            "Task: ",
+            "Status: ",
+            "Next: ",
+            "Reason: ",
+            "Commit: ",
+            "Risky paths: ",
+        ];
+        (0..b.area.height)
+            .filter_map(|y| {
+                let cells: String = (from..to).map(|x| b[(x, y)].symbol()).collect();
+                let line = cells.trim().to_owned();
+                labels.iter().any(|l| line.starts_with(l)).then_some(line)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_detail_says_the_same_beside_the_list_as_under_it() {
+        let t = Theme::detect(&Env::default());
+        for n in 0..5 {
+            let mut lines = Vec::new();
+            for size in [(159, 45), (160, 45)] {
+                let mut s = fixed_state(size, false);
+                s.home_view.selected = n;
+                let (b, _) = render_home(&s, size, &t);
+                let inner = inner_of(size, &t);
+                let from = if size.0 >= WIDE_MIN_WIDTH {
+                    rule_col(inner) + 1
+                } else {
+                    inner.x
+                };
+                lines.push(detail_lines(&b, from, inner.right()));
+            }
+            assert!(lines[0].len() >= 4, "task {n}: {:?}", lines[0]);
+            assert_eq!(lines[0], lines[1], "task {n}");
+        }
+    }
+
+    #[test]
+    fn every_size_keeps_rows_on_one_line_inside_the_panel_and_every_row_and_hint_clickable() {
+        let t = Theme::detect(&Env::default());
+        for size in SIZES {
+            for log in [false, true] {
+                let (b, hits) = render_home(&fixed_state(size, log), size, &t);
+                let s = fixed_state(size, log);
+                let rows: Vec<String> = (0..size.1).map(|y| row_text(&b, y)).collect();
+                let text = rows.join("\n");
+                let inner = inner_of(size, &t);
+                let wide = size.0 >= WIDE_MIN_WIDTH;
+                let list_right = if wide {
+                    inner.x + LIST_WIDTH
+                } else {
+                    inner.right()
+                };
+                // The task rows: one line each, every column of the list a click target.
+                for (i, r) in s.home_view.reports.iter().enumerate() {
+                    let ys = list_rows_of(&rows, &r.task);
+                    assert!(ys.len() <= 1, "{size:?}: {} wraps:\n{text}", r.task);
+                    if size.1 >= 30 && (wide || !log) {
+                        assert_eq!(ys.len(), 1, "{size:?} log={log}: {} shows:\n{text}", r.task);
+                    }
+                    for y in ys {
+                        for x in inner.x..list_right {
+                            assert_eq!(
+                                hits.at(x, y as u16),
+                                Some(Action::Select(i)),
+                                "{size:?} log={log} {} x={x}",
+                                r.task
+                            );
+                        }
+                        // Nothing right of the list selects a task.
+                        for x in list_right..inner.right() {
+                            assert_eq!(hits.at(x, y as u16), None, "{size:?} {} x={x}", r.task);
+                        }
+                    }
+                }
+                // The headers are not targets.
+                for y in (0..rows.len()).filter(|&y| rows[y].contains("Needs you (")) {
+                    assert_eq!(hits.at(inner.x + 2, y as u16), None, "{size:?}");
+                }
+                // The task input and its button.
+                let input = (0..rows.len())
+                    .find(|&y| rows[y].contains("Task >"))
+                    .unwrap();
+                let button = col(&rows[input], "[ Submit ]").unwrap();
+                for x in inner.x..button {
+                    assert_eq!(
+                        hits.at(x, input as u16),
+                        Some(Action::FocusTask),
+                        "{size:?}"
+                    );
+                }
+                for x in button..button + 10 {
+                    assert_eq!(
+                        hits.at(x, input as u16),
+                        Some(Action::SubmitTask),
+                        "{size:?}"
+                    );
+                }
+                // Each key hint on the last row, along its whole width. A hint that does not
+                // fit is left out, so "help" may be missing at 80 columns.
+                let foot = &rows[size.1 as usize - 1];
+                for hint in [
+                    "o open agent",
+                    "previous task",
+                    "next task",
+                    "quit",
+                    "Home",
+                    "help",
+                ] {
+                    let Some(x) = col(foot, hint) else {
+                        assert!(hint == "help" && size.0 < 100, "{size:?}: {hint}: {foot}");
+                        continue;
+                    };
+                    for x in x..x + hint.chars().count() as u16 {
+                        assert!(hits.at(x, size.1 - 1).is_some(), "{size:?} {hint} x={x}");
+                    }
+                }
+                // Nothing is drawn over the panel's frame.
+                for y in inner.y..inner.bottom() {
+                    assert_eq!(b[(inner.right() + 1, y)].symbol(), "│", "{size:?} row {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_list_keeps_its_selection_beside_the_detail() {
+        let t = Theme::detect(&Env::default());
+        for size in [(160, 30), (200, 50)] {
+            let mut s = fixed_state(size, false);
+            for n in 10..50 {
+                let mut r = fixture(&real_id(n), Path::new("."));
+                r.task = format!("n{n} old task");
+                r.status = Status::Done;
+                s.home_view.reports.push(r);
+            }
+            s.home_view.update(Action::End);
+            let (b, _) = render_home(&s, size, &t);
+            let rows: Vec<String> = (0..size.1).map(|y| row_text(&b, y)).collect();
+            let text = rows.join("\n");
+            let ys = list_rows_of(&rows, "n49 old task");
+            assert!(
+                matches!(ys.as_slice(), [y] if rows[*y].contains("> ")),
+                "{size:?}:\n{text}"
+            );
+            assert!(text.contains("Task: n49 old task"), "{size:?}:\n{text}");
+            // Scrolled down, the list still shows every row on one line.
+            let shown = (0..rows.len())
+                .filter(|&y| rows[y].contains(" old task"))
+                .count();
+            assert!(shown > 5, "{size:?}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_very_long_task_and_path_wrap_nothing_and_overflow_nothing() {
+        let t = Theme::detect(&Env::default());
+        let path = "/home/someone/projects/a-very-long-project-name/src/deeply/nested/".repeat(6);
+        for size in [(160, 45), (200, 50)] {
+            // The running task has a heading of one row. A task that waits for approval shows
+            // its whole text on purpose, so it may take rows; it still stays in its column.
+            for selected in [2, 0] {
+                let mut s = fixed_state(size, selected == 2);
+                let long = format!("Rename every handler in {path}file.rs ").repeat(3);
+                for r in &mut s.home_view.reports {
+                    r.task = long.clone();
+                    r.reason = format!("see {path}file.rs");
+                    r.risky_paths = vec![format!("{path}secrets.rs")];
+                }
+                s.home_view.selected = selected;
+                let (b, _) = render_home(&s, size, &t);
+                let rows: Vec<String> = (0..size.1).map(|y| row_text(&b, y)).collect();
+                let text = rows.join("\n");
+                let inner = inner_of(size, &t);
+                let sep = rule_col(inner);
+                let list_rows = rows
+                    .iter()
+                    .filter(|r| {
+                        let list: String = r
+                            .chars()
+                            .skip(inner.x as usize)
+                            .take(LIST_WIDTH as usize)
+                            .collect();
+                        list.contains("Rename every")
+                    })
+                    .count();
+                assert_eq!(list_rows, 5, "{size:?} one row for each task:\n{text}");
+                if selected == 2 {
+                    let heading = rows.iter().filter(|r| r.contains("Task: ")).count();
+                    assert_eq!(heading, 1, "{size:?}:\n{text}");
+                    for r in rows.iter().filter(|r| r.contains("Rename every")) {
+                        assert!(r.contains('\u{2026}'), "{size:?}: {r}");
+                    }
+                }
+                // Nothing crosses the rule, the frame or the footer.
+                let input = (0..size.1)
+                    .find(|&y| row_text(&b, y).contains("Task >"))
+                    .unwrap();
+                let list_end = (inner.y..input)
+                    .find(|&y| row_text(&b, y).contains("Live log"))
+                    .unwrap_or(input);
+                for y in inner.y..list_end {
+                    assert_eq!(b[(sep, y)].symbol(), "│", "{size:?} row {y}:\n{text}");
+                    assert_eq!(b[(sep - 1, y)].symbol(), " ", "{size:?} row {y}:\n{text}");
+                }
+                for y in inner.y..inner.bottom() {
+                    assert_eq!(b[(inner.right() + 1, y)].symbol(), "│", "{size:?} row {y}");
+                }
+                assert!(rows[size.1 as usize - 1].contains("quit"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_wide_screen_does_not_panic_in_a_short_window() {
+        let t = Theme::detect(&Env::default());
+        for size in [(160, 24), (200, 24), (160, 12), (300, 40)] {
+            for log in [false, true] {
+                let (b, _) = render_home(&fixed_state(size, log), size, &t);
+                assert!(row_text(&b, size.1 - 1).contains("quit") || size.1 < 24);
+            }
+        }
+    }
+
     #[test]
     fn grouped_home_is_usable_and_clickable_at_every_size() {
         let t = Theme::detect(&Env::default());
-        for (size, log) in [(80, 24), (100, 30), (159, 45), (160, 45)]
+        for (size, log) in [(80, 24), (100, 30), (159, 45)]
             .into_iter()
             .flat_map(|size| [(size, false), (size, true)])
         {
