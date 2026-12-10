@@ -1689,38 +1689,6 @@ fn a_second_submission_returns_the_recorded_outcome_and_merges_nothing_again() {
 }
 
 #[test]
-fn a_merge_that_did_not_finish_is_not_repeated_and_a_person_is_told_to_look() {
-    let e = env();
-    let (id, head) = waiting_task(&e);
-    let base_tip = git(&e.repo, &["rev-parse", "refs/heads/main"])
-        .trim()
-        .to_string();
-    // What a crash after the claim leaves: an approval and a claim, no outcome.
-    edit_report(&e, &id, |r| {
-        r["approvals"] = json!([
-            {"entry": "approval", "id": "land-1", "kind": "land", "task": id, "repo": "x",
-             "ref": "refs/heads/main", "base": base_tip, "commit": head, "subject": "x",
-             "method": "flag", "binding": "checked", "issued_at": 1, "expires_at": 3601},
-            {"entry": "transition", "approval": "land-1", "phase": "claimed", "at": 2,
-             "intent": {"target_ref": "refs/heads/main", "expected_old_tip": base_tip, "intended_new_tip": head}}
-        ]);
-    });
-    let o = e.igris(&["merge", &id, "--approved"]);
-    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
-    let err = json_of(&o)["error"].as_str().unwrap().to_string();
-    assert!(
-        err.contains("did not finish") && err.contains("git log"),
-        "{err}"
-    );
-    assert!(!e.repo.join("a.txt").exists(), "nothing merged on a guess");
-    assert_eq!(
-        report_of(&e, &id)["approvals"].as_array().unwrap().len(),
-        2,
-        "nothing was added"
-    );
-}
-
-#[test]
 fn a_merge_that_fails_records_the_failure_and_the_next_yes_is_a_new_approval() {
     let e = env();
     let (id, head) = waiting_task(&e);
@@ -1773,34 +1741,6 @@ fn a_report_that_has_records_but_not_ones_igris_could_have_written_is_refused() 
         json_of(&o)
     );
     assert!(!e.repo.join("a.txt").exists());
-}
-
-#[test]
-fn an_unfinished_merge_is_reported_even_after_the_task_branch_was_cleaned_up() {
-    let e = env();
-    let (id, head) = waiting_task(&e);
-    let base_tip = git(&e.repo, &["rev-parse", "refs/heads/main"])
-        .trim()
-        .to_string();
-    // Crashed after the ref moved and after the cleanup deleted the branch, before the outcome.
-    git(&e.repo, &["merge", "--ff-only", &head]);
-    git(&e.repo, &["branch", "-D", &format!("igris/{id}")]);
-    edit_report(&e, &id, |r| {
-        r["approvals"] = json!([
-            {"entry": "approval", "id": "land-1", "kind": "land", "task": id, "repo": "x",
-             "ref": "refs/heads/main", "base": base_tip, "commit": head, "subject": "x",
-             "method": "flag", "binding": "checked", "issued_at": 1, "expires_at": 3601},
-            {"entry": "transition", "approval": "land-1", "phase": "claimed", "at": 2,
-             "intent": {"target_ref": "refs/heads/main", "expected_old_tip": base_tip, "intended_new_tip": head}}
-        ]);
-    });
-    let o = e.igris(&["merge", &id, "--approved"]);
-    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
-    let err = json_of(&o)["error"].as_str().unwrap().to_string();
-    assert!(
-        err.contains("did not finish") && err.contains("git log"),
-        "{err}"
-    );
 }
 
 #[test]
@@ -1917,4 +1857,211 @@ fn a_report_from_before_the_base_was_recorded_still_merges() {
     );
     let o = e.igris(&["merge", &id]);
     assert_eq!(o.status.code(), Some(0), "{} {}", json_of(&o), stderr(&o));
+}
+
+// ---- M2 slice 5: a claim with no outcome is reconciled, and never repeated on a guess ----
+
+/// What a crash after the claim leaves: an approval and a claim made at `at`, no outcome.
+fn crashed_claim(e: &Env, id: &str, head: &str, old_tip: &str, at: u64) {
+    edit_report(e, id, |r| {
+        r["approvals"] = json!([
+            {"entry": "approval", "id": "land-1", "kind": "land", "task": id, "repo": "x",
+             "ref": "refs/heads/main", "base": old_tip, "commit": head, "subject": "x",
+             "method": "flag", "binding": "checked", "issued_at": at.saturating_sub(1), "expires_at": at + 3599},
+            {"entry": "transition", "approval": "land-1", "phase": "claimed", "at": at,
+             "intent": {"target_ref": "refs/heads/main", "expected_old_tip": old_tip, "intended_new_tip": head}}
+        ]);
+    });
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+fn a_claim_whose_ref_never_moved_is_settled_as_failed_and_a_new_yes_merges() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    let old = git(&e.repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    crashed_claim(&e, &id, &head, &old, 2);
+    let o = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(o.status.code(), Some(0), "{} {}", json_of(&o), stderr(&o));
+    assert!(e.repo.join("a.txt").exists());
+    let recs = report_of(&e, &id)["approvals"].as_array().unwrap().clone();
+    assert_eq!(recs.len(), 6, "{recs:?}");
+    assert_eq!(recs[2]["phase"], "failed");
+    assert!(
+        recs[2]["note"].as_str().unwrap().contains("never moved"),
+        "{recs:?}"
+    );
+    assert_eq!(
+        (recs[3]["id"].as_str(), recs[5]["phase"].as_str()),
+        (Some("land-2"), Some("succeeded"))
+    );
+}
+
+#[test]
+fn a_claim_whose_ref_reached_the_intended_commit_is_settled_as_merged_and_not_repeated() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    let old = git(&e.repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    // Crashed after the ref moved and after the cleanup deleted the branch, before the outcome.
+    git(&e.repo, &["merge", "--ff-only", &head]);
+    git(&e.repo, &["branch", "-D", &format!("igris/{id}")]);
+    crashed_claim(&e, &id, &head, &old, 2);
+    let o = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(o.status.code(), Some(0), "{} {}", json_of(&o), stderr(&o));
+    let v = json_of(&o);
+    assert_eq!(
+        (
+            v["status"].as_str(),
+            v["already_merged"].as_bool(),
+            v["reconciled"].as_bool()
+        ),
+        (Some("merged"), Some(true), Some(true))
+    );
+    let r = report_of(&e, &id);
+    assert_eq!(r["status"], "merged");
+    let recs = r["approvals"].as_array().unwrap();
+    assert_eq!(recs.len(), 3, "no new approval: {recs:?}");
+    assert_eq!(recs[2]["phase"], "succeeded");
+    assert_eq!(git(&e.repo, &["rev-parse", "refs/heads/main"]).trim(), head);
+}
+
+#[test]
+fn a_claim_whose_ref_is_somewhere_else_is_unknown_and_stays_for_a_person() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    let old = git(&e.repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    // The base moved to something that is neither the old tip nor the task's commit.
+    fs::write(e.repo.join("other.txt"), "x").unwrap();
+    git(&e.repo, &["add", "."]);
+    git(&e.repo, &["commit", "-q", "-m", "an unrelated change"]);
+    crashed_claim(&e, &id, &head, &old, 2);
+    let o = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
+    let err = json_of(&o)["error"].as_str().unwrap().to_string();
+    assert!(
+        err.contains("did not finish") && err.contains("git log"),
+        "{err}"
+    );
+    assert!(!e.repo.join("a.txt").exists(), "nothing merged on a guess");
+    let recs = report_of(&e, &id)["approvals"].as_array().unwrap().clone();
+    assert_eq!(
+        (recs.len(), recs[2]["phase"].as_str()),
+        (3, Some("unknown")),
+        "{recs:?}"
+    );
+    // Asking again changes nothing.
+    let again = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert_eq!(report_of(&e, &id)["approvals"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn a_claim_made_minutes_ago_is_left_alone_it_may_still_be_running() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    let old = git(&e.repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    crashed_claim(&e, &id, &head, &old, unix_now() - 300);
+    let o = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
+    assert!(
+        json_of(&o)["error"]
+            .as_str()
+            .unwrap()
+            .contains("less than ten minutes"),
+        "{}",
+        json_of(&o)
+    );
+    assert_eq!(
+        report_of(&e, &id)["approvals"].as_array().unwrap().len(),
+        2,
+        "nothing was written"
+    );
+    assert!(!e.repo.join("a.txt").exists());
+}
+
+#[test]
+fn a_merge_the_reflog_shows_but_that_was_rewound_is_unknown_not_failed() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    let old = git(&e.repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    // The merge happened, then someone took the base back to where it was.
+    git(&e.repo, &["merge", "--ff-only", &head]);
+    git(&e.repo, &["reset", "-q", "--hard", &old]);
+    crashed_claim(&e, &id, &head, &old, 2);
+    let o = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
+    assert!(
+        !e.repo.join("a.txt").exists(),
+        "not merged again on a guess"
+    );
+    let recs = report_of(&e, &id)["approvals"].as_array().unwrap().clone();
+    assert_eq!(recs[2]["phase"], "unknown", "{recs:?}");
+    assert!(
+        recs[2]["note"].as_str().unwrap().contains("not there now"),
+        "{recs:?}"
+    );
+}
+
+#[test]
+fn without_a_reflog_nothing_can_be_proved_and_a_person_looks() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    let old = git(&e.repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    git(&e.repo, &["config", "core.logAllRefUpdates", "false"]);
+    fs::remove_dir_all(e.repo.join(".git/logs")).unwrap();
+    git(&e.repo, &["merge", "--ff-only", &head]);
+    crashed_claim(&e, &id, &head, &old, 2);
+    let o = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
+    let recs = report_of(&e, &id)["approvals"].as_array().unwrap().clone();
+    assert_eq!(recs[2]["phase"], "unknown", "{recs:?}");
+    assert!(
+        recs[2]["note"].as_str().unwrap().contains("not readable"),
+        "{recs:?}"
+    );
+}
+
+#[test]
+fn a_reconciled_merge_is_refused_for_another_expected_commit() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    let old = git(&e.repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    git(&e.repo, &["merge", "--ff-only", &head]);
+    crashed_claim(&e, &id, &head, &old, 2);
+    let other = "1".repeat(40);
+    let o = e.igris(&[
+        "merge",
+        &id,
+        "--approved",
+        &format!("--expect-commit={other}"),
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
+    assert!(
+        json_of(&o)["error"]
+            .as_str()
+            .unwrap()
+            .contains("expected commit"),
+        "{}",
+        json_of(&o)
+    );
 }

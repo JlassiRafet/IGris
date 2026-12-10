@@ -54,6 +54,150 @@ fn invalid(msg: impl Into<String>) -> OrchError {
     OrchError::Invalid(msg.into())
 }
 
+/// A claim younger than this may belong to a merge that is still running (a fast-forward takes
+/// seconds; ten minutes also covers a paused process and a clock that jumped a little).
+const CLAIM_SETTLE_AFTER: u64 = 600;
+
+enum Settled {
+    /// The ref moved from the recorded old tip to the intended tip. Carries the short sha.
+    Merged(String),
+    /// The ref is where it was and never reached the intended tip.
+    NotMerged,
+    /// Nothing can be said for sure: a person looks.
+    Stuck(String),
+}
+
+/// The values the ref has had, newest first, from its reflog; empty when there is none (a bare
+/// repository, `core.logAllRefUpdates=false`, or a reflog that expired).
+fn ref_history(repo: &Path, target_ref: &str) -> Vec<String> {
+    git::run(repo, &["reflog", "show", "--format=%H", target_ref])
+        .map(|t| {
+            t.lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Settle a claim whose process died, from where the ref is and what its reflog says, under the
+/// report's lock (so two runs cannot both settle it). Only the reflog can tell this merge from
+/// another change: a snapshot of the ref cannot. So:
+/// - the reflog shows the ref going from the recorded old tip to the intended one and it is there
+///   now: merged;
+/// - the ref is at the old tip and no reflog entry ever reached the intended one: never merged;
+/// - anything else (a ref somewhere else, a merge that was later rewound, no reflog to read) is
+///   `unknown`: nothing is retried and a person inspects.
+fn reconcile(home: &Path, seen: &Report, a: &Approval) -> Result<Settled, Box<dyn Error>> {
+    let id = a.id.clone();
+    let out = update_report(home, &seen.id, |r| {
+        let Some(a) = land_approvals(r).find(|x| x.id == id) else {
+            return Ok(Settled::Stuck(format!(
+                "approval {id} is gone from task {}",
+                r.id
+            )));
+        };
+        let msg = unfinished_message(r, a);
+        // Someone settled it between the read and the lock: that is the answer.
+        match approval::phase(&r.approvals, &id) {
+            Some(Phase::Succeeded) => {
+                return Ok(Settled::Merged(recorded_merge(r).unwrap_or_default()));
+            }
+            Some(Phase::Failed) => return Ok(Settled::NotMerged),
+            Some(Phase::Claimed | Phase::Unknown) => {}
+            _ => return Ok(Settled::Stuck(msg)),
+        }
+        let claim = r.approvals.iter().rev().find_map(|x| match x {
+            Record::Transition(t) if t.approval == id && t.phase == Phase::Claimed => {
+                Some(t.clone())
+            }
+            _ => None,
+        });
+        let Some(claim) = claim.filter(|c| c.intent.is_some()) else {
+            return Ok(Settled::Stuck(msg));
+        };
+        let intent = claim.intent.clone().expect("filtered");
+        if approval::effective_now(&r.approvals, now()) < claim.at + CLAIM_SETTLE_AFTER {
+            return Ok(Settled::Stuck(format!(
+                "a merge of task {} was claimed less than ten minutes ago and has no outcome yet: it may still be running. Wait, then run `igris merge {}` again",
+                r.id, r.id
+            )));
+        }
+        let Some(tip) = git::run(&r.repo, &["rev-parse", &intent.target_ref])
+            .map(|t| t.trim().to_string())
+            .ok()
+        else {
+            return Ok(Settled::Stuck(msg));
+        };
+        let history = ref_history(&r.repo, &intent.target_ref);
+        // History is newest first: an entry's old value is the one after it.
+        let moved = history
+            .windows(2)
+            .any(|w| w[0] == intent.intended_new_tip && w[1] == intent.expected_old_tip);
+        let ever_reached = history.contains(&intent.intended_new_tip);
+        let short = |s: &str| s[..s.len().min(8)].to_string();
+        let (phase, note, outcome) = if tip == intent.intended_new_tip && moved {
+            (
+                Phase::Succeeded,
+                short(&tip),
+                Settled::Merged(tip[..tip.len().min(7)].to_string()),
+            )
+        } else if tip == intent.expected_old_tip && !history.is_empty() && !ever_reached {
+            (
+                Phase::Failed,
+                "reconciled: the base never moved (its reflog never reached the intended commit), so the merge did not happen".to_string(),
+                Settled::NotMerged,
+            )
+        } else {
+            let why = format!(
+                "reconciled: {} is at {}; the recorded old tip was {} and the intended commit {}; its reflog {}: this cannot be told from another change",
+                intent.target_ref,
+                short(&tip),
+                short(&intent.expected_old_tip),
+                short(&intent.intended_new_tip),
+                if history.is_empty() {
+                    "is not readable"
+                } else if moved {
+                    "shows the merge, but the ref is not there now"
+                } else {
+                    "does not show it"
+                },
+            );
+            if approval::phase(&r.approvals, &id) == Some(Phase::Claimed) {
+                approval::append(
+                    &mut r.approvals,
+                    Record::Transition(Transition {
+                        approval: id.clone(),
+                        phase: Phase::Unknown,
+                        at: now(),
+                        intent: None,
+                        note: Some(why),
+                    }),
+                )
+                .map_err(|e| invalid(e.to_string()))?;
+            }
+            return Ok(Settled::Stuck(msg));
+        };
+        approval::append(
+            &mut r.approvals,
+            Record::Transition(Transition {
+                approval: id.clone(),
+                phase,
+                at: now(),
+                intent: None,
+                note: Some(note),
+            }),
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        if phase == Phase::Succeeded {
+            r.status = Status::Merged;
+            r.next.clear();
+        }
+        Ok(outcome)
+    })?;
+    Ok(out)
+}
+
 /// The Land approval of this task that was claimed and has no outcome, if any.
 fn unfinished(r: &Report) -> Option<&Approval> {
     land_approvals(r).find(|a| {
@@ -79,7 +223,7 @@ pub fn run(
     expect_commit: Option<&str>,
 ) -> Result<Value, Box<dyn Error>> {
     let approved = yes.approved;
-    let r = load_report(home, id)?;
+    let mut r = load_report(home, id)?;
     if approved {
         say!("--approved does not identify the approver. Review the task and diff before merging.");
     }
@@ -109,7 +253,31 @@ pub fn run(
     // A claim with no outcome comes first: whatever else changed since (the branch may already be
     // gone), a person looks at the repository before anything is tried again.
     if let Some(a) = unfinished(&r) {
-        return Err(unfinished_message(&r, a).into());
+        match reconcile(home, &r, a)? {
+            Settled::Merged(commit) => {
+                if let (Some(expected), Some(landed)) = (expect_commit, a.commit.as_deref())
+                    && expected != landed
+                {
+                    return Err(format!(
+                        "task {id} was merged at {}, not at the expected commit {}",
+                        &landed[..landed.len().min(8)],
+                        expected.chars().take(8).collect::<String>()
+                    )
+                    .into());
+                }
+                say!(
+                    "task {id} was merged by an earlier run that died before it wrote the outcome ({commit}); the outcome is recorded now"
+                );
+                return Ok(json!({
+                    "id": id, "status": "merged", "already_merged": true, "reconciled": true,
+                    "branch": r.branch, "base": r.base, "commit": commit,
+                    "cleanup": "not done: remove the task's worktree and branch yourself"
+                }));
+            }
+            // The base never moved: that claim is closed, and this run goes on with its own yes.
+            Settled::NotMerged => r = load_report(home, id)?,
+            Settled::Stuck(msg) => return Err(msg.into()),
+        }
     }
     // A task that finished but touches risky paths waits for the owner's yes, given with --approved.
     let waits = r.status == Status::NeedsApproval && r.head_sha.is_some();
