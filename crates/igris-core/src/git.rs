@@ -236,6 +236,22 @@ pub fn has_branch(dir: &Path, name: &str) -> bool {
     .is_ok()
 }
 
+/// A repository id that survives a rename of its folder: the first root commit of `base_ref` (the
+/// branch work lands on, so checking out another branch does not change it). `unknown` when git
+/// cannot say; it is a label for the history, not a secret or a proof of identity.
+pub fn repo_id(repo: &Path, base_ref: &str) -> String {
+    let roots = run(repo, &["rev-list", "--max-parents=0", base_ref]).unwrap_or_default();
+    let mut roots: Vec<&str> = roots
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    roots.sort_unstable();
+    roots
+        .first()
+        .map_or_else(|| "unknown".to_string(), |r| format!("root:{r}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

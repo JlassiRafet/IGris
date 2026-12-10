@@ -5,6 +5,7 @@
 //! prompts and checks for matching replies to stalled requests before retrying. A task is `Done`
 //! once the reviewer approves and the check command exits 0.
 
+use crate::approval::{self, Method};
 use crate::config::Config;
 use crate::decide::{self, Decision};
 use crate::herdr::{AgentState, Herdr, HerdrError};
@@ -556,6 +557,19 @@ pub(crate) fn task_path(home: &Path, id: &str) -> PathBuf {
 
 pub use crate::store::{save_report, update_report};
 
+/// What a start approval is bound to besides the task text: which agents, the check command and the
+/// risk policy the run starts under, as one string for `approval::start_subject`. The agents'
+/// arguments are left out on purpose: they can hold a secret, and a digest of a low-entropy secret
+/// can be guessed from the report.
+pub fn start_policy(cfg: &Config) -> String {
+    json!({
+        "agents": {"builder": cfg.agents.builder, "reviewer": cfg.agents.reviewer},
+        "checks": cfg.checks,
+        "policy": cfg.policy,
+    })
+    .to_string()
+}
+
 /// Whether an ID can safely identify a report.
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -725,6 +739,29 @@ impl Orchestrator<'_> {
         approved: bool,
         run_id: Option<&str>,
     ) -> Result<Report, OrchError> {
+        self.run_start(repo, task, approved.then_some(Method::Flag), run_id)
+    }
+
+    /// Start a task. `approval` is how the owner's yes to start was given (`None`: no yes was
+    /// given, and a risky task is held). The method is what was observed, not who the person is.
+    pub fn run_start(
+        &self,
+        repo: &Path,
+        task: &str,
+        approval: Option<Method>,
+        run_id: Option<&str>,
+    ) -> Result<Report, OrchError> {
+        // Only a yes a person gave starts a risky task: `none_required` and `legacy_unknown` are
+        // never a yes, and `signed` is for the remote design, which can verify one; nothing here can.
+        if matches!(
+            approval,
+            Some(Method::NoneRequired | Method::Signed | Method::LegacyUnknown)
+        ) {
+            return Err(OrchError::Invalid(
+                "a start can be approved by a flag or by Home's box only".into(),
+            ));
+        }
+        let approved = approval.is_some();
         if let Some(id) = run_id {
             if !valid_id(id) {
                 return Err(OrchError::Invalid("invalid run id".into()));
@@ -836,9 +873,79 @@ impl Orchestrator<'_> {
         r.worktree = wt.path;
         r.reason.clear();
         r.next.clear();
+        // The task starts now: record what was approved to start, and that it was used. A task that
+        // needed no yes says so instead of a made-up one. Not before the workspace exists: a setup
+        // that failed started nothing.
+        self.record_start(&mut r, repo, approval)?;
         self.save(&r)?;
         self.drive(&mut r)?;
         Ok(r)
+    }
+
+    fn record_start(
+        &self,
+        r: &mut Report,
+        repo: &Path,
+        approval: Option<Method>,
+    ) -> Result<(), OrchError> {
+        let method = approval.unwrap_or(Method::NoneRequired);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let facts = approval::Facts {
+            task: r.id.clone(),
+            repo: crate::git::repo_id(repo, &format!("refs/heads/{}", self.cfg.policy.base)),
+            target_ref: String::new(),
+            base: String::new(),
+            commit: String::new(),
+            subject: approval::start_subject(&r.task, &start_policy(self.cfg)),
+            review_approved: false,
+            checks_pass_for_commit: false,
+            task_live: true,
+        };
+        let id = "start-1".to_string();
+        let invalid = |e: String| OrchError::Invalid(e);
+        approval::append(
+            &mut r.approvals,
+            approval::Record::Approval(approval::Approval {
+                id: id.clone(),
+                kind: approval::Kind::Start,
+                task: facts.task.clone(),
+                repo: facts.repo.clone(),
+                target_ref: None,
+                base: None,
+                commit: None,
+                subject: facts.subject.clone(),
+                method,
+                binding: approval::Binding::Checked,
+                issued_at: now,
+                expires_at: now + approval::ttl(approval::Kind::Start, method),
+            }),
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        approval::claim(
+            &mut r.approvals,
+            &id,
+            approval::Kind::Start,
+            &facts,
+            now,
+            None,
+        )
+        .map_err(|e| match e {
+            approval::ClaimError::Refused(why) => invalid(format!("start approval: {why}")),
+            approval::ClaimError::Invalid(why) => invalid(why.to_string()),
+        })?;
+        approval::append(
+            &mut r.approvals,
+            approval::Record::Transition(approval::Transition {
+                approval: id,
+                phase: approval::Phase::Succeeded,
+                at: now,
+                intent: None,
+                note: Some("run started".into()),
+            }),
+        )
+        .map_err(|e| invalid(e.to_string()))
     }
 
     /// Continue a blocked or interrupted task from where it stopped.
