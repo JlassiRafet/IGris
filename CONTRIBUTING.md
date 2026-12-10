@@ -77,6 +77,22 @@ cargo deny check
 - Files IGris writes under `~/.igris` stay private to the user.
 - After a change to the terminal app, `cargo build && scripts/tui-e2e.sh` drives the real program in tmux. To refresh the README images, run `scripts/preview.py` (needs `tmux`, `chromium` and Pillow).
 
+## Reviewing a pull request from someone else (maintainers)
+
+Do not run a stranger's code on your machine as it is: tests, build scripts and proc macros all execute.
+
+```sh
+scripts/review-pr.sh <number>
+```
+
+It reads the diff first and runs nothing. A change to `Cargo.toml`, `Cargo.lock`, a `build.rs`, `.github/`, `deny.toml`, the toolchain file, the installers or `CONTRIBUTING.md` stops it (exit 3): read those lines, then run it again with `--allow-hold`. It then builds and tests the result of merging the PR into `main` inside bubblewrap (no network, read-only system, empty home), runs fmt, clippy, the tests three times (a test that passes only some of the time fails the review), `cargo deny`, and puts the base version of the changed source back to check that the new tests fail without the fix. It ends with the exact commit it tested; merge that commit only:
+
+```sh
+gh pr merge <number> --squash --match-head-commit <sha>
+```
+
+It cannot prove code for another platform or how a screen looks: read the NOTE lines it prints, and look at the CI result for that platform. `scripts/test-review-pr.sh` tests the script itself on a throwaway repository, including that the sandbox keeps a build script from writing outside its folder or opening a connection. Needs `bwrap` (bubblewrap) and `gh`; `gitleaks` and `cargo-deny` are used when installed.
+
 ## AI tools
 
 You may use them. You are responsible for everything you submit: you must be able to explain every line, and you answer a reviewer's "why", not the tool. Say in the pull request whether AI wrote none, some or most of it.
