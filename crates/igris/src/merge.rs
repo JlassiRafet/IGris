@@ -106,7 +106,7 @@ pub fn run(
         .to_string();
 
     // The work is merged; cleanup problems are reported, not fatal.
-    let cleanup = match herdr.remove_worktree(&r.workspace) {
+    let cleanup = match herdr.remove_worktree(&r.workspace, &r.worktree) {
         Err(e) => {
             let files = blocking_files(&r.worktree);
             if files.is_empty() {
