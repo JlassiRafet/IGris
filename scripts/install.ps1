@@ -8,7 +8,7 @@
 #   IGRIS_INSTALL_DIR  where to put igris.exe (default: %LOCALAPPDATA%\Programs\igris)
 #   IGRIS_NO_PATH=1    do not add the folder to your user PATH
 #   IGRIS_DRY_RUN=1    print the download address and stop
-#   IGRIS_REPO, IGRIS_BASE_URL  for tests
+#   IGRIS_REPO, IGRIS_BASE_URL, IGRIS_ENV_KEY  for tests
 $ErrorActionPreference = 'Stop'
 
 $Repo = if ($env:IGRIS_REPO) { $env:IGRIS_REPO } else { 'JlassiRafet/IGris' }
@@ -60,9 +60,20 @@ try {
     Write-Output "igris: installed $(& (Join-Path $Dir 'igris.exe') --version) to $Dir"
 
     if ($env:IGRIS_NO_PATH -ne '1') {
-        $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        # Read and write the raw registry value: [Environment]::SetEnvironmentVariable would store
+        # every %USERPROFILE%-style entry expanded, as a plain string. A missing Path is created.
+        $Key = if ($env:IGRIS_ENV_KEY) { $env:IGRIS_ENV_KEY } else { 'HKCU:\Environment' }
+        $Item = Get-Item -LiteralPath $Key
+        $UserPath = [string]$Item.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
         if (-not (($UserPath -split ';') -contains $Dir)) {
-            [Environment]::SetEnvironmentVariable('Path', ($UserPath.TrimEnd(';') + ';' + $Dir), 'User')
+            $Kind = if ($Item.GetValueNames() -contains 'Path') { $Item.GetValueKind('Path') } else { 'ExpandString' }
+            $New = (($UserPath.TrimEnd(';') + ';' + $Dir).TrimStart(';'))
+            Set-ItemProperty -LiteralPath $Key -Name 'Path' -Value $New -Type $Kind
+            if (-not $env:IGRIS_ENV_KEY) {
+                # Setting and clearing a variable this way tells open programs the environment changed.
+                [Environment]::SetEnvironmentVariable('IGRIS_INSTALL_NOTIFY', '1', 'User')
+                [Environment]::SetEnvironmentVariable('IGRIS_INSTALL_NOTIFY', $null, 'User')
+            }
             Write-Output "igris: added $Dir to your user PATH. Open a new terminal, then run:  igris"
         } else {
             Write-Output 'igris: run it with:  igris'
