@@ -287,6 +287,10 @@ pub struct Report {
     /// reviewer's).
     #[serde(default)]
     pub builder: Option<String>,
+    /// Approval records (`approval`): added to, never rewritten. None in a report from before they
+    /// existed, which reads as `legacy_unknown`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<crate::approval::Record>,
 }
 
 impl Report {
@@ -795,6 +799,7 @@ impl Orchestrator<'_> {
             approved,
             head_sha: None,
             builder: Some(self.cfg.agents.builder.clone()),
+            approvals: vec![],
         };
         if needs_approval == "yes" && !approved {
             r.status = Status::NeedsApproval;
