@@ -3059,3 +3059,22 @@ fn load_report_rejects_fifo_without_blocking() {
     });
     assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)), Ok(true));
 }
+
+/// A report written before approval records existed loads with none, and a report with none is saved
+/// without the field: the file an old IGris wrote and the file this one writes are the same.
+#[test]
+fn a_report_without_approval_records_loads_and_is_saved_without_them() {
+    let w = world(true);
+    w.fake.queue_raw_ok("agent-read", APPROVE);
+    let r = w
+        .orch(&cfg())
+        .run(&w.repo, "add a login page", false)
+        .unwrap();
+    let path = w.home.join("tasks").join(format!("{}.json", r.id));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("approvals"), "{text}");
+    let loaded = igris_core::orchestrate::load_report(&w.home, &r.id).unwrap();
+    assert!(loaded.approvals.is_empty());
+    igris_core::orchestrate::save_report(&w.home, &loaded).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}

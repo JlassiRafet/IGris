@@ -1,6 +1,8 @@
 //! IGRIS core. Modules are added task by task (see docs/plans/2026-11-17-m1-orchestrator.md).
+pub mod approval;
 pub mod config;
 pub mod decide;
+pub mod digest;
 pub mod events;
 pub mod git;
 pub mod herdr;
