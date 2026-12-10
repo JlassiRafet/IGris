@@ -147,7 +147,7 @@ fn run_check_marker_is_unique_per_run_so_a_rerun_cannot_match_a_stale_one() {
         .collect();
     assert_eq!(regexes.len(), 2);
     assert_ne!(regexes[0], regexes[1]);
-    let marker = regexes[0].trim_end_matches(r"\d+");
+    let marker = regexes[0].trim_end_matches(r"-?\d+");
     assert!(
         fake.calls()[0][2..].iter().any(|a| a.contains(marker)),
         "command must echo the marker"
@@ -229,15 +229,15 @@ fn wait_returns_the_settled_state() {
 }
 
 #[test]
-fn the_pane_line_is_sh_on_unix_and_cmd_with_delayed_expansion_on_windows() {
+fn the_pane_line_is_sh_on_unix_and_an_encoded_powershell_command_on_windows() {
     use igris_core::herdr::pane_line;
     assert_eq!(
         pane_line(false, "cargo test", "M="),
         "sh -c 'cargo test; echo M=$?'"
     );
-    assert_eq!(
-        pane_line(true, "cargo test", "M="),
-        "cmd /V:ON /C \"cargo test & echo M=!ERRORLEVEL!\""
+    assert!(
+        pane_line(true, "cargo test", "M=")
+            .starts_with("powershell -NoProfile -NonInteractive -EncodedCommand ")
     );
 }
 

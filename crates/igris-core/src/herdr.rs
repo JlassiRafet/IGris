@@ -306,7 +306,7 @@ impl Herdr {
         ])
     }
 
-    /// Run `cmd` in `pane` under `sh -c` (`cmd /V:ON /C` on Windows) (so the user's login shell does not matter) and wait for
+    /// Run `cmd` in `pane` under `sh -c` (`cmd.exe /s /c` on Windows) (so the user's login shell does not matter) and wait for
     /// its exit code. The marker carries a per-run nonce because `wait-output` also matches output
     /// already on screen, and a re-run in the same pane must not match the previous run's marker.
     /// Returns `(None, tail)` on timeout; the pane is left open.
@@ -329,6 +329,7 @@ impl Herdr {
                 "--lines",
                 "200",
             ])
+            .map(|t| readable_tail(&t, &line, cmd))
         };
         let t = timeout_ms.to_string();
         match self.call(&[
@@ -336,7 +337,7 @@ impl Herdr {
             "wait-output",
             pane,
             "--regex",
-            &format!(r"{marker}\d+"),
+            &format!(r"{marker}-?\d+"),
             "--timeout",
             &t,
         ]) {
@@ -382,14 +383,129 @@ impl Herdr {
     }
 }
 
-/// The line typed into a Herdr pane to run `cmd` and then print `<marker><exit code>`. On Windows it
-/// uses `cmd.exe` with delayed expansion (`!ERRORLEVEL!`): `%ERRORLEVEL%` would be read before the
-/// command ran. The Windows form is built from the documented cmd.exe rules and still has to be
-/// run on a real Windows machine.
+/// The line typed into a Herdr pane to run `cmd` and then print `<marker><exit code>`. On Windows
+/// the pane's shell is PowerShell, which would expand `$` and backticks and break inner quotes, so
+/// the line is an encoded PowerShell command (only base64, read alike by PowerShell, pwsh and
+/// cmd.exe) that runs `cmd.exe /s /c "<cmd>"` verbatim and prints its exit code even when the check
+/// ends its own shell (`exit 3`). A crash exit code is negative there.
 pub fn pane_line(windows: bool, cmd: &str, marker: &str) -> String {
     if windows {
-        format!("cmd /V:ON /C \"{cmd} & echo {marker}!ERRORLEVEL!\"")
+        // PowerShell reads all four single-quote characters as quotes; doubling escapes each.
+        let quoted: String = cmd
+            .chars()
+            .flat_map(|c| {
+                let n = if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+                    2
+                } else {
+                    1
+                };
+                std::iter::repeat_n(c, n)
+            })
+            .collect();
+        let script = format!(
+            "$i=New-Object Diagnostics.ProcessStartInfo 'cmd.exe','/s /c \"{quoted}\"';$i.UseShellExecute=$false;$p=[Diagnostics.Process]::Start($i);$p.WaitForExit();'{marker}'+$p.ExitCode"
+        );
+        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        format!(
+            "powershell -NoProfile -NonInteractive -EncodedCommand {}",
+            base64(&utf16)
+        )
     } else {
         format!("sh -c {}", sh_quote(&format!("{cmd}; echo {marker}$?")))
+    }
+}
+
+/// The pane output with the encoded Windows line shown as the command it runs.
+fn readable_tail(tail: &str, line: &str, cmd: &str) -> String {
+    if line.starts_with("powershell ") {
+        tail.replace(line, &format!("cmd.exe /s /c \"{cmd}\""))
+    } else {
+        tail.to_string()
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in bytes.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            s.push(if i <= c.len() {
+                T[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_windows_pane_line_is_one_encoded_command_every_shell_reads_alike() {
+        let line = pane_line(true, r#"echo "a b" $5 `x 'q'"#, "IGRIS_EXIT_ab=");
+        let b64 = line
+            .strip_prefix("powershell -NoProfile -NonInteractive -EncodedCommand ")
+            .expect(&line);
+        assert!(
+            b64.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c)),
+            "{line}"
+        );
+        assert!(
+            !line.contains("IGRIS_EXIT_ab="),
+            "a stale echo must not match"
+        );
+        let enc = |s: &str| base64(s.as_bytes());
+        assert_eq!(
+            [enc("Man"), enc("Ma"), enc("M"), enc("")],
+            ["TWFu", "TWE=", "TQ==", ""]
+        );
+    }
+
+    #[test]
+    fn the_check_tail_shows_the_command_instead_of_the_encoded_line() {
+        let line = pane_line(true, "npm test", "M=");
+        let tail = format!(
+            "PS C:\r> {line}
+ok
+M=0
+"
+        );
+        assert_eq!(
+            readable_tail(&tail, &line, "npm test"),
+            "PS C:\r> cmd.exe /s /c \"npm test\"
+ok
+M=0
+"
+        );
+        let unix = pane_line(false, "npm test", "M=");
+        assert_eq!(readable_tail(&unix, &unix, "npm test"), unix);
+    }
+
+    /// Typed into a PowerShell pane, `$5`, backticks and inner quotes used to change, a check that
+    /// ended the shell printed no marker, and a crash code was negative so `\d+` never matched.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_pane_line_runs_the_check_verbatim_and_prints_any_exit_code() {
+        let run = |cmd: &str| {
+            let line = pane_line(true, cmd, "M=");
+            let out = std::process::Command::new("powershell")
+                .args(line.split(' ').skip(1))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let out = run(r#"echo "a b" $5 `x 'q' !PATH! & exit 3"#);
+        assert!(out.contains(r#""a b" $5 `x 'q' !PATH!"#), "{out}");
+        assert!(out.contains("M=3"), "{out}");
+        let out = run("cmd /c exit -1073741819");
+        assert!(out.contains("M=-1073741819"), "{out}");
     }
 }
