@@ -42,14 +42,16 @@ impl LayaJudge {
     /// installs it).
     pub fn locate(home: &Path) -> Result<Self, JudgeError> {
         let own = home.join("laya");
-        let from_path = std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths).find_map(|dir| {
-                crate::platform::executable_names_here("laya")
-                    .into_iter()
-                    .map(|n| dir.join(n))
-                    .find(|p| p.is_file())
-            })
-        });
+        let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        let pathext = std::env::var("PATHEXT").ok();
+        let from_path = on_path(
+            crate::platform::Os::current(),
+            &dirs,
+            pathext.as_deref(),
+            Path::is_file,
+        );
         let bin = if cfg!(windows) {
             own.join("venv").join("Scripts").join("laya.exe")
         } else {
@@ -64,6 +66,23 @@ impl LayaJudge {
             hf_home: hf.is_dir().then_some(hf),
             ..Self::new(program)
         })
+    }
+}
+
+/// `laya` on PATH. On Windows only a file `Command` can start (`platform::program`), never the
+/// extensionless script pip or npm can leave beside the `.exe`.
+fn on_path(
+    os: crate::platform::Os,
+    dirs: &[PathBuf],
+    pathext: Option<&str>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    match os {
+        crate::platform::Os::Windows => {
+            let p = crate::platform::program(os, "laya", dirs, pathext, &exists);
+            (p != Path::new("laya")).then_some(p)
+        }
+        crate::platform::Os::Unix => dirs.iter().map(|d| d.join("laya")).find(|p| exists(p)),
     }
 }
 
@@ -152,4 +171,30 @@ pub fn parse_line(line: &str) -> Result<Vec<Judgment>, JudgeError> {
     let v: Value = serde_json::from_str(line)
         .map_err(|e| fail(format!("laya's answer is not JSON: {e}"), RULES_FIX))?;
     Ok(answers_from(&v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::Os;
+
+    #[test]
+    fn on_windows_laya_on_path_is_a_file_windows_can_start() {
+        let dirs = [PathBuf::from("a"), PathBuf::from("b")];
+        let has = |files: &'static [&'static str]| {
+            move |p: &Path| files.iter().any(|f| p == Path::new(f))
+        };
+        // pip or npm can leave an extensionless script beside the .exe; Windows cannot start it.
+        let both: &[&str] = &["a/laya", "a/laya.exe"];
+        assert_eq!(
+            on_path(Os::Windows, &dirs, None, has(both)),
+            Some(Path::new("a").join("laya.exe"))
+        );
+        let script: &[&str] = &["a/laya"];
+        assert_eq!(on_path(Os::Windows, &dirs, None, has(script)), None);
+        assert_eq!(
+            on_path(Os::Unix, &dirs, None, has(script)),
+            Some(Path::new("a").join("laya"))
+        );
+    }
 }
