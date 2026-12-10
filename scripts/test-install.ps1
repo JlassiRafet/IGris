@@ -47,5 +47,33 @@ if (-not $Refused) { Fail 'a wrong checksum was not refused' }
 if (Test-Path (Join-Path $env:IGRIS_INSTALL_DIR 'igris.exe')) { Fail 'a binary was installed despite the mismatch' }
 Write-Output 'ok  a wrong checksum installs nothing'
 
+# 4. The user PATH, in a throwaway registry key: a %VAR% entry and its kind survive, a missing
+#    Path is created, and a second install adds nothing.
+"$Sum  $Asset" | Set-Content -Path (Join-Path $Rel 'SHA256SUMS') -Encoding ascii
+$env:IGRIS_NO_PATH = ''
+$env:IGRIS_INSTALL_DIR = Join-Path $Tmp 'bin3'
+$env:IGRIS_ENV_KEY = 'HKCU:\Software\igris-test-' + [Guid]::NewGuid().ToString('N')
+try {
+    $Reg = New-Item -Path $env:IGRIS_ENV_KEY
+    $Reg.SetValue('Path', '%USERPROFILE%\tools;', 'ExpandString')
+    & $Install | Out-Null
+    $Item = Get-Item -LiteralPath $env:IGRIS_ENV_KEY
+    $Want = "%USERPROFILE%\tools;$($env:IGRIS_INSTALL_DIR)"
+    $Got = $Item.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    if ($Got -ne $Want) { Fail "PATH is '$Got', expected '$Want'" }
+    if ($Item.GetValueKind('Path') -ne 'ExpandString') { Fail "PATH became $($Item.GetValueKind('Path'))" }
+    & $Install | Out-Null
+    $Got = (Get-Item -LiteralPath $env:IGRIS_ENV_KEY).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    if ($Got -ne $Want) { Fail "a second install changed PATH to '$Got'" }
+    Remove-ItemProperty -LiteralPath $env:IGRIS_ENV_KEY -Name 'Path'
+    & $Install | Out-Null
+    $Got = (Get-Item -LiteralPath $env:IGRIS_ENV_KEY).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    if ($Got -ne $env:IGRIS_INSTALL_DIR) { Fail "a missing PATH became '$Got'" }
+} finally {
+    Remove-Item -LiteralPath $env:IGRIS_ENV_KEY -Recurse -Force -ErrorAction SilentlyContinue
+    $env:IGRIS_ENV_KEY = ''; $env:IGRIS_NO_PATH = '1'
+}
+Write-Output 'ok  user PATH keeps %VAR% entries and its kind, a missing one is created, no duplicate'
+
 Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Output 'test-install: all checks passed'
