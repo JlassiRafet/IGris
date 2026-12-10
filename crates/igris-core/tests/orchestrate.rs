@@ -218,6 +218,28 @@ fn supplied_run_id_is_used_and_existing_or_invalid_ids_are_refused() {
 }
 
 #[test]
+fn a_long_run_id_from_home_still_names_agents_herdr_accepts() {
+    // Home's ids used to give `ib-` + 32 characters, which Herdr refuses (32 at most).
+    let w = world(true);
+    w.fake.queue_raw_ok("agent-read", APPROVE);
+    let r = w
+        .orch(&cfg())
+        .run_with_id(
+            &w.repo,
+            "add a login page",
+            false,
+            Some("t1796864263-000094f4000000000000000000e0b49c"),
+        )
+        .unwrap();
+    assert_eq!(
+        (r.status, r.stage),
+        (Status::Done, Stage::Report),
+        "{}",
+        r.reason
+    );
+}
+
+#[test]
 fn happy_path_is_done_and_approved() {
     let w = world(true);
     w.fake.queue_raw_ok("agent-read", APPROVE);
