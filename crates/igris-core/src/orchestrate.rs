@@ -14,7 +14,7 @@ use crate::laya::LayaJudge;
 use crate::trust;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -499,25 +499,11 @@ fn last_lines(text: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-fn task_path(home: &Path, id: &str) -> PathBuf {
+pub(crate) fn task_path(home: &Path, id: &str) -> PathBuf {
     home.join("tasks").join(format!("{id}.json"))
 }
 
-/// Write the report atomically (temp file, then rename).
-pub fn save_report(home: &Path, r: &Report) -> Result<(), OrchError> {
-    let path = task_path(home, &r.id);
-    let before = load_report(home, &r.id).ok();
-    crate::private::create_dir_all(path.parent().expect("task path has a parent"))?;
-    let tmp = path.with_extension("json.tmp");
-    crate::private::file_options()
-        .write(true)
-        .truncate(true)
-        .open(&tmp)?
-        .write_all(serde_json::to_string_pretty(r)?.as_bytes())?;
-    std::fs::rename(tmp, path)?;
-    crate::events::record(home, before.as_ref(), r);
-    Ok(())
-}
+pub use crate::store::{save_report, update_report};
 
 /// Whether an ID can safely identify a report.
 pub fn valid_id(id: &str) -> bool {

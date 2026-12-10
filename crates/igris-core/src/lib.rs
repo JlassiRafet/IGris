@@ -12,6 +12,7 @@ pub mod platform;
 pub mod private;
 pub mod proc;
 pub mod secret;
+pub mod store;
 #[doc(hidden)]
 pub mod testdir;
 pub mod trust;
