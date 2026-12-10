@@ -3272,3 +3272,25 @@ fn the_start_digest_leaves_out_agent_arguments() {
         "arguments may hold a secret"
     );
 }
+
+#[test]
+fn a_task_remembers_the_tip_of_the_base_it_started_from() {
+    let w = world(true);
+    w.fake.queue_raw_ok("agent-read", APPROVE);
+    let tip = igris_core::git::run(&w.repo, &["rev-parse", "refs/heads/main"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let r = w
+        .orch(&cfg())
+        .run(&w.repo, "add a login page", false)
+        .unwrap();
+    assert_eq!(r.base_sha.as_deref(), Some(tip.as_str()));
+    // A task held before start has not started: it has no base to remember.
+    let w = world(true);
+    let r = w
+        .orch(&cfg())
+        .run(&w.repo, "run the db migration", false)
+        .unwrap();
+    assert_eq!(r.base_sha, None);
+}

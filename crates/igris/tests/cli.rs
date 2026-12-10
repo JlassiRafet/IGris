@@ -1847,3 +1847,74 @@ fn a_commit_that_is_already_on_the_base_is_not_claimed_or_called_merged() {
     );
     assert_eq!(report_of(&e, &id), before, "nothing was recorded");
 }
+
+// ---- M2 slice 4 (#268): a rewound base is refused ----
+
+#[test]
+fn a_base_that_was_rewound_since_the_task_started_is_refused() {
+    let e = env();
+    e.fake.on("worktree-remove", "worktree-remove.json");
+    let before = git(&e.repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    // A commit the task starts from, then the owner takes it back off the base.
+    fs::write(e.repo.join("reverted.txt"), "x").unwrap();
+    git(&e.repo, &["add", "."]);
+    git(
+        &e.repo,
+        &["commit", "-q", "-m", "a change the owner later removes"],
+    );
+    let id = finished_task(&e);
+    // The task started (and was classified) on this tip; `finished_task` edits a held report, so
+    // the tip a real start records is set here.
+    let started = git(&e.repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    edit_report(&e, &id, |r| r["base_sha"] = json!(started));
+    git(&e.repo, &["reset", "-q", "--hard", &before]);
+    let wt = e.repo.parent().unwrap().join("wt");
+    git(
+        &e.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    let o = e.igris(&["merge", &id]);
+    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
+    let err = json_of(&o)["error"].as_str().unwrap().to_string();
+    assert!(
+        err.contains("moved backwards") && err.contains("main"),
+        "{err}"
+    );
+    assert!(
+        !e.repo.join("a.txt").exists() && !e.repo.join("reverted.txt").exists(),
+        "nothing landed"
+    );
+    assert!(
+        report_of(&e, &id).get("approvals").is_none_or(|a| a
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["entry"] != "transition")),
+        "nothing was claimed"
+    );
+    assert_eq!(
+        git(&e.repo, &["rev-parse", "refs/heads/main"]).trim(),
+        before
+    );
+}
+
+#[test]
+fn a_report_from_before_the_base_was_recorded_still_merges() {
+    let e = env();
+    e.fake.on("worktree-remove", "worktree-remove.json");
+    let id = finished_task(&e);
+    edit_report(&e, &id, |r| {
+        r.as_object_mut().unwrap().remove("base_sha");
+    });
+    let wt = e.repo.parent().unwrap().join("wt");
+    git(
+        &e.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    let o = e.igris(&["merge", &id]);
+    assert_eq!(o.status.code(), Some(0), "{} {}", json_of(&o), stderr(&o));
+}

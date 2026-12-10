@@ -193,6 +193,22 @@ pub fn run(
     // moves: a process that dies after Git moved it leaves a claim with no outcome, which is
     // inspected by a person and never repeated (design: docs/specs/2026-12-09-approvals-m2.md).
     let target_ref = format!("refs/heads/{}", r.base);
+    // The task was built and reviewed on top of this tip of the base. A base that no longer has it
+    // in its history was rewound, and a fast-forward would bring back what was taken off it.
+    if let Some(started) = r.base_sha.as_deref()
+        && git::run(
+            &r.repo,
+            &["merge-base", "--is-ancestor", started, &target_ref],
+        )
+        .is_err()
+    {
+        return Err(format!(
+            "{} moved backwards since task {id} started: it no longer contains {}, the commit the task was built on. Review what the task would bring back, then run the task again on the base as it is",
+            r.base,
+            &started[..started.len().min(8)]
+        )
+        .into());
+    }
     if git::run(&r.repo, &["merge-base", "--is-ancestor", &tip, &target_ref]).is_ok() {
         return Err(format!(
             "task {id}: its commit {} is already on {}: there is nothing to merge",
