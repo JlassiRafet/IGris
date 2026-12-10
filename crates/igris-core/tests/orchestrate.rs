@@ -181,6 +181,11 @@ fn worktree_create_error_records_failed() {
     assert_eq!(err.message, "\u{1b}[31mbranch already exists\u{1b}[0m");
 
     let r = o.load("create-error").unwrap();
+    assert!(
+        r.approvals.is_empty(),
+        "no start was used: {:?}",
+        r.approvals
+    );
     assert_eq!(r.status, Status::Failed);
     assert_eq!(
         r.reason,
@@ -3070,11 +3075,200 @@ fn a_report_without_approval_records_loads_and_is_saved_without_them() {
         .orch(&cfg())
         .run(&w.repo, "add a login page", false)
         .unwrap();
+    // A report with no records, as an older IGris wrote it: no `approvals` key.
     let path = w.home.join("tasks").join(format!("{}.json", r.id));
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert!(!text.contains("approvals"), "{text}");
+    let mut v: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("approvals");
+    fs::write(&path, v.to_string()).unwrap();
     let loaded = igris_core::orchestrate::load_report(&w.home, &r.id).unwrap();
     assert!(loaded.approvals.is_empty());
     igris_core::orchestrate::save_report(&w.home, &loaded).unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("approvals"), "{text}");
+    let again = igris_core::orchestrate::load_report(&w.home, &r.id).unwrap();
+    igris_core::orchestrate::save_report(&w.home, &again).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+}
+
+// ---- M2 slice 3: a start leaves a record of what was approved to start ----
+
+fn start_records(r: &igris_core::orchestrate::Report) -> Vec<serde_json::Value> {
+    serde_json::to_value(&r.approvals)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn an_approved_start_records_the_method_the_digest_and_that_the_task_started() {
+    let w = world(true);
+    w.fake.queue_raw_ok("agent-read", APPROVE);
+    let c = cfg();
+    let r = w
+        .orch(&c)
+        .run(&w.repo, "run the db migration", true)
+        .unwrap();
+    let recs = start_records(&r);
+    assert_eq!(recs.len(), 3, "{recs:?}");
+    let a = &recs[0];
+    assert_eq!(
+        (a["entry"].as_str(), a["kind"].as_str()),
+        (Some("approval"), Some("start"))
+    );
+    assert_eq!(
+        (a["method"].as_str(), a["binding"].as_str()),
+        (Some("flag"), Some("checked"))
+    );
+    assert_eq!(a["task"], r.id.as_str());
+    assert!(
+        a.get("ref").is_none() && a.get("commit").is_none(),
+        "a start names no commit"
+    );
+    assert_eq!(
+        a["subject"],
+        igris_core::approval::start_subject(
+            "run the db migration",
+            &igris_core::orchestrate::start_policy(&c)
+        )
+        .as_str()
+    );
+    assert_eq!(
+        a["expires_at"].as_u64().unwrap() - a["issued_at"].as_u64().unwrap(),
+        86_400
+    );
+    assert_eq!(
+        (recs[1]["phase"].as_str(), recs[2]["phase"].as_str()),
+        (Some("claimed"), Some("succeeded"))
+    );
+    assert!(r.approved, "the boolean stays for older readers");
+}
+
+#[test]
+fn home_says_so_when_its_start_box_was_answered() {
+    use igris_core::approval::Method;
+    let w = world(true);
+    w.fake.queue_raw_ok("agent-read", APPROVE);
+    let r = w
+        .orch(&cfg())
+        .run_start(
+            &w.repo,
+            "run the db migration",
+            Some(Method::HomeConfirmation),
+            None,
+        )
+        .unwrap();
+    assert_eq!(start_records(&r)[0]["method"], "home_confirmation");
+}
+
+#[test]
+fn a_task_that_needed_no_approval_records_none_required() {
+    let w = world(true);
+    w.fake.queue_raw_ok("agent-read", APPROVE);
+    let r = w
+        .orch(&cfg())
+        .run(&w.repo, "add a login page", false)
+        .unwrap();
+    let recs = start_records(&r);
+    assert_eq!(recs[0]["method"], "none_required");
+    assert_eq!(recs[0]["kind"], "start");
+    assert!(!r.approved);
+}
+
+#[test]
+fn a_task_held_before_start_records_no_approval() {
+    let w = world(true);
+    let r = w
+        .orch(&cfg())
+        .run(&w.repo, "run the db migration", false)
+        .unwrap();
+    assert_eq!(r.status, Status::NeedsApproval);
+    assert!(
+        r.approvals.is_empty(),
+        "nobody approved anything: {:?}",
+        r.approvals
+    );
+}
+
+#[test]
+fn the_start_digest_covers_the_task_text_and_the_policy_that_held_it() {
+    let subject = |task: &str, tweak: &dyn Fn(&mut igris_core::config::Config)| {
+        let w = world(true);
+        w.fake.queue_raw_ok("agent-read", APPROVE);
+        let mut c = cfg();
+        tweak(&mut c);
+        let r = w.orch(&c).run(&w.repo, task, true).unwrap();
+        start_records(&r)[0]["subject"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let base = subject("run the db migration", &|_| {});
+    assert_eq!(
+        base,
+        subject("run the db migration", &|_| {}),
+        "the same start gives the same digest"
+    );
+    assert_ne!(base, subject("run the db migration now", &|_| {}));
+    assert_ne!(
+        base,
+        subject("run the db migration", &|c| c.checks.command =
+            "echo checked".into())
+    );
+    assert_ne!(
+        base,
+        subject("run the db migration", &|c| c
+            .policy
+            .risky_words
+            .push("deploy".into()))
+    );
+    assert_ne!(
+        base,
+        subject("run the db migration", &|c| c.agents.builder =
+            "codex".into())
+    );
+}
+
+#[test]
+fn only_a_yes_that_was_given_can_start_a_task_and_a_signed_one_is_not_accepted_yet() {
+    use igris_core::approval::Method;
+    for method in [Method::NoneRequired, Method::Signed, Method::LegacyUnknown] {
+        let w = world(true);
+        let err = w
+            .orch(&cfg())
+            .run_start(&w.repo, "run the db migration", Some(method), None)
+            .unwrap_err();
+        assert!(matches!(err, OrchError::Invalid(_)), "{method:?}: {err}");
+        assert!(w.fake.calls().is_empty(), "{method:?}: nothing started");
+        assert!(
+            igris_core::orchestrate::list_reports(&w.home)
+                .unwrap()
+                .is_empty(),
+            "{method:?}"
+        );
+    }
+}
+
+#[test]
+fn the_start_digest_leaves_out_agent_arguments() {
+    let subject = |args: &[&str]| {
+        let w = world(true);
+        w.fake.queue_raw_ok("agent-read", APPROVE);
+        let mut c = cfg();
+        c.agents.builder_args = args.iter().map(|s| s.to_string()).collect();
+        let r = w
+            .orch(&c)
+            .run(&w.repo, "run the db migration", true)
+            .unwrap();
+        start_records(&r)[0]["subject"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        subject(&[]),
+        subject(&["--api-key=sk-secret"]),
+        "arguments may hold a secret"
+    );
 }

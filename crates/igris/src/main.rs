@@ -91,6 +91,9 @@ enum Cmd {
         /// Start even though the task looks risky.
         #[arg(long)]
         approved: bool,
+        /// How the yes was given, as Home tells it: `flag` or `home_confirmation`.
+        #[arg(long, hide = true, value_parser = ["flag", "home_confirmation"], requires = "approved")]
+        approval_method: Option<String>,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -253,7 +256,7 @@ fn jev_notice(cfg: &Config) {
 fn run(
     repo: &Path,
     task: &str,
-    approved: bool,
+    approval: Option<igris_core::approval::Method>,
     config: Option<&Path>,
     run_id: Option<&str>,
 ) -> Out {
@@ -271,7 +274,7 @@ fn run(
         config_path: config.map(absolute_config),
         judge: None,
     };
-    report(o.run_with_id(&top, task, approved, run_id)?)
+    report(o.run_start(&top, task, approval, run_id)?)
 }
 
 fn resume(id: &str, config: Option<&Path>, yes: bool) -> Out {
@@ -341,8 +344,21 @@ fn dispatch(cmd: Cmd) -> Out {
             task,
             run_id,
             approved,
+            approval_method,
             config,
-        } => run(&repo, &task, approved, config.as_deref(), run_id.as_deref()),
+        } => run(
+            &repo,
+            &task,
+            approved.then(|| {
+                if approval_method.as_deref() == Some("home_confirmation") {
+                    igris_core::approval::Method::HomeConfirmation
+                } else {
+                    igris_core::approval::Method::Flag
+                }
+            }),
+            config.as_deref(),
+            run_id.as_deref(),
+        ),
         Cmd::Continue { id, config, yes } => resume(&id, config.as_deref(), yes),
         Cmd::Status { id } => status(id.as_deref()),
         Cmd::Log { .. } | Cmd::Events { .. } => unreachable!("main runs `log` and `events` itself"),

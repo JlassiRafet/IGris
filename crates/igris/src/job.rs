@@ -58,6 +58,8 @@ pub(crate) fn task_args(
     let mut args: Vec<std::ffi::OsString> = vec!["run".into()];
     if approved {
         args.push("--approved".into());
+        // Home's box was answered: say so, so the report records it.
+        args.push("--approval-method=home_confirmation".into());
     }
     args.extend([
         format!("--task={task}").into(),
@@ -1019,6 +1021,7 @@ mod tests {
             [
                 b"run".as_slice(),
                 b"--approved",
+                b"--approval-method=home_confirmation",
                 b"--task=--approved; rm -rf x",
                 b"--repo",
                 dir.as_os_str().as_encoded_bytes(),

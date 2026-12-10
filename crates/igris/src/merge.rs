@@ -29,20 +29,6 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// A repository id that survives a rename of its folder: the first root commit.
-fn repo_id(repo: &Path) -> String {
-    let roots = git::run(repo, &["rev-list", "--max-parents=0", "HEAD"]).unwrap_or_default();
-    let mut roots: Vec<&str> = roots
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    roots.sort_unstable();
-    roots
-        .first()
-        .map_or_else(|| "unknown".to_string(), |r| format!("root:{r}"))
-}
-
 fn land_approvals(r: &Report) -> impl Iterator<Item = &Approval> {
     r.approvals.iter().filter_map(|x| match x {
         Record::Approval(a) if a.kind == Kind::Land => Some(a),
@@ -361,7 +347,7 @@ fn claim_land(
         let checks = format!("exit {:?} for {tip}", r.checks.exit);
         let facts = Facts {
             task: r.id.clone(),
-            repo: repo_id(&r.repo),
+            repo: git::repo_id(&r.repo, &target_ref),
             target_ref: target_ref.clone(),
             base: old_tip.clone(),
             commit: tip.to_string(),
