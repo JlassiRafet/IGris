@@ -598,6 +598,82 @@ fn codex_startup_that_has_not_settled_blocks_without_sending_the_review_prompt()
     assert_eq!(reviewer_prompts(&w), 1);
 }
 
+/// Herdr 0.9.5 reports Codex 0.175 idle while its folder-trust dialog is up. A prompt sent then
+/// starts with Esc ("esc back") and lands in Codex's Agent Command Center, so it must not be sent.
+#[test]
+fn an_idle_codex_showing_its_trust_dialog_blocks_before_the_review_prompt() {
+    let w = world(true);
+    let codex = fixture("codex-trust-root.txt");
+    w.fake.on_raw("agent-read-visible", &codex);
+    w.fake.on_raw("agent-read", APPROVE);
+    let first = w
+        .orch(&cfg())
+        .run(&w.repo, "add a login page", false)
+        .unwrap();
+    assert_eq!(
+        (first.status, first.waiting.as_deref()),
+        (Status::Blocked, Some("reviewer"))
+    );
+    assert!(
+        first.next.contains("Codex CLI asks to trust"),
+        "{}",
+        first.next
+    );
+    assert_eq!(reviewer_prompts(&w), 0);
+
+    agent_get(&w, "agent-get-codex-blocked.json", true);
+    dialog_then_ready(&w, &codex);
+    let r = w.orch(&cfg()).resume_with(&first.id, true).unwrap();
+    assert_eq!(r.status, Status::Done, "{}", r.reason);
+    assert_eq!(keys_sent(&w), ["enter"]);
+    assert_eq!(reviewer_prompts(&w), 1);
+}
+
+/// Codex 0.175's hooks review is another menu Herdr reports as idle. IGris does not know it, so it
+/// asks the user and sends nothing, and `--yes` answers nothing.
+#[test]
+fn an_idle_codex_showing_any_menu_blocks_before_the_review_prompt() {
+    let w = world(true);
+    let hooks = fixture("codex-hooks.txt");
+    w.fake.on_raw("agent-read-visible", &hooks);
+    w.fake.on_raw("agent-read", APPROVE);
+    let c = cfg();
+    let o = w.orch(&c);
+    let first = o.run(&w.repo, "add a login page", false).unwrap();
+    assert_eq!(
+        (first.status, first.waiting.as_deref()),
+        (Status::Blocked, Some("reviewer"))
+    );
+    assert!(first.next.contains("key presses"), "{}", first.next);
+    assert_eq!(reviewer_prompts(&w), 0);
+    agent_get(&w, "agent-get-codex-blocked.json", true);
+    w.fake.on_raw("agent-send-keys", KEYS_OK);
+    let r = o.resume_with(&first.id, true).unwrap();
+    assert_eq!(r.status, Status::Blocked);
+    assert!(keys_sent(&w).is_empty());
+    assert_eq!(reviewer_prompts(&w), 0);
+}
+
+/// The same after `Waiting for startup` clears: the dialog can be what replaces it.
+#[test]
+fn a_codex_trust_dialog_after_startup_blocks_before_the_review_prompt() {
+    let w = world(true);
+    let codex = fixture("codex-trust-root.txt");
+    w.fake.queue_raw_ok("agent-read-visible", CODEX_STARTING);
+    w.fake.on_raw("agent-read-visible", &codex);
+    w.fake.on_raw("agent-read", APPROVE);
+    let r = w
+        .orch(&cfg())
+        .run(&w.repo, "add a login page", false)
+        .unwrap();
+    assert_eq!(
+        (r.status, r.waiting.as_deref()),
+        (Status::Blocked, Some("reviewer"))
+    );
+    assert!(r.next.contains("Codex CLI asks to trust"), "{}", r.next);
+    assert_eq!(reviewer_prompts(&w), 0);
+}
+
 #[test]
 fn continue_checks_the_codex_reviewer_pane_after_config_changes_to_claude() {
     let w = world(true);
