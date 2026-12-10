@@ -38,6 +38,42 @@ pub enum OrchError {
     Judge(#[from] JudgeError),
 }
 
+/// `ib-` or `ir-` and the run id's last part. Herdr takes 1-32 lowercase letters, digits, `-` and
+/// `_`, so a long or uppercase `--run-id` keeps the end of its last part, in lowercase.
+fn agent_name_for(id: &str, who: &str) -> String {
+    let suffix = id.rsplit('-').next().unwrap_or("x").to_ascii_lowercase();
+    let suffix = &suffix[suffix.len().saturating_sub(29)..];
+    format!("{}-{suffix}", if who == "builder" { "ib" } else { "ir" })
+}
+
+#[cfg(test)]
+mod agent_name_tests {
+    use super::agent_name_for;
+
+    /// Herdr: a lowercase letter first, then lowercase letters, digits, `-` or `_`, 1-32 in all.
+    fn herdr_accepts(name: &str) -> bool {
+        name.len() <= 32
+            && name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    }
+
+    #[test]
+    fn every_valid_run_id_gives_names_herdr_accepts() {
+        assert_eq!(agent_name_for("t1796861798-3290", "builder"), "ib-3290");
+        assert_eq!(agent_name_for("t1796861798-3290", "reviewer"), "ir-3290");
+        for id in [
+            "t1796864263-000094f4000000000000000000e0b49c",
+            "parent-RUN_ABC",
+            &"x".repeat(80),
+        ] {
+            let name = agent_name_for(id, "builder");
+            assert!(herdr_accepts(&name), "{id} -> {name}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod finish_tests {
     use super::*;
@@ -671,8 +707,7 @@ impl Orchestrator<'_> {
     }
 
     pub fn agent_name(r: &Report, who: &str) -> String {
-        let suffix = r.id.rsplit('-').next().unwrap_or("x");
-        format!("{}-{suffix}", if who == "builder" { "ib" } else { "ir" })
+        agent_name_for(&r.id, who)
     }
 
     pub fn run(&self, repo: &Path, task: &str, approved: bool) -> Result<Report, OrchError> {

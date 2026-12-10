@@ -602,7 +602,7 @@ fn display_status(home: Option<&Path>, report: &Report) -> &'static str {
     }
 }
 
-/// The last eight characters of a run ID: enough to tell tasks apart in a list. A run ID is 44
+/// The last eight characters of a run ID: enough to tell tasks apart in a list. A run ID is 36
 /// characters, so the full one stays in the detail of the selected task.
 fn short_id(id: &str) -> String {
     let n = id.chars().count();
@@ -2448,7 +2448,7 @@ mod tests {
         assert!(text.contains("2 files "), "{text}");
     }
 
-    /// A run ID as `new_run_id` makes it: 44 characters.
+    /// A run ID as `new_run_id` makes it: 36 characters.
     fn real_id(n: u64) -> String {
         super::super::run_id_parts(1_765_312_345, 123_456_789 + n as u32, 4242, n)
     }
@@ -2500,13 +2500,14 @@ mod tests {
                     matches!((w, t, f), (Some(w), Some(t), Some(f)) if w < t && t < f),
                     "{size:?}: want state, then task, then files in {row:?}"
                 );
-                let short = &real_id(n)[36..];
+                let id = real_id(n);
+                let short = &id[id.len() - 8..];
                 assert!(
                     matches!((row.find(short), row.find("file")), (Some(i), Some(f)) if i > f),
                     "{size:?}: the short ID {short} follows the file count in {row:?}"
                 );
             }
-            // The 44-character ID is in no list row (that keeps room for the task). Only the
+            // The 36-character ID is in no list row (that keeps room for the task). Only the
             // selected task's detail names its full ID, on the line that says "ID:".
             for n in [2, 3] {
                 assert!(

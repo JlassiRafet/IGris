@@ -21,6 +21,24 @@ for a in "$@"; do
     *) key=${key:+$key-}$a; count=$((count + 1)); [ "$count" = 2 ] && break ;;
   esac
 done
+# Herdr's own rule for agent names (0.9.5), so a test cannot pass with a name Herdr refuses.
+case "$key" in
+  agent-list) ;;
+  agent-*)
+    name= count=0 skip=0
+    for a in "$@"; do
+      if [ "$skip" = 1 ]; then skip=0; continue; fi
+      case "$a" in
+        --machine|--session) skip=1 ;;
+        -*) ;;
+        *) count=$((count + 1)); [ "$count" = 3 ] && { name=$a; break; } ;;
+      esac
+    done
+    if [ -n "$name" ] && ! printf '%s' "$name" | grep -Eq '^[a-z][a-z0-9_-]{0,31}$'; then
+      echo '{"error":{"code":"invalid_agent_name","message":"agent name must start with a lowercase letter and contain only lowercase letters, digits, '"'-'"' or '"'_'"' (1-32 characters)"}}' >&2
+      exit 1
+    fi ;;
+esac
 if [ "$key" = agent-read ]; then
   case " $* " in
     *" --source visible "*) key=agent-read-visible ;;

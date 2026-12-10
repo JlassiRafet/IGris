@@ -471,7 +471,8 @@ fn new_run_id() -> String {
 }
 
 fn run_id_parts(secs: u64, nanos: u32, pid: u32, counter: u64) -> String {
-    format!("t{secs}-{pid:08x}{counter:016x}{nanos:08x}")
+    // 24 characters after the dash, so `ib-` + suffix fits a Herdr agent name (32 at most).
+    format!("t{secs}-{pid:08x}{:08x}{nanos:08x}", counter as u32)
 }
 
 fn event_key(s: &mut State, k: event::KeyEvent) -> Option<Action> {
@@ -2135,6 +2136,14 @@ mod task_box_tests {
             suffix(run_id_parts(1, 2, 3, 4)),
             suffix(run_id_parts(1, 2, 3, 5))
         );
+    }
+
+    /// Herdr takes agent names of at most 32 characters and `ib-` + the suffix names the builder.
+    #[test]
+    fn regression_run_id_suffix_fits_a_herdr_agent_name() {
+        let id = run_id_parts(u64::MAX, u32::MAX, u32::MAX, u64::from(u32::MAX));
+        let suffix = id.rsplit('-').next().unwrap();
+        assert!(suffix.len() <= 29, "{id}");
     }
 
     #[test]
