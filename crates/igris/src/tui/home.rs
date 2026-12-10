@@ -363,22 +363,18 @@ fn wrap(text: &str, width: usize, rows: usize) -> Vec<String> {
 }
 
 /// The detail under the task list for a task that waits for a yes. It carries the same evidence
-/// as the box (reason, commit, a few paths) so the list never hides what `a` will ask about.
+/// as the box (reason, commit, a few paths) so the list never hides what `a` will ask about. The
+/// next action comes before the evidence: a long list of paths can push the end off the screen.
 fn approval_detail(report: &Report, home: Option<&Path>) -> String {
     let task = clean(&report.task);
-    let reason = clean(&report.reason);
+    let (reason, next) = reason_and_next(home, report);
+    let head = format!(
+        "Task: {task}\nStatus: {}  ID: {}\nNext: {next}\nReason: {reason}",
+        display_status(home, report),
+        clean(&report.id)
+    );
     let Some(sha) = &report.head_sha else {
-        if let Some(run) = home.and_then(|h| started_as(h, &report.id)) {
-            return format!(
-                "Task: {task}\nStatus: Started  ID: {id}\nYou approved its start: it runs as a new task ({}). If it did not run, start it from a shell with igris run --approved.\nReason it was held: {reason}",
-                clean(&run),
-                id = clean(&report.id)
-            );
-        }
-        return format!(
-            "Task: {task}\nStatus: Held before start  ID: {}\n{HELD_HOW}\nReason: {reason}",
-            clean(&report.id)
-        );
+        return head;
     };
     let paths = if report.risky_paths.is_empty() {
         "not recorded for this task; read the diff before approving.".to_owned()
@@ -395,10 +391,85 @@ fn approval_detail(report: &Report, home: Option<&Path>) -> String {
         }
         line
     };
+    format!("{head}\nCommit: {}\nRisky paths: {paths}", clean(sha))
+}
+
+/// Why a task is where it is, and what to do next: two separate parts, both always worded for a
+/// task that is not finished. What the report recorded comes first; the words here fill in only
+/// when it recorded nothing.
+fn reason_and_next(home: Option<&Path>, report: &Report) -> (String, String) {
+    let recorded = clean(&report.reason);
+    let recorded_next = clean_command(&report.next);
+    let id = clean(&report.id);
+    let or = |text: String, fallback: String| {
+        if text.trim().is_empty() {
+            fallback
+        } else {
+            text
+        }
+    };
+    let no_reason = |text: String| or(text, "no reason recorded".into());
+    if interrupted(home, report) {
+        let mut reason = String::from("Home was closed while it ran.");
+        if !recorded.is_empty() {
+            reason.push_str(&format!(" Last note: {recorded}"));
+        }
+        return (reason, format!("Run igris continue {id}"));
+    }
+    if held_before_start(report) {
+        if let Some(run) = home.and_then(|h| started_as(h, &report.id)) {
+            return (
+                format!(
+                    "You approved its start. It was held: {}",
+                    no_reason(recorded)
+                ),
+                format!(
+                    "It runs as a new task ({}). If it did not run, start it from a shell with igris run --approved.",
+                    clean(&run)
+                ),
+            );
+        }
+        return (no_reason(recorded), HELD_HOW.into());
+    }
+    match report.status {
+        Status::NeedsApproval => (no_reason(recorded), "Press a to review and approve.".into()),
+        Status::Blocked => (
+            or(recorded, "The agent is waiting for you.".into()),
+            or(recorded_next, "Press o to open the agent.".into()),
+        ),
+        Status::Running => {
+            let stage = match report.stage {
+                igris_core::orchestrate::Stage::Build => "build",
+                igris_core::orchestrate::Stage::Review => "review",
+                igris_core::orchestrate::Stage::Checks => "checks",
+                igris_core::orchestrate::Stage::Report => "report",
+            };
+            (
+                or(recorded, format!("Working on the {stage} stage.")),
+                or(recorded_next, "Wait, or press o to open the agent.".into()),
+            )
+        }
+        Status::Failed => (
+            no_reason(recorded),
+            or(
+                recorded_next,
+                format!("Read igris status -- {id}, then start the task again."),
+            ),
+        ),
+        Status::Done | Status::Merged => (no_reason(recorded), or(recorded_next, "none".into())),
+    }
+}
+
+/// The text of a task's detail, as one string (the log's layout measures it).
+fn detail_text(t: &Theme, home: Option<&Path>, report: &Report, width: usize) -> String {
+    if report.status == Status::NeedsApproval {
+        return approval_detail(report, home);
+    }
+    let (reason, next) = reason_and_next(home, report);
     format!(
-        "Task: {task}\nStatus: Needs approval  ID: {}\nReason: {reason}\nCommit: {}\nRisky paths: {paths}\nPress a to review and approve.",
-        clean(&report.id),
-        clean(sha)
+        "Task: {}\n{}\nNext: {next}\nReason: {reason}",
+        widgets::fit(t, &clean(&report.task), width.saturating_sub(6)),
+        status_line(t, home, report, width),
     )
 }
 
@@ -560,6 +631,53 @@ fn state_role(home: Option<&Path>, report: &Report) -> Role {
     }
 }
 
+/// Where a task sits in the list. Tasks that need you come first, then the ones that run, then
+/// what is over. The state word still says which state a task is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    NeedsYou,
+    Running,
+    Recent,
+}
+
+impl Group {
+    fn label(self) -> &'static str {
+        match self {
+            Group::NeedsYou => "Needs you",
+            Group::Running => "Running",
+            Group::Recent => "Recent",
+        }
+    }
+}
+
+fn group(home: Option<&Path>, report: &Report) -> Group {
+    match state_role(home, report) {
+        Role::Bad => Group::NeedsYou,
+        Role::Info => Group::Running,
+        _ => Group::Recent,
+    }
+}
+
+/// What a line of the list is: a group's header (with how many tasks follow it) or a task.
+enum Item {
+    Header(Group, usize),
+    Task(usize),
+}
+
+/// The list's lines: a header before each run of tasks of one group, then the tasks.
+fn list_items(home: Option<&Path>, reports: &[Report]) -> Vec<Item> {
+    let groups: Vec<Group> = reports.iter().map(|r| group(home, r)).collect();
+    let mut items = Vec::new();
+    for (i, g) in groups.iter().enumerate() {
+        if i == 0 || groups[i - 1] != *g {
+            let count = groups[i..].iter().take_while(|n| *n == g).count();
+            items.push(Item::Header(*g, count));
+        }
+        items.push(Item::Task(i));
+    }
+    items
+}
+
 /// The detail's second line: the state and the full ID, cut to `width` columns.
 fn status_line(t: &Theme, home: Option<&Path>, report: &Report, width: usize) -> String {
     widgets::fit(
@@ -650,7 +768,22 @@ impl HomeUi {
         }
         reports.sort_by(|a, b| b.0.cmp(&a.0));
         ui.reports = reports.into_iter().map(|(_, report)| report).collect();
+        ui.regroup();
+        // The first line of the list is selected, not the newest task.
+        ui.selected = 0;
         ui
+    }
+
+    /// Keep the tasks in the order of the list: grouped, and newest first inside a group. The
+    /// selected task stays selected.
+    fn regroup(&mut self) {
+        let selected = self.selected_id().map(str::to_owned);
+        let home = self.home.clone();
+        self.reports
+            .sort_by_cached_key(|r| group(home.as_deref(), r));
+        if let Some(id) = selected {
+            self.selected = self.reports.iter().position(|r| r.id == id).unwrap_or(0);
+        }
     }
 
     pub fn starting(&mut self, job: crate::job::JobId, id: String, task: String) {
@@ -775,6 +908,7 @@ impl HomeUi {
         if let Some(id) = selected {
             self.selected = self.reports.iter().position(|r| r.id == id).unwrap_or(0);
         }
+        self.regroup();
     }
 
     pub fn reload(&mut self, home: &Path, repo: &Path) {
@@ -949,6 +1083,7 @@ impl HomeUi {
             if let Some(report) = &view.report {
                 self.reports[self.selected] = report.clone();
                 self.log = Some(view);
+                self.regroup();
             } else {
                 self.reports.remove(self.selected);
                 self.selected = self.selected.min(self.reports.len().saturating_sub(1));
@@ -1084,28 +1219,12 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         let report = &ui.reports[ui.selected];
         let probe_area = Rect::new(0, 0, area.width, max_detail);
         let mut probe = Buffer::empty(probe_area);
-        Paragraph::new(if report.status == Status::NeedsApproval {
-            approval_detail(report, ui.home.as_deref())
-        } else {
-            format!(
-                "Task: {}\n{}\nNext: {}\nReason: {}",
-                widgets::fit(
-                    t,
-                    &clean(&report.task),
-                    area.width.saturating_sub(6) as usize
-                ),
-                status_line(t, ui.home.as_deref(), report, area.width as usize),
-                if interrupted(ui.home.as_deref(), report) {
-                    format!(
-                        "Home was closed while it ran; run igris continue {}",
-                        clean(&report.id)
-                    )
-                } else {
-                    clean_command(&report.next)
-                },
-                clean(&report.reason),
-            )
-        })
+        Paragraph::new(detail_text(
+            t,
+            ui.home.as_deref(),
+            report,
+            area.width as usize,
+        ))
         .wrap(Wrap { trim: false })
         .render(probe_area, &mut probe);
         let used = if area.width == 0 {
@@ -1146,38 +1265,65 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         f.render_widget(Paragraph::new(lines.join("\n")), log_area);
         area.height -= height;
     }
-    let offset = (ui.selected + 1).saturating_sub(list_height as usize);
-    let state_width = ui
-        .reports
+    let items = list_items(ui.home.as_deref(), &ui.reports);
+    let at = items
+        .iter()
+        .position(|item| matches!(item, Item::Task(i) if *i == ui.selected))
+        .unwrap_or(0);
+    let offset = (at + 1).saturating_sub(list_height as usize);
+    let shown: Vec<&Item> = items
         .iter()
         .skip(offset)
         .take(list_height as usize)
-        .map(|r| display_status(ui.home.as_deref(), r).chars().count())
+        .collect();
+    let state_width = shown
+        .iter()
+        .filter_map(|item| match item {
+            Item::Task(i) => Some(
+                display_status(ui.home.as_deref(), &ui.reports[*i])
+                    .chars()
+                    .count(),
+            ),
+            Item::Header(..) => None,
+        })
         .max()
         .unwrap_or(0);
-    for (i, report) in ui
-        .reports
-        .iter()
-        .enumerate()
-        .skip(offset)
-        .take(list_height as usize)
-    {
-        let row = Rect::new(area.x, area.y + (i - offset) as u16, area.width, 1);
-        let word = display_status(ui.home.as_deref(), report);
-        let line = list_row(
-            t,
-            row.width as usize,
-            i == ui.selected,
-            state_width,
-            word,
-            state_role(ui.home.as_deref(), report),
-            &clean(&report.task),
-            report.files_changed.len(),
-            &report.id,
-        );
-        f.render_widget(Paragraph::new(line), row);
-        if clickable {
-            hits.add(row, Action::Select(i));
+    for (n, item) in shown.into_iter().enumerate() {
+        let row = Rect::new(area.x, area.y + n as u16, area.width, 1);
+        match item {
+            Item::Header(group, count) => {
+                let text = widgets::fit(
+                    t,
+                    &format!("{} ({count})", group.label()),
+                    row.width as usize,
+                );
+                f.render_widget(
+                    Paragraph::new(Span::styled(
+                        text,
+                        t.style(Role::Text)
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    )),
+                    row,
+                );
+            }
+            Item::Task(i) => {
+                let report = &ui.reports[*i];
+                let line = list_row(
+                    t,
+                    row.width as usize,
+                    *i == ui.selected,
+                    state_width,
+                    display_status(ui.home.as_deref(), report),
+                    state_role(ui.home.as_deref(), report),
+                    &clean(&report.task),
+                    report.files_changed.len(),
+                    &report.id,
+                );
+                f.render_widget(Paragraph::new(line), row);
+                if clickable {
+                    hits.add(row, Action::Select(*i));
+                }
+            }
         }
     }
     let report = &ui.reports[ui.selected];
@@ -1245,14 +1391,8 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
     if remaining == 0 || detail.width == 0 {
         return;
     }
-    let next = if interrupted(ui.home.as_deref(), report) {
-        format!(
-            "Home was closed while it ran; run igris continue {}",
-            clean(&report.id)
-        )
-    } else {
-        format!("Next: {}", clean_command(&report.next))
-    };
+    let (reason, next) = reason_and_next(ui.home.as_deref(), report);
+    let next = format!("Next: {next}");
     let next_area = Rect::new(0, 0, detail.width, remaining);
     let mut next_buffer = Buffer::empty(next_area);
     Paragraph::new(next.as_str())
@@ -1275,7 +1415,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
     if reason_height == 0 {
         return;
     }
-    let reason = format!("Reason: {}", clean(&report.reason));
+    let reason = format!("Reason: {reason}");
     let probe_area = Rect::new(0, 0, detail.width, reason_height.saturating_add(1));
     let mut probe = Buffer::empty(probe_area);
     Paragraph::new(reason.clone())
@@ -1998,7 +2138,8 @@ mod tests {
         assert!(!text.contains("secret"));
         assert!(rows[23].contains("quit"));
         let panel = super::super::layout::compute(Rect::new(0, 0, 80, 24), false).panel;
-        let action = hits.at(panel.x + 2, panel.y + 1).unwrap();
+        // The first row of the panel is the group's header; the first task is under it.
+        let action = hits.at(panel.x + 2, panel.y + 2).unwrap();
         assert_eq!(action, Action::Select(0));
         super::super::state::update(&mut s, action);
         assert_eq!(s.home_view.selected, 0);
@@ -3445,6 +3586,418 @@ mod tests {
                     confirm.contains(needed),
                     "{size:?} box lacks {needed}:\n{confirm}"
                 );
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    // ---- U1b: the reason and the next action are separate parts; tasks are grouped ----
+
+    /// Home with one task selected. `home` is the folder the markers live in; `log` opens the
+    /// live log under the detail, as the app does for the selected task.
+    fn detail_state(size: (u16, u16), home: Option<&Path>, report: Report, log: bool) -> State {
+        let mut s = State::new(size);
+        s.screen = super::super::state::Screen::Home;
+        s.home_view.home = home.map(Path::to_path_buf);
+        s.home_view.reports = vec![report.clone()];
+        if log {
+            s.home_view.apply_log(LogView {
+                id: report.id.clone(),
+                report: Some(report),
+                ..Default::default()
+            });
+        }
+        s
+    }
+
+    /// The reason and the next action are on two different rows, and each says `want`.
+    fn assert_reason_and_next(label: &str, s: &State, reason: &str, next: &str) {
+        let text = screen(s);
+        let rows: Vec<&str> = text.lines().collect();
+        let find = |key: &str, want: &str| {
+            let y = rows
+                .iter()
+                .position(|r| r.contains(key))
+                .unwrap_or_else(|| panic!("{label} {:?}: no {key} row:\n{text}", s.size));
+            assert!(
+                rows[y].contains(want),
+                "{label} {:?}: {key} lacks {want:?}:\n{text}",
+                s.size
+            );
+            y
+        };
+        let (r, n) = (find("Reason: ", reason), find("Next: ", next));
+        assert_ne!(r, n, "{label} {:?}: reason and next share a row", s.size);
+    }
+
+    /// Run `check` for a task at every size that matters, with and without the live log.
+    fn at_every_size(check: impl Fn(&str, (u16, u16), bool)) {
+        for size in [(80, 24), (100, 30), (159, 45), (160, 45)] {
+            for log in [false, true] {
+                check("", size, log);
+            }
+        }
+    }
+
+    fn quiet(mut r: Report) -> Report {
+        r.reason.clear();
+        r.next.clear();
+        r
+    }
+
+    #[test]
+    fn a_held_task_shows_why_it_is_held_and_how_to_start_it() {
+        let root = igris_core::testdir::make("detail-held");
+        let mut held = fixture(&real_id(7), &root);
+        held.status = Status::NeedsApproval;
+        held.head_sha = None;
+        held.reason = "the task text has the risky word 'migrat'".into();
+        at_every_size(|_, size, log| {
+            let s = detail_state(size, Some(&root), held.clone(), log);
+            assert_reason_and_next(
+                "held",
+                &s,
+                "the task text has the risky word 'migrat'",
+                "Press a to read the task and approve starting it",
+            );
+            let s = detail_state(size, Some(&root), quiet(held.clone()), log);
+            assert_reason_and_next(
+                "held, nothing recorded",
+                &s,
+                "no reason recorded",
+                "Press a",
+            );
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_started_task_says_it_runs_as_a_new_task() {
+        let root = igris_core::testdir::make("detail-started");
+        let mut held = fixture(&real_id(7), &root);
+        held.status = Status::NeedsApproval;
+        held.head_sha = None;
+        held.reason = "risky word".into();
+        claim_start(&root, &held.id, &real_id(8)).unwrap();
+        at_every_size(|_, size, log| {
+            let s = detail_state(size, Some(&root), held.clone(), log);
+            assert_reason_and_next(
+                "started",
+                &s,
+                "You approved its start",
+                "It runs as a new task",
+            );
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_task_waiting_for_approval_shows_its_reason_and_what_to_press() {
+        let mut waiting = fixture(&real_id(7), Path::new("."));
+        waiting.status = Status::NeedsApproval;
+        waiting.head_sha = Some(SHA.into());
+        waiting.reason = "risky change".into();
+        waiting.risky_paths = (0..20).map(|i| format!("auth/long-path-{i}.rs")).collect();
+        at_every_size(|_, size, log| {
+            let s = detail_state(size, None, waiting.clone(), log);
+            assert_reason_and_next("needs approval", &s, "risky change", "Press a to review");
+            let s = detail_state(size, None, quiet(waiting.clone()), log);
+            assert_reason_and_next(
+                "needs approval, nothing recorded",
+                &s,
+                "no reason recorded",
+                "Press a",
+            );
+        });
+    }
+
+    #[test]
+    fn a_blocked_task_shows_what_it_waits_for_and_how_to_open_the_agent() {
+        let mut blocked = fixture(&real_id(7), Path::new("."));
+        blocked.status = Status::Blocked;
+        blocked.reason = "the builder asked a question".into();
+        blocked.next = "answer it in the builder pane".into();
+        at_every_size(|_, size, log| {
+            let s = detail_state(size, None, blocked.clone(), log);
+            assert_reason_and_next(
+                "blocked",
+                &s,
+                "the builder asked a question",
+                "answer it in the builder pane",
+            );
+            let s = detail_state(size, None, quiet(blocked.clone()), log);
+            assert_reason_and_next(
+                "blocked, nothing recorded",
+                &s,
+                "The agent is waiting for you",
+                "Press o to open the agent",
+            );
+        });
+    }
+
+    #[test]
+    fn a_running_task_shows_its_step_and_what_you_can_do() {
+        let mut running = fixture(&real_id(7), Path::new("."));
+        running.status = Status::Running;
+        running.reason = "the reviewer is reading the diff".into();
+        running.next = "wait for the review".into();
+        at_every_size(|_, size, log| {
+            let s = detail_state(size, None, running.clone(), log);
+            assert_reason_and_next(
+                "running",
+                &s,
+                "the reviewer is reading the diff",
+                "wait for the review",
+            );
+            let s = detail_state(size, None, quiet(running.clone()), log);
+            assert_reason_and_next(
+                "running, nothing recorded",
+                &s,
+                "Working on the build stage",
+                "Wait, or press o",
+            );
+        });
+    }
+
+    #[test]
+    fn a_failed_task_shows_what_failed_and_what_to_do() {
+        let mut failed = fixture(&real_id(7), Path::new("."));
+        failed.status = Status::Failed;
+        failed.reason = "the check timed out".into();
+        failed.next = "igris continue it".into();
+        at_every_size(|_, size, log| {
+            let s = detail_state(size, None, failed.clone(), log);
+            assert_reason_and_next("failed", &s, "the check timed out", "igris continue it");
+            let s = detail_state(size, None, quiet(failed.clone()), log);
+            assert_reason_and_next(
+                "failed, nothing recorded",
+                &s,
+                "no reason recorded",
+                "Read igris status",
+            );
+        });
+    }
+
+    #[test]
+    fn an_interrupted_task_shows_that_home_was_closed_and_the_command_to_continue() {
+        let root = igris_core::testdir::make("detail-interrupted");
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        let id = real_id(7);
+        let mut r = fixture(&id, &root);
+        r.status = Status::Running;
+        r.workspace = "workspace".into();
+        std::fs::write(
+            root.join("tasks").join(format!("{id}.json")),
+            serde_json::to_vec(&r).unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("runs").join(&id)).unwrap();
+        std::fs::write(
+            root.join("runs").join(&id).join("interrupted"),
+            "1234567890",
+        )
+        .unwrap();
+        assert!(interrupted(Some(&root), &r));
+        at_every_size(|_, size, log| {
+            let s = detail_state(size, Some(&root), r.clone(), log);
+            assert_reason_and_next(
+                "interrupted",
+                &s,
+                "Home was closed while it ran",
+                &format!("igris continue {id}"),
+            );
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_finished_task_still_shows_a_reason_and_a_next_line() {
+        for status in [Status::Done, Status::Merged] {
+            let mut done = fixture(&real_id(7), Path::new("."));
+            done.status = status;
+            done.reason = "all checks passed".into();
+            done.next = "nothing more".into();
+            let s = detail_state((80, 24), None, done, false);
+            assert_reason_and_next("finished", &s, "all checks passed", "nothing more");
+        }
+    }
+
+    /// Eight tasks in the three groups, with real IDs, read from a real folder like the app does.
+    fn grouped_home(label: &str, size: (u16, u16)) -> (State, std::path::PathBuf) {
+        let root = igris_core::testdir::make(label);
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        let tasks = [
+            ("Merged the docs change", Status::Merged, 1),
+            ("Running the first build", Status::Running, 2),
+            ("Failed the flaky check", Status::Failed, 3),
+            ("Done the small fix", Status::Done, 4),
+            ("Blocked on a question", Status::Blocked, 5),
+            ("Running the second build", Status::Running, 6),
+            ("Approval of a risky merge", Status::NeedsApproval, 7),
+            ("Done the other fix", Status::Done, 8),
+        ];
+        for (task, status, n) in tasks {
+            let mut r = fixture(&real_id(n), &root);
+            r.task = task.into();
+            r.status = status;
+            r.workspace = "w".into();
+            if status == Status::NeedsApproval {
+                r.head_sha = Some(SHA.into());
+            }
+            std::fs::write(
+                root.join("tasks").join(format!("{}.json", r.id)),
+                serde_json::to_vec(&r).unwrap(),
+            )
+            .unwrap();
+        }
+        let mut s = State::new(size);
+        s.screen = super::super::state::Screen::Home;
+        s.home_view = HomeUi::load(&root, &root);
+        (s, root)
+    }
+
+    fn task_row(rows: &[String], task: &str) -> usize {
+        let hits: Vec<usize> = (0..rows.len())
+            .filter(|&y| rows[y].contains(task) && !rows[y].contains("Task:"))
+            .collect();
+        assert_eq!(hits.len(), 1, "{task}:\n{}", rows.join("\n"));
+        hits[0]
+    }
+
+    #[test]
+    fn tasks_are_grouped_as_needs_you_running_and_recent() {
+        let (mut s, root) = grouped_home("grouped", (100, 40));
+        let (b, hits) = render_home(&s, (100, 40), &Theme::detect(&Env::default()));
+        let rows: Vec<String> = (0..40).map(|y| row_text(&b, y)).collect();
+        let header = |word: &str| {
+            let ys: Vec<usize> = (0..rows.len())
+                .filter(|&y| rows[y].contains(&format!("│ {word}")))
+                .collect();
+            assert_eq!(ys.len(), 1, "{word}:\n{}", rows.join("\n"));
+            ys[0]
+        };
+        let (need, run, recent) = (header("Needs you"), header("Running ("), header("Recent"));
+        assert!(need < run && run < recent, "{}", rows.join("\n"));
+        for (task, lo, hi) in [
+            ("Failed the flaky check", need, run),
+            ("Blocked on a question", need, run),
+            ("Approval of a risky merge", need, run),
+            ("Running the first build", run, recent),
+            ("Running the second build", run, recent),
+            ("Done the small fix", recent, rows.len()),
+            ("Done the other fix", recent, rows.len()),
+            ("Merged the docs change", recent, rows.len()),
+        ] {
+            let y = task_row(&rows, task);
+            assert!(lo < y && y < hi, "{task} at {y} is outside {lo}..{hi}");
+        }
+        for (word, n) in [("Needs you", 3), ("Running (", 2), ("Recent", 3)] {
+            assert!(
+                rows[header(word)].contains(&format!("({n})")),
+                "{word} counts {n}: {}",
+                rows[header(word)]
+            );
+        }
+        // The list order is the order on screen, so the keys and the clicks agree.
+        let order: Vec<usize> = s
+            .home_view
+            .reports
+            .iter()
+            .map(|r| task_row(&rows, &r.task))
+            .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        // A header is not a task: nothing selects through it.
+        for y in [need, run, recent] {
+            let x = 30; // inside the panel, right of the rail
+            assert_eq!(hits.at(x, y as u16), None, "header row {y}");
+        }
+        // The first selected task is the newest one that needs you.
+        assert_eq!(s.home_view.reports[0].task, "Approval of a risky merge");
+        s.home_view.update(Action::Down);
+        assert_eq!(s.home_view.reports[1].task, "Blocked on a question");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_task_that_changes_group_moves_and_stays_selected() {
+        let (mut s, root) = grouped_home("regroup", (100, 40));
+        let id = real_id(2); // Running the first build
+        let at = s.home_view.reports.iter().position(|r| r.id == id).unwrap();
+        s.home_view.update(Action::Select(at));
+        let mut done = s.home_view.reports[at].clone();
+        done.status = Status::Done;
+        s.home_view.apply_log(LogView {
+            id: id.clone(),
+            report: Some(done),
+            ..Default::default()
+        });
+        assert_eq!(s.home_view.selected_id(), Some(id.as_str()));
+        let groups: Vec<Status> = s.home_view.reports.iter().map(|r| r.status).collect();
+        let last_running = groups.iter().rposition(|g| *g == Status::Running).unwrap();
+        let first_done = groups.iter().position(|g| *g == Status::Done).unwrap();
+        assert!(last_running < first_done, "{groups:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn grouped_home_is_usable_and_clickable_at_every_size() {
+        let t = Theme::detect(&Env::default());
+        for (size, log) in [(80, 24), (100, 30), (159, 45), (160, 45)]
+            .into_iter()
+            .flat_map(|size| [(size, false), (size, true)])
+        {
+            let (mut s, root) = grouped_home("grouped-sizes", size);
+            // The last task selected: the list scrolls and still shows it.
+            s.home_view.update(Action::End);
+            let last = s.home_view.reports.len() - 1;
+            // The app follows the selected task: its live log takes room under the detail.
+            if log {
+                let report = s.home_view.reports[last].clone();
+                s.home_view.apply_log(LogView {
+                    id: report.id.clone(),
+                    report: Some(report),
+                    ..Default::default()
+                });
+            }
+            let (b, hits) = render_home(&s, size, &t);
+            let rows: Vec<String> = (0..size.1).map(|y| row_text(&b, y)).collect();
+            let text = rows.join("\n");
+            assert!(
+                rows[size.1 as usize - 1].contains("quit"),
+                "{size:?}:\n{text}"
+            );
+            let selected = s.home_view.reports[last].task.clone();
+            let y = task_row(&rows, &selected);
+            assert!(rows[y].contains("> "), "{size:?} selected row:\n{text}");
+            // The header of the selected task's group is still above it.
+            // (With the log open at 80x24 the list has only two lines: no room for the header.)
+            assert!(
+                log && size == (80, 24) || text.contains("Recent ("),
+                "{size:?} log={log}:\n{text}"
+            );
+            // The detail of the selected task keeps its reason and its next action.
+            assert!(
+                text.contains("Reason: ") && text.contains("Next: "),
+                "{size:?}:\n{text}"
+            );
+            // Every task row that is shown is one line, and all of its columns are a click target.
+            let panel = super::super::layout::compute(Rect::new(0, 0, size.0, size.1), false).panel;
+            let inner = super::super::widgets::panel(&t, "", false).inner(panel);
+            for (i, r) in s.home_view.reports.iter().enumerate() {
+                let ys: Vec<usize> = (0..rows.len())
+                    .filter(|&y| rows[y].contains(&r.task) && !rows[y].contains("Task:"))
+                    .collect();
+                assert!(ys.len() <= 1, "{size:?}: {} wraps:\n{text}", r.task);
+                for y in ys {
+                    for x in inner.x..inner.right() {
+                        assert_eq!(
+                            hits.at(x, y as u16),
+                            Some(Action::Select(i)),
+                            "{size:?} {} x={x}",
+                            r.task
+                        );
+                    }
+                }
             }
             std::fs::remove_dir_all(root).unwrap();
         }
