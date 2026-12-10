@@ -370,11 +370,15 @@ fn approval_detail(report: &Report, home: Option<&Path>) -> String {
     let Some(sha) = &report.head_sha else {
         if let Some(run) = home.and_then(|h| started_as(h, &report.id)) {
             return format!(
-                "Task: {task}\nStatus: Started\nYou approved its start: it runs as a new task ({}). If it did not run, start it from a shell with igris run --approved.\nReason it was held: {reason}",
-                clean(&run)
+                "Task: {task}\nStatus: Started  ID: {id}\nYou approved its start: it runs as a new task ({}). If it did not run, start it from a shell with igris run --approved.\nReason it was held: {reason}",
+                clean(&run),
+                id = clean(&report.id)
             );
         }
-        return format!("Task: {task}\nStatus: Held before start\n{HELD_HOW}\nReason: {reason}");
+        return format!(
+            "Task: {task}\nStatus: Held before start  ID: {}\n{HELD_HOW}\nReason: {reason}",
+            clean(&report.id)
+        );
     };
     let paths = if report.risky_paths.is_empty() {
         "not recorded for this task; read the diff before approving.".to_owned()
@@ -392,7 +396,8 @@ fn approval_detail(report: &Report, home: Option<&Path>) -> String {
         line
     };
     format!(
-        "Task: {task}\nStatus: Needs approval\nReason: {reason}\nCommit: {}\nRisky paths: {paths}\nPress a to review and approve.",
+        "Task: {task}\nStatus: Needs approval  ID: {}\nReason: {reason}\nCommit: {}\nRisky paths: {paths}\nPress a to review and approve.",
+        clean(&report.id),
         clean(sha)
     )
 }
@@ -537,8 +542,16 @@ fn short_id(id: &str) -> String {
 /// a finished one is `Ok`, a running one `Info`. The word is always there, so colour is never the
 /// only cue.
 fn state_role(home: Option<&Path>, report: &Report) -> Role {
-    if interrupted(home, report) || held_before_start(report) {
+    if interrupted(home, report) {
         return Role::Bad;
+    }
+    // Held waits for you; a task whose start you approved already runs as a new one.
+    if held_before_start(report) {
+        return if display_status(home, report) == "Started" {
+            Role::Info
+        } else {
+            Role::Bad
+        };
     }
     match report.status {
         Status::Running => Role::Info,
@@ -2425,18 +2438,17 @@ mod tests {
 
     #[test]
     fn every_list_row_is_one_line_and_clickable_along_its_whole_width() {
-        for size in [(80, 24), (160, 45)] {
+        for width in [80u16, 100, 159, 160] {
+            let size = (width, 45);
             let s = rows_state(size);
             let (b, hits) = render_home(&s, size, &Theme::detect(&Env::default()));
-            let col =
-                |row: &str, needle: &str| row[..row.find(needle).unwrap()].chars().count() as u16;
-            for (i, (task, word)) in [
-                ("Fix the flaky", "Failed"),
-                ("Add pagination", "Done"),
-                ("Rename every", "Running"),
-            ]
-            .iter()
-            .enumerate()
+            // The row rectangle: the panel's inner width, from the layout and not from the hits.
+            let t = Theme::detect(&Env::default());
+            let panel = super::super::layout::compute(Rect::new(0, 0, size.0, size.1), false).panel;
+            let inner = super::super::widgets::panel(&t, "", false).inner(panel);
+            for (i, task) in ["Fix the flaky", "Add pagination", "Rename every"]
+                .iter()
+                .enumerate()
             {
                 let ys: Vec<u16> = (0..size.1)
                     .filter(|&y| {
@@ -2445,14 +2457,7 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(ys.len(), 1, "{size:?}: {task} is on exactly one row");
-                let row = row_text(&b, ys[0]);
-                let short = &real_id(i as u64 + 1)[36..];
-                // On the state word, in the middle of the task, and on the last character of the ID.
-                for x in [
-                    col(&row, word),
-                    col(&row, task) + 3,
-                    col(&row, short) + short.len() as u16 - 1,
-                ] {
+                for x in inner.x..inner.right() {
                     assert_eq!(
                         hits.at(x, ys[0]),
                         Some(Action::Select(i)),
@@ -2461,6 +2466,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_approval_detail_names_the_full_id() {
+        let root = igris_core::testdir::make("detail-full-id");
+        let id = real_id(7);
+        let mut waiting = fixture(&id, Path::new("."));
+        waiting.status = Status::NeedsApproval;
+        waiting.head_sha = Some(SHA.into());
+        let mut held = waiting.clone();
+        held.head_sha = None;
+        for (label, report, home, state) in [
+            ("Needs approval", &waiting, None, "Status: Needs approval"),
+            (
+                "Held before start",
+                &held,
+                Some(root.as_path()),
+                "Status: Held before start",
+            ),
+        ] {
+            let detail = approval_detail(report, home);
+            assert!(detail.contains(&id), "{label}: {detail}");
+            assert!(detail.contains(state), "{label}: {detail}");
+        }
+        claim_start(&root, &id, &real_id(8)).unwrap();
+        let detail = approval_detail(&held, Some(&root));
+        assert!(detail.contains("Status: Started"), "{detail}");
+        assert!(detail.contains(&id), "Started: {detail}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_started_task_is_not_painted_as_one_that_waits_for_you() {
+        let root = igris_core::testdir::make("role-started");
+        let mut held = fixture(&real_id(7), Path::new("."));
+        held.status = Status::NeedsApproval;
+        held.head_sha = None;
+        assert_eq!(display_status(Some(&root), &held), "Held before start");
+        assert_eq!(state_role(Some(&root), &held), Role::Bad);
+        claim_start(&root, &held.id, &real_id(8)).unwrap();
+        assert_eq!(display_status(Some(&root), &held), "Started");
+        assert_ne!(state_role(Some(&root), &held), Role::Bad);
+        assert_eq!(state_role(Some(&root), &held), Role::Info);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
