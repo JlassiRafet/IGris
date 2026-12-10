@@ -196,7 +196,28 @@ fn save_locked(
 pub fn save_report(home: &Path, r: &Report) -> Result<(), OrchError> {
     let lock = lock_report(home, &r.id, LOCK_WAIT)?;
     let before = load_report(home, &r.id).ok();
-    save_locked(home, r, before.as_ref(), Stop::Never, lock.held)
+    // The records are only added to, by whoever holds the lock. A snapshot taken before a record was
+    // added (an orchestrator holds a whole report) keeps the stored records; a list that is neither
+    // the stored one nor an extension of it is not merged, it is refused.
+    let mut keep;
+    let to_write = match &before {
+        Some(b) if b.approvals != r.approvals => {
+            if r.approvals.starts_with(&b.approvals) {
+                r
+            } else if b.approvals.starts_with(&r.approvals) {
+                keep = r.clone();
+                keep.approvals = b.approvals.clone();
+                &keep
+            } else {
+                return Err(OrchError::Invalid(format!(
+                    "the approval records of task {} on disk and in this copy differ: refusing to overwrite them",
+                    r.id
+                )));
+            }
+        }
+        _ => r,
+    };
+    save_locked(home, to_write, before.as_ref(), Stop::Never, lock.held)
 }
 
 /// Load the report, let `change` edit it, and save it, all under the task's lock, so that another
@@ -431,5 +452,60 @@ mod tests {
             !other.exists(),
             "with the lock held a dead writer's file is removed"
         );
+    }
+
+    /// A snapshot taken before an approval was recorded must not erase it when saved afterwards (an
+    /// orchestrator holds a whole report and does not know about records others add).
+    #[test]
+    fn a_stale_snapshot_keeps_the_approval_records_written_since() {
+        use crate::approval::{Approval, Binding, Kind, Method, Record};
+        let home = crate::testdir::make("store-stale-approvals");
+        let stale = report("t1-20", "old");
+        save_report(&home, &stale).unwrap();
+        update_report(&home, "t1-20", |r| {
+            r.approvals.push(Record::Approval(Approval {
+                id: "start-1".into(),
+                kind: Kind::Start,
+                task: "t1-20".into(),
+                repo: "x".into(),
+                target_ref: None,
+                base: None,
+                commit: None,
+                subject: "s".into(),
+                method: Method::Flag,
+                binding: Binding::Checked,
+                issued_at: 1,
+                expires_at: 2,
+            }));
+            Ok(())
+        })
+        .unwrap();
+        let mut newer = stale.clone();
+        newer.reason = "newer".into();
+        save_report(&home, &newer).unwrap();
+        let on_disk = load_report(&home, "t1-20").unwrap();
+        assert_eq!(
+            on_disk.reason, "newer",
+            "the snapshot's other fields are saved"
+        );
+        assert_eq!(on_disk.approvals.len(), 1, "the record was erased");
+        // A list that is neither the stored one nor an extension of it is refused, not merged.
+        let mut divergent = stale.clone();
+        divergent.approvals.push(Record::Approval(Approval {
+            id: "other".into(),
+            kind: Kind::Start,
+            task: "t1-20".into(),
+            repo: "x".into(),
+            target_ref: None,
+            base: None,
+            commit: None,
+            subject: "s".into(),
+            method: Method::Flag,
+            binding: Binding::Checked,
+            issued_at: 1,
+            expires_at: 2,
+        }));
+        assert!(save_report(&home, &divergent).is_err());
+        assert_eq!(load_report(&home, "t1-20").unwrap().approvals.len(), 1);
     }
 }

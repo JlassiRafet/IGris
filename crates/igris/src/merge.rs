@@ -3,23 +3,128 @@
 //! exactly what lands.
 
 use crate::herdr_of;
+use igris_core::approval::{
+    self, Approval, Binding, Facts, Intent, Kind, Method, Phase, Record, Transition,
+};
 use igris_core::config::Config;
 use igris_core::decide::log_outcome;
 use igris_core::git;
 use igris_core::herdr::Herdr;
-use igris_core::orchestrate::{Status, load_report, save_report};
+use igris_core::orchestrate::{OrchError, Report, Status, load_report, update_report};
 use serde_json::{Value, json};
 use std::error::Error;
 use std::path::Path;
 
+/// What `--approved` and `--approval-method` said, as IGris saw it: the method is what was
+/// observed, not who the person is.
+pub struct Yes {
+    pub approved: bool,
+    /// `flag` (the default) or `home_confirmation` (Home's box was answered).
+    pub home_confirmation: bool,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// A repository id that survives a rename of its folder: the first root commit.
+fn repo_id(repo: &Path) -> String {
+    let roots = git::run(repo, &["rev-list", "--max-parents=0", "HEAD"]).unwrap_or_default();
+    let mut roots: Vec<&str> = roots
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    roots.sort_unstable();
+    roots
+        .first()
+        .map_or_else(|| "unknown".to_string(), |r| format!("root:{r}"))
+}
+
+fn land_approvals(r: &Report) -> impl Iterator<Item = &Approval> {
+    r.approvals.iter().filter_map(|x| match x {
+        Record::Approval(a) if a.kind == Kind::Land => Some(a),
+        _ => None,
+    })
+}
+
+/// The outcome recorded for a task that was merged by a claim that finished: the commit it left.
+fn recorded_merge(r: &Report) -> Option<String> {
+    land_approvals(r)
+        .filter(|a| approval::phase(&r.approvals, &a.id) == Some(Phase::Succeeded))
+        .find_map(|a| {
+            r.approvals.iter().find_map(|x| match x {
+                Record::Transition(t) if t.approval == a.id && t.phase == Phase::Succeeded => {
+                    t.note.clone()
+                }
+                _ => None,
+            })
+        })
+}
+
+fn invalid(msg: impl Into<String>) -> OrchError {
+    OrchError::Invalid(msg.into())
+}
+
+/// The Land approval of this task that was claimed and has no outcome, if any.
+fn unfinished(r: &Report) -> Option<&Approval> {
+    land_approvals(r).find(|a| {
+        matches!(
+            approval::phase(&r.approvals, &a.id),
+            Some(Phase::Claimed | Phase::Unknown)
+        )
+    })
+}
+
+fn unfinished_message(r: &Report, a: &Approval) -> String {
+    format!(
+        "an earlier merge of task {} did not finish (approval {} was claimed and has no outcome): run `git log {}` in the repository to see whether it landed, then ask for help before trying again",
+        r.id, a.id, r.base
+    )
+}
+
 pub fn run(
     home: &Path,
     id: &str,
-    approved: bool,
+    yes: Yes,
     config: Option<&Path>,
     expect_commit: Option<&str>,
 ) -> Result<Value, Box<dyn Error>> {
-    let mut r = load_report(home, id)?;
+    let approved = yes.approved;
+    let r = load_report(home, id)?;
+    if approved {
+        say!("--approved does not identify the approver. Review the task and diff before merging.");
+    }
+    // A second submission of a task that is already merged returns what was recorded, for the
+    // commit that was merged and no other.
+    if r.status == Status::Merged
+        && let Some(commit) = recorded_merge(&r)
+    {
+        let landed = land_approvals(&r)
+            .find(|a| approval::phase(&r.approvals, &a.id) == Some(Phase::Succeeded))
+            .and_then(|a| a.commit.clone());
+        if let (Some(expected), Some(landed)) = (expect_commit, landed.as_deref())
+            && expected != landed
+        {
+            return Err(format!(
+                "task {id} was merged at {}, not at the expected commit {}",
+                &landed[..landed.len().min(8)],
+                expected.chars().take(8).collect::<String>()
+            )
+            .into());
+        }
+        say!("task {id} was already merged ({commit}); nothing was done");
+        return Ok(
+            json!({"id": id, "status": "merged", "already_merged": true, "branch": r.branch, "base": r.base, "commit": commit}),
+        );
+    }
+    // A claim with no outcome comes first: whatever else changed since (the branch may already be
+    // gone), a person looks at the repository before anything is tried again.
+    if let Some(a) = unfinished(&r) {
+        return Err(unfinished_message(&r, a).into());
+    }
     // A task that finished but touches risky paths waits for the owner's yes, given with --approved.
     let waits = r.status == Status::NeedsApproval && r.head_sha.is_some();
     let ready = (r.status == Status::Done || waits)
@@ -98,12 +203,69 @@ pub fn run(
     if git::is_dirty(&r.repo)? {
         return Err("the repo has uncommitted changes: commit or stash them before merging".into());
     }
-    git::run(&r.repo, &["merge", "--ff-only", &tip]).map_err(|e| {
-        format!("cannot fast-forward {} onto {}: {e}. The base moved: run the task again on the new base (a rebased branch is a different commit and was not reviewed)", r.branch, r.base)
-    })?;
+    // The approval and its claim are written (under the report's lock, flushed) before the ref
+    // moves: a process that dies after Git moved it leaves a claim with no outcome, which is
+    // inspected by a person and never repeated (design: docs/specs/2026-12-09-approvals-m2.md).
+    let target_ref = format!("refs/heads/{}", r.base);
+    if git::run(&r.repo, &["merge-base", "--is-ancestor", &tip, &target_ref]).is_ok() {
+        return Err(format!(
+            "task {id}: its commit {} is already on {}: there is nothing to merge",
+            &tip[..tip.len().min(8)],
+            r.base
+        )
+        .into());
+    }
+    let (approval_id, old_tip) = claim_land(home, &r, waits, yes.home_confirmation, &tip)?;
+    let read_tip = || {
+        git::run(&r.repo, &["rev-parse", &target_ref])
+            .map(|t| t.trim().to_string())
+            .ok()
+    };
+    // Nothing has moved yet: a base that moved since the claim is a plain refusal.
+    if read_tip().as_deref() != Some(old_tip.as_str()) {
+        let msg = format!(
+            "{} moved while the merge was being claimed: run `igris merge` again",
+            r.base
+        );
+        let _ = settle(home, id, &approval_id, Phase::Failed, &msg, false);
+        return Err(msg.into());
+    }
+    let merged = git::run(&r.repo, &["merge", "--ff-only", &tip]);
+    if let Err(e) = merged {
+        let msg = format!(
+            "cannot fast-forward {} onto {}: {e}. The base moved: run the task again on the new base (a rebased branch is a different commit and was not reviewed)",
+            r.branch, r.base
+        );
+        // Git can fail after it moved the ref. Only a ref that is still at the recorded tip proves
+        // it did not: anything else stays unknown and is not retried.
+        let phase = if read_tip().as_deref() == Some(old_tip.as_str()) {
+            Phase::Failed
+        } else {
+            Phase::Unknown
+        };
+        let _ = settle(home, id, &approval_id, phase, &msg, false);
+        return Err(msg.into());
+    }
+    // Fast-forwarding onto the claimed tip is the only thing this merge may have done.
+    let full = git::run(&r.repo, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_string();
     let commit = git::run(&r.repo, &["rev-parse", "--short", "HEAD"])?
         .trim()
         .to_string();
+    if full != tip {
+        let msg = format!(
+            "{} is at {} after the merge, not at the task's commit {}: it moved while merging; inspect `git log {}`",
+            r.base,
+            &full[..full.len().min(8)],
+            &tip[..tip.len().min(8)],
+            r.base
+        );
+        let _ = settle(home, id, &approval_id, Phase::Unknown, &msg, false);
+        return Err(msg.into());
+    }
+    // The outcome is written as soon as the ref has moved, before the cleanup that can take time.
+    settle(home, id, &approval_id, Phase::Succeeded, &commit, true)?;
 
     // The work is merged; cleanup problems are reported, not fatal.
     let cleanup = match herdr.remove_worktree(&r.workspace, &r.worktree) {
@@ -124,9 +286,6 @@ pub fn run(
         },
     };
 
-    r.status = Status::Merged;
-    r.next.clear();
-    save_report(home, &r)?;
     log_outcome(
         &home.join("decisions.jsonl"),
         id,
@@ -139,6 +298,13 @@ pub fn run(
             // commit (`igris merge --approved`, required when the task waited for it).
             "start_approved": r.approved,
             "commit_approved": approved,
+            "approval_method": if !waits {
+                "none_required"
+            } else if yes.home_confirmation {
+                "home_confirmation"
+            } else {
+                "flag"
+            },
         }),
     )?;
     say!(
@@ -149,6 +315,122 @@ pub fn run(
     Ok(
         json!({"id": id, "status": "merged", "branch": r.branch, "base": r.base, "commit": commit, "cleanup": cleanup}),
     )
+}
+
+/// Issue the Land approval for this commit and claim it, as one locked step on the report. Returns
+/// its id. Refuses when an earlier claim of this task has no outcome (a person inspects), and when
+/// the records are not ones IGris could have written.
+fn claim_land(
+    home: &Path,
+    seen: &Report,
+    waits: bool,
+    from_home: bool,
+    tip: &str,
+) -> Result<(String, String), OrchError> {
+    let method = match (waits, from_home) {
+        (false, _) => Method::NoneRequired,
+        (true, true) => Method::HomeConfirmation,
+        (true, false) => Method::Flag,
+    };
+    update_report(home, &seen.id, |r| {
+        // What was read before the lock is still what is here.
+        if r.status != seen.status || r.head_sha != seen.head_sha {
+            return Err(invalid(format!(
+                "task {} changed while it was being merged: run `igris merge` again",
+                r.id
+            )));
+        }
+        if !approval::well_formed(&r.approvals) {
+            return Err(invalid(format!(
+                "the approval records of task {} are not in a valid order: inspect {}.json before merging",
+                r.id, r.id
+            )));
+        }
+        if let Some(a) = unfinished(r) {
+            return Err(invalid(unfinished_message(r, a)));
+        }
+        let target_ref = format!("refs/heads/{}", r.base);
+        let old_tip = git::run(&r.repo, &["rev-parse", &target_ref])
+            .map(|t| t.trim().to_string())
+            .map_err(|e| invalid(format!("cannot read {target_ref}: {e}")))?;
+        let review = format!(
+            "{}@{}",
+            r.verdict.as_deref().unwrap_or(""),
+            r.reviewed_sha.as_deref().unwrap_or("")
+        );
+        let checks = format!("exit {:?} for {tip}", r.checks.exit);
+        let facts = Facts {
+            task: r.id.clone(),
+            repo: repo_id(&r.repo),
+            target_ref: target_ref.clone(),
+            base: old_tip.clone(),
+            commit: tip.to_string(),
+            subject: approval::land_subject(&r.risky_paths, &review, &checks),
+            review_approved: r.verdict.as_deref() == Some("approve"),
+            checks_pass_for_commit: r.checks.exit == Some(0) && r.head_sha.as_deref() == Some(tip),
+            task_live: matches!(r.status, Status::Done | Status::NeedsApproval),
+        };
+        let at = now();
+        let aid = format!("land-{}", land_approvals(r).count() + 1);
+        let issued = Approval {
+            id: aid.clone(),
+            kind: Kind::Land,
+            task: facts.task.clone(),
+            repo: facts.repo.clone(),
+            target_ref: Some(target_ref.clone()),
+            base: Some(old_tip.clone()),
+            commit: Some(tip.to_string()),
+            subject: facts.subject.clone(),
+            method,
+            binding: Binding::Checked,
+            issued_at: at,
+            expires_at: at + approval::ttl(Kind::Land, method),
+        };
+        approval::append(&mut r.approvals, Record::Approval(issued))
+            .map_err(|e| invalid(e.to_string()))?;
+        let intent = Intent {
+            target_ref,
+            expected_old_tip: old_tip,
+            intended_new_tip: tip.to_string(),
+        };
+        approval::claim(&mut r.approvals, &aid, Kind::Land, &facts, at, Some(intent)).map_err(
+            |e| match e {
+                approval::ClaimError::Refused(why) => invalid(format!("approval {aid}: {why}")),
+                approval::ClaimError::Invalid(why) => invalid(why.to_string()),
+            },
+        )?;
+        Ok((aid, facts.base))
+    })
+}
+
+/// Record how the claim ended. With `merged` the task becomes `merged` in the same locked write.
+fn settle(
+    home: &Path,
+    id: &str,
+    approval_id: &str,
+    phase: Phase,
+    note: &str,
+    merged: bool,
+) -> Result<(), OrchError> {
+    update_report(home, id, |r| {
+        let at = now();
+        approval::append(
+            &mut r.approvals,
+            Record::Transition(Transition {
+                approval: approval_id.to_string(),
+                phase,
+                at,
+                intent: None,
+                note: Some(note.to_string()),
+            }),
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        if merged {
+            r.status = Status::Merged;
+            r.next.clear();
+        }
+        Ok(())
+    })
 }
 
 /// The files that keep Herdr from removing `worktree`. None when git no longer tracks the folder:

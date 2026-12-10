@@ -1510,3 +1510,340 @@ fn events_ignores_a_link_in_the_place_of_a_task_folder_or_its_event_file() {
     let ids: Vec<_> = got.iter().map(|l| l["id"].as_str().unwrap()).collect();
     assert_eq!(ids, [format!("{a}:1")]);
 }
+
+// ---- M2 slice 2: `igris merge` records the approval, the claim and the outcome in the report ----
+
+fn report_of(e: &Env, id: &str) -> Value {
+    let p = e.home.join("tasks").join(format!("{id}.json"));
+    serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
+}
+
+/// A finished risky task whose worktree is gone, ready for `igris merge --approved`.
+fn waiting_task(e: &Env) -> (String, String) {
+    e.fake.on("worktree-remove", "worktree-remove.json");
+    let id = finished_task(e);
+    edit_report(e, &id, |r| {
+        r["status"] = json!("needs_approval");
+        r["reason"] = json!("the work touches risky paths: db/migrations/001.sql");
+        r["risky_paths"] = json!(["db/migrations/001.sql"]);
+    });
+    let wt = e.repo.parent().unwrap().join("wt");
+    let head = git(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+    git(
+        &e.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    (id, head)
+}
+
+#[test]
+fn an_approved_merge_records_the_approval_the_claim_and_the_outcome() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    let base_tip = git(&e.repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    let o = e.igris(&[
+        "merge",
+        &id,
+        "--approved",
+        &format!("--expect-commit={head}"),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{} {}", json_of(&o), stderr(&o));
+    // stdout is the same one JSON line as before: the records add nothing to it.
+    let v = json_of(&o);
+    assert_eq!(v["status"], "merged");
+    assert!(v.get("approval").is_none());
+    // stderr says what --approved is not.
+    assert!(
+        stderr(&o).contains(
+            "--approved does not identify the approver. Review the task and diff before merging."
+        ),
+        "{}",
+        stderr(&o)
+    );
+    let r = report_of(&e, &id);
+    assert_eq!(r["status"], "merged");
+    let recs = r["approvals"].as_array().unwrap();
+    assert_eq!(recs.len(), 3, "{recs:?}");
+    let a = &recs[0];
+    assert_eq!(
+        (a["entry"].as_str(), a["kind"].as_str()),
+        (Some("approval"), Some("land"))
+    );
+    assert_eq!(a["method"], "flag");
+    assert_eq!(a["binding"], "checked");
+    assert_eq!(a["task"], id.as_str());
+    assert_eq!(a["ref"], "refs/heads/main");
+    assert_eq!(a["base"], base_tip.as_str());
+    assert_eq!(a["commit"], head.as_str());
+    let (issued, expires) = (
+        a["issued_at"].as_u64().unwrap(),
+        a["expires_at"].as_u64().unwrap(),
+    );
+    assert_eq!(expires - issued, 3_600, "keyboard land lasts one hour");
+    let c = &recs[1];
+    assert_eq!(
+        (c["entry"].as_str(), c["phase"].as_str()),
+        (Some("transition"), Some("claimed"))
+    );
+    assert_eq!(c["intent"]["target_ref"], "refs/heads/main");
+    assert_eq!(c["intent"]["expected_old_tip"], base_tip.as_str());
+    assert_eq!(c["intent"]["intended_new_tip"], head.as_str());
+    let s = &recs[2];
+    assert_eq!(s["phase"], "succeeded");
+    assert_eq!(s["approval"], a["id"]);
+    assert!(s["at"].as_u64().unwrap() >= c["at"].as_u64().unwrap());
+    // The decision log says which method was seen.
+    let log = fs::read_to_string(e.home.join("decisions.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(last["outcome"]["approval_method"], "flag");
+    assert_eq!(last["outcome"]["commit_approved"], true);
+}
+
+#[test]
+fn home_says_so_when_its_box_was_answered() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    let o = e.igris(&[
+        "merge",
+        &id,
+        "--approved",
+        "--approval-method=home_confirmation",
+        &format!("--expect-commit={head}"),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{} {}", json_of(&o), stderr(&o));
+    assert_eq!(
+        report_of(&e, &id)["approvals"][0]["method"],
+        "home_confirmation"
+    );
+    // Not a documented option: it does not show in --help.
+    let h = e.raw(&["merge", "--help"], &[]);
+    assert!(!String::from_utf8_lossy(&h.stdout).contains("approval-method"));
+    // And only the two known words are accepted.
+    let (id2, _) = (id.clone(), 0);
+    let bad = e.igris(&["merge", &id2, "--approved", "--approval-method=signed"]);
+    assert_ne!(bad.status.code(), Some(0));
+}
+
+#[test]
+fn a_task_that_needed_no_approval_records_none_required_and_no_yes() {
+    let e = env();
+    e.fake.on("worktree-remove", "worktree-remove.json");
+    let id = finished_task(&e);
+    let wt = e.repo.parent().unwrap().join("wt");
+    git(
+        &e.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    let o = e.igris(&["merge", &id]);
+    assert_eq!(o.status.code(), Some(0), "{} {}", json_of(&o), stderr(&o));
+    assert!(
+        !stderr(&o).contains("does not identify the approver"),
+        "{}",
+        stderr(&o)
+    );
+    let r = report_of(&e, &id);
+    assert_eq!(r["approvals"][0]["method"], "none_required");
+    assert_eq!(r["approvals"][0]["binding"], "checked");
+    assert_eq!(r["approvals"][2]["phase"], "succeeded");
+}
+
+#[test]
+fn a_second_submission_returns_the_recorded_outcome_and_merges_nothing_again() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    let first = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(first.status.code(), Some(0), "{}", json_of(&first));
+    let tip = git(&e.repo, &["rev-parse", "HEAD"]);
+    let before = report_of(&e, &id);
+    let second = e.igris(&[
+        "merge",
+        &id,
+        "--approved",
+        &format!("--expect-commit={head}"),
+    ]);
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "{} {}",
+        json_of(&second),
+        stderr(&second)
+    );
+    let v = json_of(&second);
+    assert_eq!(
+        (v["status"].as_str(), v["already_merged"].as_bool()),
+        (Some("merged"), Some(true))
+    );
+    assert_eq!(v["commit"], json_of(&first)["commit"]);
+    assert_eq!(
+        git(&e.repo, &["rev-parse", "HEAD"]),
+        tip,
+        "nothing merged again"
+    );
+    assert_eq!(
+        report_of(&e, &id),
+        before,
+        "the second submission wrote nothing"
+    );
+}
+
+#[test]
+fn a_merge_that_did_not_finish_is_not_repeated_and_a_person_is_told_to_look() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    let base_tip = git(&e.repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    // What a crash after the claim leaves: an approval and a claim, no outcome.
+    edit_report(&e, &id, |r| {
+        r["approvals"] = json!([
+            {"entry": "approval", "id": "land-1", "kind": "land", "task": id, "repo": "x",
+             "ref": "refs/heads/main", "base": base_tip, "commit": head, "subject": "x",
+             "method": "flag", "binding": "checked", "issued_at": 1, "expires_at": 3601},
+            {"entry": "transition", "approval": "land-1", "phase": "claimed", "at": 2,
+             "intent": {"target_ref": "refs/heads/main", "expected_old_tip": base_tip, "intended_new_tip": head}}
+        ]);
+    });
+    let o = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
+    let err = json_of(&o)["error"].as_str().unwrap().to_string();
+    assert!(
+        err.contains("did not finish") && err.contains("git log"),
+        "{err}"
+    );
+    assert!(!e.repo.join("a.txt").exists(), "nothing merged on a guess");
+    assert_eq!(
+        report_of(&e, &id)["approvals"].as_array().unwrap().len(),
+        2,
+        "nothing was added"
+    );
+}
+
+#[test]
+fn a_merge_that_fails_records_the_failure_and_the_next_yes_is_a_new_approval() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    // The base moves on, so the task branch cannot fast-forward onto it.
+    fs::write(e.repo.join("other.txt"), "x").unwrap();
+    git(&e.repo, &["add", "."]);
+    git(&e.repo, &["commit", "-q", "-m", "base moved"]);
+    let o = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
+    let r = report_of(&e, &id);
+    assert_eq!(
+        r["status"], "needs_approval",
+        "a failed merge is not a merged task"
+    );
+    let recs = r["approvals"].as_array().unwrap();
+    assert_eq!(recs.len(), 3, "{recs:?}");
+    assert_eq!(recs[2]["phase"], "failed");
+    assert!(
+        recs[2]["note"]
+            .as_str()
+            .unwrap()
+            .contains("cannot fast-forward"),
+        "{recs:?}"
+    );
+    // A failed approval is used up: trying again needs a yes again, recorded as another approval.
+    let again = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(again.status.code(), Some(1), "{}", json_of(&again));
+    let recs = report_of(&e, &id)["approvals"].as_array().unwrap().clone();
+    assert_eq!(recs.len(), 6, "{recs:?}");
+    assert_ne!(recs[0]["id"], recs[3]["id"]);
+    assert_eq!(recs[3]["commit"], head.as_str());
+}
+
+#[test]
+fn a_report_that_has_records_but_not_ones_igris_could_have_written_is_refused() {
+    let e = env();
+    let (id, _) = waiting_task(&e);
+    edit_report(&e, &id, |r| {
+        r["approvals"] =
+            json!([{"entry": "transition", "approval": "ghost", "phase": "succeeded", "at": 5}]);
+    });
+    let o = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
+    assert!(
+        json_of(&o)["error"]
+            .as_str()
+            .unwrap()
+            .contains("approval records"),
+        "{}",
+        json_of(&o)
+    );
+    assert!(!e.repo.join("a.txt").exists());
+}
+
+#[test]
+fn an_unfinished_merge_is_reported_even_after_the_task_branch_was_cleaned_up() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    let base_tip = git(&e.repo, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    // Crashed after the ref moved and after the cleanup deleted the branch, before the outcome.
+    git(&e.repo, &["merge", "--ff-only", &head]);
+    git(&e.repo, &["branch", "-D", &format!("igris/{id}")]);
+    edit_report(&e, &id, |r| {
+        r["approvals"] = json!([
+            {"entry": "approval", "id": "land-1", "kind": "land", "task": id, "repo": "x",
+             "ref": "refs/heads/main", "base": base_tip, "commit": head, "subject": "x",
+             "method": "flag", "binding": "checked", "issued_at": 1, "expires_at": 3601},
+            {"entry": "transition", "approval": "land-1", "phase": "claimed", "at": 2,
+             "intent": {"target_ref": "refs/heads/main", "expected_old_tip": base_tip, "intended_new_tip": head}}
+        ]);
+    });
+    let o = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
+    let err = json_of(&o)["error"].as_str().unwrap().to_string();
+    assert!(
+        err.contains("did not finish") && err.contains("git log"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_second_submission_for_another_commit_is_refused_and_still_prints_the_approved_line() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    assert_eq!(
+        e.igris(&["merge", &id, "--approved"]).status.code(),
+        Some(0)
+    );
+    let other = "0".repeat(40);
+    let o = e.igris(&[
+        "merge",
+        &id,
+        "--approved",
+        &format!("--expect-commit={other}"),
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
+    let err = json_of(&o)["error"].as_str().unwrap().to_string();
+    assert!(
+        err.contains(&head[..8]) && err.contains("00000000"),
+        "{err}"
+    );
+    assert!(
+        stderr(&o).contains("does not identify the approver"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn a_commit_that_is_already_on_the_base_is_not_claimed_or_called_merged() {
+    let e = env();
+    let (id, head) = waiting_task(&e);
+    // Someone landed it by hand: the base already holds the task's commit.
+    git(&e.repo, &["merge", "--ff-only", &head]);
+    let before = report_of(&e, &id);
+    let o = e.igris(&["merge", &id, "--approved"]);
+    assert_eq!(o.status.code(), Some(1), "{}", json_of(&o));
+    assert!(
+        json_of(&o)["error"].as_str().unwrap().contains("already"),
+        "{}",
+        json_of(&o)
+    );
+    assert_eq!(report_of(&e, &id), before, "nothing was recorded");
+}
