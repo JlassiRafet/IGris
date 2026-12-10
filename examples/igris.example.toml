@@ -8,7 +8,7 @@ builder_args = []         # extra arguments for the builder, after `--`. An agen
 # reviewer_args = ["--sandbox", "read-only"]   # default depends on the reviewer: codex and claude are read-only
 
 [checks]
-command = "npm test"      # REQUIRED. Runs under `sh -c` in its own pane; exit code 0 means pass.
+command = "npm test"      # REQUIRED. Runs under `sh -c` (`cmd.exe /c` on Windows) in its own pane; exit code 0 means pass.
 timeout_s = 900
 
 [policy]
