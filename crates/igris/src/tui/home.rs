@@ -5,6 +5,7 @@ use ratatui::{
     Frame,
     buffer::Buffer,
     layout::Rect,
+    text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
 use std::path::{Component, Path, PathBuf};
@@ -369,11 +370,15 @@ fn approval_detail(report: &Report, home: Option<&Path>) -> String {
     let Some(sha) = &report.head_sha else {
         if let Some(run) = home.and_then(|h| started_as(h, &report.id)) {
             return format!(
-                "Task: {task}\nStatus: Started\nYou approved its start: it runs as a new task ({}). If it did not run, start it from a shell with igris run --approved.\nReason it was held: {reason}",
-                clean(&run)
+                "Task: {task}\nStatus: Started  ID: {id}\nYou approved its start: it runs as a new task ({}). If it did not run, start it from a shell with igris run --approved.\nReason it was held: {reason}",
+                clean(&run),
+                id = clean(&report.id)
             );
         }
-        return format!("Task: {task}\nStatus: Held before start\n{HELD_HOW}\nReason: {reason}");
+        return format!(
+            "Task: {task}\nStatus: Held before start  ID: {}\n{HELD_HOW}\nReason: {reason}",
+            clean(&report.id)
+        );
     };
     let paths = if report.risky_paths.is_empty() {
         "not recorded for this task; read the diff before approving.".to_owned()
@@ -391,7 +396,8 @@ fn approval_detail(report: &Report, home: Option<&Path>) -> String {
         line
     };
     format!(
-        "Task: {task}\nStatus: Needs approval\nReason: {reason}\nCommit: {}\nRisky paths: {paths}\nPress a to review and approve.",
+        "Task: {task}\nStatus: Needs approval  ID: {}\nReason: {reason}\nCommit: {}\nRisky paths: {paths}\nPress a to review and approve.",
+        clean(&report.id),
         clean(sha)
     )
 }
@@ -523,6 +529,91 @@ fn display_status(home: Option<&Path>, report: &Report) -> &'static str {
     } else {
         status(report.status)
     }
+}
+
+/// The last eight characters of a run ID: enough to tell tasks apart in a list. A run ID is 44
+/// characters, so the full one stays in the detail of the selected task.
+fn short_id(id: &str) -> String {
+    let n = id.chars().count();
+    id.chars().skip(n.saturating_sub(8)).collect()
+}
+
+/// How a state word is painted: a task that waits for you is `Bad` (bold when there is no colour),
+/// a finished one is `Ok`, a running one `Info`. The word is always there, so colour is never the
+/// only cue.
+fn state_role(home: Option<&Path>, report: &Report) -> Role {
+    if interrupted(home, report) {
+        return Role::Bad;
+    }
+    // Held waits for you; a task whose start you approved already runs as a new one.
+    if held_before_start(report) {
+        return if display_status(home, report) == "Started" {
+            Role::Info
+        } else {
+            Role::Bad
+        };
+    }
+    match report.status {
+        Status::Running => Role::Info,
+        Status::Done | Status::Merged => Role::Ok,
+        Status::Blocked | Status::Failed | Status::NeedsApproval => Role::Bad,
+    }
+}
+
+/// The detail's second line: the state and the full ID, cut to `width` columns.
+fn status_line(t: &Theme, home: Option<&Path>, report: &Report, width: usize) -> String {
+    widgets::fit(
+        t,
+        &format!(
+            "Status: {}  ID: {}",
+            display_status(home, report),
+            clean(&report.id)
+        ),
+        width,
+    )
+}
+
+/// One list row, never wider than `width` and never wrapped: the marker, the state word, the task
+/// (cut with an ellipsis when long), then the file count and the short ID, muted. When the row is
+/// narrow the ID goes first, then the file count, so the task keeps its room.
+#[allow(clippy::too_many_arguments)]
+fn list_row(
+    t: &Theme,
+    width: usize,
+    selected: bool,
+    state_width: usize,
+    word: &str,
+    role: Role,
+    task: &str,
+    files: usize,
+    id: &str,
+) -> Line<'static> {
+    use unicode_width::UnicodeWidthStr;
+    let plural = if files == 1 { "" } else { "s" };
+    let lead = 2 + state_width + 2;
+    let mut right = format!("{files} file{plural}  {}", short_id(id));
+    if width.saturating_sub(lead + right.width() + 2) < 12 {
+        right = format!("{files} file{plural}");
+    }
+    if width.saturating_sub(lead + right.width() + 2) < 12 {
+        right.clear();
+    }
+    let gap = if right.is_empty() { 0 } else { 2 };
+    let task_width = width.saturating_sub(lead + right.width() + gap);
+    let task = widgets::fit(t, task, task_width);
+    let pad = task_width.saturating_sub(task.width());
+    let body = t.style(if selected { Role::Text } else { Role::Dim });
+    let mut spans = vec![
+        Span::styled(if selected { "> " } else { "  " }, body),
+        Span::styled(format!("{word:<state_width$}"), t.style(role)),
+        Span::raw("  "),
+        Span::styled(format!("{task}{}", " ".repeat(pad)), body),
+    ];
+    if !right.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(right, t.style(Role::Dim)));
+    }
+    Line::from(spans)
 }
 
 impl HomeUi {
@@ -997,13 +1088,13 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
             approval_detail(report, ui.home.as_deref())
         } else {
             format!(
-                "Task: {}\nStatus: {}\nNext: {}\nReason: {}",
+                "Task: {}\n{}\nNext: {}\nReason: {}",
                 widgets::fit(
                     t,
                     &clean(&report.task),
                     area.width.saturating_sub(6) as usize
                 ),
-                display_status(ui.home.as_deref(), report),
+                status_line(t, ui.home.as_deref(), report, area.width as usize),
                 if interrupted(ui.home.as_deref(), report) {
                     format!(
                         "Home was closed while it ran; run igris continue {}",
@@ -1056,6 +1147,14 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         area.height -= height;
     }
     let offset = (ui.selected + 1).saturating_sub(list_height as usize);
+    let state_width = ui
+        .reports
+        .iter()
+        .skip(offset)
+        .take(list_height as usize)
+        .map(|r| display_status(ui.home.as_deref(), r).chars().count())
+        .max()
+        .unwrap_or(0);
     for (i, report) in ui
         .reports
         .iter()
@@ -1064,28 +1163,19 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
         .take(list_height as usize)
     {
         let row = Rect::new(area.x, area.y + (i - offset) as u16, area.width, 1);
-        let count = report.files_changed.len();
-        let prefix = format!(
-            "{} {} | {} | {} file{} | ",
-            if i == ui.selected { ">" } else { " " },
-            clean(&report.id),
-            display_status(ui.home.as_deref(), report),
-            count,
-            if count == 1 { "" } else { "s" }
-        );
-        let text = widgets::fit(
+        let word = display_status(ui.home.as_deref(), report);
+        let line = list_row(
             t,
-            &format!("{prefix}{}", clean(&report.task)),
             row.width as usize,
+            i == ui.selected,
+            state_width,
+            word,
+            state_role(ui.home.as_deref(), report),
+            &clean(&report.task),
+            report.files_changed.len(),
+            &report.id,
         );
-        f.render_widget(
-            Paragraph::new(text).style(t.style(if i == ui.selected {
-                Role::Text
-            } else {
-                Role::Dim
-            })),
-            row,
-        );
+        f.render_widget(Paragraph::new(line), row);
         if clickable {
             hits.add(row, Action::Select(i));
         }
@@ -1144,11 +1234,7 @@ pub fn draw(f: &mut Frame, area: Rect, s: &State, t: &Theme, hits: &mut HitMap, 
             &format!("Task: {}", clean(&report.task)),
             detail.width as usize,
         ),
-        widgets::fit(
-            t,
-            &format!("Status: {}", display_status(ui.home.as_deref(), report)),
-            detail.width as usize,
-        ),
+        status_line(t, ui.home.as_deref(), report, detail.width as usize),
     ];
     let heading_height = detail.height.min(2);
     f.render_widget(
@@ -1567,7 +1653,7 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(future))
             .unwrap();
         let view = render();
-        assert!(view.contains("| Interrupted |"), "{view}");
+        assert!(view.contains("> Interrupted"), "{view}");
         assert!(view.contains("Status: Interrupted"), "{view}");
         assert!(view.contains("Home was closed while it ran"), "{view}");
         assert!(view.contains("igris continue task-id"), "{view}");
@@ -1628,7 +1714,7 @@ mod tests {
                     }
                 }
                 let view = screen(&s);
-                assert!(view.contains("| Running |"), "{view}");
+                assert!(view.contains("> Running"), "{view}");
                 assert!(view.contains("Status: Running"), "{view}");
                 assert!(
                     view.contains("Reason: Workspace setup incomplete"),
@@ -2216,8 +2302,214 @@ mod tests {
         let text: String = (0..24)
             .flat_map(|y| (0..80).map(move |x| b[(x, y)].symbol()))
             .collect();
-        assert!(text.contains("1 file |"), "{text}");
-        assert!(text.contains("2 files |"), "{text}");
+        assert!(text.contains("1 file "), "{text}");
+        assert!(!text.contains("1 files"), "{text}");
+        assert!(text.contains("2 files "), "{text}");
+    }
+
+    /// A run ID as `new_run_id` makes it: 44 characters.
+    fn real_id(n: u64) -> String {
+        super::super::run_id_parts(1_765_312_345, 123_456_789 + n as u32, 4242, n)
+    }
+
+    /// Three tasks with real IDs: failed, done, and a running one with a very long task text.
+    fn rows_state(size: (u16, u16)) -> State {
+        let mut s = State::new(size);
+        s.screen = super::super::state::Screen::Home;
+        let mut failed = fixture(&real_id(1), Path::new("."));
+        failed.task = "Fix the flaky login test".into();
+        failed.status = Status::Failed;
+        let mut done = fixture(&real_id(2), Path::new("."));
+        done.task = "Add pagination to the users list".into();
+        done.status = Status::Done;
+        let mut running = fixture(&real_id(3), Path::new("."));
+        running.task = "Rename every handler so that it matches the new naming rules ".repeat(4);
+        running.status = Status::Running;
+        s.home_view.reports = vec![failed, done, running];
+        s
+    }
+
+    fn render_home(s: &State, size: (u16, u16), t: &Theme) -> (Buffer, HitMap) {
+        let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+        let mut hits = HitMap::default();
+        terminal.draw(|f| draw(f, s, t, &mut hits)).unwrap();
+        (terminal.backend().buffer().clone(), hits)
+    }
+
+    fn row_text(b: &Buffer, y: u16) -> String {
+        (0..b.area.width).map(|x| b[(x, y)].symbol()).collect()
+    }
+
+    #[test]
+    fn list_rows_lead_with_the_state_and_the_task_and_end_with_the_files_and_a_short_id() {
+        for size in [(80, 24), (100, 30), (159, 45), (160, 45)] {
+            let s = rows_state(size);
+            let (b, _) = render_home(&s, size, &Theme::detect(&Env::default()));
+            let rows: Vec<String> = (0..size.1).map(|y| row_text(&b, y)).collect();
+            for (task, word, n) in [
+                ("Fix the flaky login test", "Failed", 1),
+                ("Add pagination to the users list", "Done", 2),
+            ] {
+                let row = rows
+                    .iter()
+                    .find(|r| r.contains(task) && !r.contains("Task:"))
+                    .unwrap_or_else(|| panic!("{size:?}: no row for {task}:\n{}", rows.join("\n")));
+                let (w, t, f) = (row.find(word), row.find(task), row.find("file"));
+                assert!(
+                    matches!((w, t, f), (Some(w), Some(t), Some(f)) if w < t && t < f),
+                    "{size:?}: want state, then task, then files in {row:?}"
+                );
+                let short = &real_id(n)[36..];
+                assert!(
+                    matches!((row.find(short), row.find("file")), (Some(i), Some(f)) if i > f),
+                    "{size:?}: the short ID {short} follows the file count in {row:?}"
+                );
+            }
+            // The 44-character ID is in no list row (that keeps room for the task). Only the
+            // selected task's detail names its full ID, on the line that says "ID:".
+            for n in [2, 3] {
+                assert!(
+                    !rows.iter().any(|r| r.contains(&real_id(n))),
+                    "{size:?}: an unselected task shows its full ID"
+                );
+            }
+            let with_first: Vec<&String> =
+                rows.iter().filter(|r| r.contains(&real_id(1))).collect();
+            assert!(
+                matches!(with_first.as_slice(), [r] if r.contains("ID:")),
+                "{size:?}: only the detail has the full ID: {with_first:?}"
+            );
+            // A very long task is cut with an ellipsis and the right-hand column survives it.
+            let long = rows
+                .iter()
+                .find(|r| r.contains("Rename every handler") && !r.contains("Task:"))
+                .unwrap();
+            assert!(
+                long.contains('\u{2026}') && long.contains("file"),
+                "{size:?}: {long:?}"
+            );
+            // The selected task shows its full ID in the detail.
+            assert!(
+                rows.join("\n").contains(&real_id(1)),
+                "{size:?}: the detail names the full ID"
+            );
+        }
+    }
+
+    #[test]
+    fn the_state_word_carries_its_role_and_only_the_selected_task_is_bright() {
+        let size = (100, 30);
+        let t = Theme {
+            depth: super::super::theme::ColorDepth::True,
+            glyphs: super::super::theme::Glyphs::Unicode,
+            motion: false,
+        };
+        let s = rows_state(size);
+        let (b, _) = render_home(&s, size, &t);
+        let cell_fg = |text: &str, needle: &str| {
+            let y = (0..size.1)
+                .find(|&y| {
+                    let r = row_text(&b, y);
+                    r.contains(text) && !r.contains("Task:")
+                })
+                .unwrap();
+            let row = row_text(&b, y);
+            let x = row[..row.find(needle).unwrap()].chars().count() as u16;
+            b[(x, y)].fg
+        };
+        assert_eq!(
+            cell_fg("Fix the flaky", "Failed"),
+            t.style(Role::Bad).fg.unwrap()
+        );
+        assert_eq!(
+            cell_fg("Add pagination", "Done"),
+            t.style(Role::Ok).fg.unwrap()
+        );
+        // Selected (first) row's task is plain text; the others are dim.
+        assert_eq!(
+            cell_fg("Fix the flaky", "Fix the flaky"),
+            t.backdrop().fg.unwrap()
+        );
+        assert_eq!(
+            cell_fg("Add pagination", "Add pagination"),
+            t.style(Role::Dim).fg.unwrap()
+        );
+    }
+
+    #[test]
+    fn every_list_row_is_one_line_and_clickable_along_its_whole_width() {
+        for width in [80u16, 100, 159, 160] {
+            let size = (width, 45);
+            let s = rows_state(size);
+            let (b, hits) = render_home(&s, size, &Theme::detect(&Env::default()));
+            // The row rectangle: the panel's inner width, from the layout and not from the hits.
+            let t = Theme::detect(&Env::default());
+            let panel = super::super::layout::compute(Rect::new(0, 0, size.0, size.1), false).panel;
+            let inner = super::super::widgets::panel(&t, "", false).inner(panel);
+            for (i, task) in ["Fix the flaky", "Add pagination", "Rename every"]
+                .iter()
+                .enumerate()
+            {
+                let ys: Vec<u16> = (0..size.1)
+                    .filter(|&y| {
+                        let r = row_text(&b, y);
+                        r.contains(task) && !r.contains("Task:")
+                    })
+                    .collect();
+                assert_eq!(ys.len(), 1, "{size:?}: {task} is on exactly one row");
+                for x in inner.x..inner.right() {
+                    assert_eq!(
+                        hits.at(x, ys[0]),
+                        Some(Action::Select(i)),
+                        "{size:?} {task} x={x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_approval_detail_names_the_full_id() {
+        let root = igris_core::testdir::make("detail-full-id");
+        let id = real_id(7);
+        let mut waiting = fixture(&id, Path::new("."));
+        waiting.status = Status::NeedsApproval;
+        waiting.head_sha = Some(SHA.into());
+        let mut held = waiting.clone();
+        held.head_sha = None;
+        for (label, report, home, state) in [
+            ("Needs approval", &waiting, None, "Status: Needs approval"),
+            (
+                "Held before start",
+                &held,
+                Some(root.as_path()),
+                "Status: Held before start",
+            ),
+        ] {
+            let detail = approval_detail(report, home);
+            assert!(detail.contains(&id), "{label}: {detail}");
+            assert!(detail.contains(state), "{label}: {detail}");
+        }
+        claim_start(&root, &id, &real_id(8)).unwrap();
+        let detail = approval_detail(&held, Some(&root));
+        assert!(detail.contains("Status: Started"), "{detail}");
+        assert!(detail.contains(&id), "Started: {detail}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_started_task_is_not_painted_as_one_that_waits_for_you() {
+        let root = igris_core::testdir::make("role-started");
+        let mut held = fixture(&real_id(7), Path::new("."));
+        held.status = Status::NeedsApproval;
+        held.head_sha = None;
+        assert_eq!(display_status(Some(&root), &held), "Held before start");
+        assert_eq!(state_role(Some(&root), &held), Role::Bad);
+        claim_start(&root, &held.id, &real_id(8)).unwrap();
+        assert_eq!(display_status(Some(&root), &held), "Started");
+        assert_ne!(state_role(Some(&root), &held), Role::Bad);
+        assert_eq!(state_role(Some(&root), &held), Role::Info);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
