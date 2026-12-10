@@ -288,6 +288,10 @@ pub struct Report {
     /// reviewer's).
     #[serde(default)]
     pub builder: Option<String>,
+    /// The tip of the base branch when the task's workspace was created: `igris merge` refuses a
+    /// base that no longer has it in its history (it was rewound). `None` in an older report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
     /// Approval records (`approval`): added to, never rewritten. None in a report from before they
     /// existed, which reads as `legacy_unknown`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -836,6 +840,7 @@ impl Orchestrator<'_> {
             approved,
             head_sha: None,
             builder: Some(self.cfg.agents.builder.clone()),
+            base_sha: None,
             approvals: vec![],
         };
         if needs_approval == "yes" && !approved {
@@ -871,6 +876,9 @@ impl Orchestrator<'_> {
         r.workspace = wt.workspace_id;
         r.panes.builder = Some(wt.root_pane);
         r.worktree = wt.path;
+        r.base_sha = crate::git::run(repo, &["rev-parse", &format!("refs/heads/{}", r.base)])
+            .ok()
+            .map(|t| t.trim().to_string());
         r.reason.clear();
         r.next.clear();
         // The task starts now: record what was approved to start, and that it was used. A task that
