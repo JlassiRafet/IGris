@@ -196,9 +196,9 @@ fn said_of(r: &igris_core::orchestrate::Report) -> &str {
 /// A passed sample has nothing left to inspect: remove its Herdr workspace, so the user's Herdr is
 /// not left with two idle agents and a done task. A failed or blocked one stays open on purpose.
 /// Best effort: a removal that fails must not turn a pass into a failure.
-fn tidy(herdr: &Herdr, workspace: &str, status: Status) {
+fn tidy(herdr: &Herdr, workspace: &str, worktree: &Path, status: Status) {
     if matches!(status, Status::Done | Status::Merged) && !workspace.is_empty() {
-        let _ = herdr.remove_worktree(workspace);
+        let _ = herdr.remove_worktree(workspace, worktree);
     }
 }
 
@@ -218,7 +218,7 @@ pub fn run_sample_in(repo: &Path) -> Outcome {
         };
         let r = o.run(scratch, TASK, false)?;
         keep.set(r.status == Status::Blocked);
-        tidy(&o.herdr, &r.workspace, r.status);
+        tidy(&o.herdr, &r.workspace, &r.worktree, r.status);
         Ok(outcome(r.status, &r.id, said_of(&r)))
     })
     .map(|(out, left)| out.noted(left.as_deref()))
@@ -241,7 +241,7 @@ pub fn resume_in(repo: &Path, id: &str) -> Outcome {
     };
     let mut out = match o.resume(id) {
         Ok(r) => {
-            tidy(&o.herdr, &r.workspace, r.status);
+            tidy(&o.herdr, &r.workspace, &r.worktree, r.status);
             outcome(r.status, &r.id, said_of(&r))
         }
         Err(e) => Outcome::Failed(e.to_string()),
@@ -319,17 +319,17 @@ mod tests {
         let h = Herdr { bin, machine: None };
         let calls = || std::fs::read_to_string(&log).unwrap_or_default();
         for kept in [Status::Failed, Status::Blocked] {
-            tidy(&h, "w9", kept);
+            tidy(&h, "w9", Path::new("/no/such/worktree"), kept);
         }
         assert_eq!(
             calls(),
             "",
             "a failed or blocked sample stays open to inspect"
         );
-        tidy(&h, "", Status::Done);
+        tidy(&h, "", Path::new("/no/such/worktree"), Status::Done);
         assert_eq!(calls(), "", "no workspace, nothing to remove");
         for _ in 0..50 {
-            tidy(&h, "w9", Status::Done);
+            tidy(&h, "w9", Path::new("/no/such/worktree"), Status::Done);
             if !calls().is_empty() {
                 break;
             }

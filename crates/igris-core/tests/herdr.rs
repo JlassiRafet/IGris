@@ -208,7 +208,9 @@ fn sh_quote_survives_a_real_shell() {
 fn remove_worktree_only_names_the_given_workspace() {
     let fake = FakeHerdr::new();
     fake.on("worktree-remove", "worktree-remove.json");
-    herdr(&fake).remove_worktree("w2").unwrap();
+    herdr(&fake)
+        .remove_worktree("w2", "/no/such/worktree".as_ref())
+        .unwrap();
     assert_eq!(fake.calls()[0], ["worktree", "remove", "--workspace", "w2"]);
 }
 

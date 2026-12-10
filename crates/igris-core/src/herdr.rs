@@ -354,9 +354,31 @@ impl Herdr {
         }
     }
 
-    pub fn remove_worktree(&self, workspace_id: &str) -> Result<(), HerdrError> {
-        self.call(&["worktree", "remove", "--workspace", workspace_id])
-            .map(|_| ())
+    /// Remove the task's worktree and its workspace. On Windows Herdr's removal fails while the
+    /// workspace's shells sit in the folder, after git has removed the checkout: then the workspace
+    /// is closed and the empty folder removed. A folder that still holds files is left, open.
+    pub fn remove_worktree(&self, workspace_id: &str, path: &Path) -> Result<(), HerdrError> {
+        let removed = self
+            .call(&["worktree", "remove", "--workspace", workspace_id])
+            .map(|_| ());
+        match removed {
+            Err(e)
+                if cfg!(windows)
+                    && e.code == "worktree_remove_failed"
+                    && path.read_dir().is_ok_and(|mut d| d.next().is_none()) =>
+            {
+                self.call(&["workspace", "close", workspace_id])?;
+                // The closed shells and agents take a few seconds to let go of the folder.
+                for _ in 0..100 {
+                    if std::fs::remove_dir(path).is_ok() {
+                        return Ok(());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e)
+            }
+            other => other,
+        }
     }
 }
 
