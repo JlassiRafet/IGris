@@ -321,6 +321,17 @@ fn continue_command(r: &Report) -> String {
     c
 }
 
+/// A Codex menu (folder trust, update, hooks review, ...): its last line is the key hint
+/// `enter <verb> · esc <verb>`. Herdr reports Codex idle under one, and a prompt sent then starts
+/// with Esc, which leaves the menu for Codex's Agent Command Center or skips the question.
+fn shows_codex_menu(screen: &str) -> bool {
+    strip_controls(screen)
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .is_some_and(|line| line.starts_with("enter ") && line.contains("· esc "))
+}
+
 fn shows_codex_update(screen: &str) -> bool {
     let clean = strip_controls(screen);
     let text = clean.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1113,20 +1124,29 @@ impl Orchestrator<'_> {
                     })
             })
         };
-        if !self
-            .herdr
-            .read_visible(&name, 40)
-            .is_ok_and(|s| starting(&s))
-        {
+        // Herdr reports Codex idle under its menus (`shows_codex_menu`), so the review prompt is
+        // not sent then. Seen for the reviewer; a Codex builder keeps the startup check only.
+        let dialog = |screen: &str| {
+            who == "reviewer"
+                && (trust::match_dialog("codex", screen).is_some()
+                    || shows_codex_update(screen)
+                    || shows_codex_menu(screen))
+        };
+        let screen = self.herdr.read_visible(&name, 40).unwrap_or_default();
+        if dialog(&screen) {
+            return self.blocked(r, who, false);
+        }
+        if !starting(&screen) {
             return Ok(true);
         }
         std::thread::sleep(TRUST_SETTLE);
-        if self
-            .herdr
-            .read_visible(&name, 40)
-            .is_ok_and(|s| !starting(&s))
-        {
-            return Ok(true);
+        if let Ok(screen) = self.herdr.read_visible(&name, 40) {
+            if dialog(&screen) {
+                return self.blocked(r, who, false);
+            }
+            if !starting(&screen) {
+                return Ok(true);
+            }
         }
         self.blocked_with_startup(r, who, true)
     }
@@ -1892,5 +1912,28 @@ impl Orchestrator<'_> {
         }
         self.save(r)?;
         self.outcome(r)
+    }
+}
+
+#[cfg(test)]
+mod codex_menu_tests {
+    use super::shows_codex_menu;
+
+    #[test]
+    fn codex_menus_are_seen_and_its_input_box_is_not() {
+        for menu in [
+            include_str!("../tests/fixtures/herdr/codex-trust-root.txt"),
+            include_str!("../tests/fixtures/herdr/codex-update.txt"),
+            include_str!("../tests/fixtures/herdr/codex-hooks.txt"),
+        ] {
+            assert!(shows_codex_menu(menu), "{menu}");
+        }
+        for ready in [
+            "\u{203a} Ask Codex to do anything\n\n  GPT-6-Astra default\n  \u{2190} for agents \u{b7} ? for shortcuts\n",
+            "GPT-6-Astra default\nWaiting for startup  \u{b7} esc cancel\n",
+            "",
+        ] {
+            assert!(!shows_codex_menu(ready), "{ready}");
+        }
     }
 }
