@@ -268,6 +268,7 @@ impl JobSet {
                     .current_dir(repo)
                     .arg("merge")
                     .arg("--approved")
+                    .arg("--approval-method=home_confirmation")
                     .arg(format!("--expect-commit={sha}"))
                     .arg("--")
                     .arg(task_id);
@@ -767,6 +768,7 @@ mod tests {
                 vec![
                     "merge",
                     "--approved",
+                    "--approval-method=home_confirmation",
                     &format!("--expect-commit={sha}"),
                     "--",
                     "-x1"
@@ -778,7 +780,7 @@ mod tests {
             )
             .unwrap();
             assert!(
-                matches!(cli.cmd, Some(crate::Cmd::Merge { id, approved: true, expect_commit: Some(commit), .. }) if id == "-x1" && commit == sha)
+                matches!(cli.cmd, Some(crate::Cmd::Merge { id, approved: true, expect_commit: Some(commit), approval_method: Some(m), .. }) if id == "-x1" && commit == sha && m == "home_confirmation")
             );
             break;
         }

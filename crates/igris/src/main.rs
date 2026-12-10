@@ -148,6 +148,9 @@ enum Cmd {
         approved: bool,
         #[arg(long, hide = true, allow_hyphen_values = true)]
         expect_commit: Option<String>,
+        /// How the yes was given, as Home tells it: `flag` or `home_confirmation`.
+        #[arg(long, hide = true, value_parser = ["flag", "home_confirmation"])]
+        approval_method: Option<String>,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -347,11 +350,15 @@ fn dispatch(cmd: Cmd) -> Out {
             id,
             approved,
             expect_commit,
+            approval_method,
             config,
         } => merge::run(
             &igris_home(),
             &id,
-            approved,
+            merge::Yes {
+                approved,
+                home_confirmation: approval_method.as_deref() == Some("home_confirmation"),
+            },
             config.as_deref(),
             expect_commit.as_deref(),
         )
