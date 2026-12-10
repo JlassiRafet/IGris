@@ -12,6 +12,8 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 
 - Home: each list row now starts with the task's state and the task text, and ends with the file count and the last eight characters of its run ID. Before, a row started with the whole 44-character run ID, which left almost no room for the task at 80 columns. A row never wraps; a long task is cut with an ellipsis and the count and ID stay. The state word is painted by its state (waiting for you, finished, running) and is always shown as a word, so colour is never the only cue. The selected task's detail shows the full ID on its Status line.
 
+- Home: the detail of a task that is not finished shows its reason and its next action on two separate lines, for every state (held, started, needs approval, blocked, running, failed, interrupted); when the report recorded nothing, a plain sentence stands in. The next action comes before the evidence in an approval's detail, so a long list of paths cannot push it off the screen. The list is grouped as Needs you, Running and Recent, each with a header and a count; the cursor and the clicks follow the order on screen, and the selected task stays selected when its state moves it to another group (#272).
+
 ### Fixed
 - `igris run` saves its report before Herdr creates the worktree, so a stop in that window leaves a task to see and refuse (#251, #260).
 - Shortened text and the approval reason in Home never come out wider than the width they were cut to: an emoji sequence counts as two columns, a row never gets a second omission marker, and the approval box keeps its Reason label when there is no room for the text (#261).
