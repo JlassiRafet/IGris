@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(c, "[x] 4 ready");
         assert_eq!(
             chip(&t, Status::NeedsStep, 1)[0].style.fg,
-            Some(Color::Rgb(0xff, 0x30, 0x38))
+            Some(Color::Rgb(0xff, 0x58, 0x60))
         );
     }
 
