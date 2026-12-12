@@ -243,13 +243,14 @@ fn a_helper_that_keeps_the_pipe_open_cannot_stretch_the_time_limit() {
     // wait for that child, not for the limit.
     let d = tmp("orphan");
     let mut j = JevJudge::with_key(Some(KEY.into())).unwrap();
-    j.curl = fake(&d, BODY, 200, "sleep 8 &");
+    j.curl = fake(&d, BODY, 200, "sleep 30 &");
     j.timeout = Duration::from_secs(1);
     let started = std::time::Instant::now();
     let r = j.judge("x");
-    // The limit is 1 s plus 5 s of grace, so 6 s is the deadline itself: stay under the helper's 8 s.
+    // The limit is 1 s plus 5 s of grace, so 6 s is the deadline itself. Waiting for the helper
+    // takes 30 s; 20 s tells the two apart and leaves a slow runner room (#298).
     assert!(
-        started.elapsed() < Duration::from_secs(7),
+        started.elapsed() < Duration::from_secs(20),
         "took {:?}",
         started.elapsed()
     );
