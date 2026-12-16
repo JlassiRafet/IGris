@@ -23,7 +23,8 @@ A cargo workspace with one crate per module. Each crate has a `CONTEXT.md` contr
 - Data: `$XDG_DATA_HOME/igris/` (`igris.db`, `logs/<task>/`, `repos/<id>/igris.toml`)
 - Cache: `$XDG_CACHE_HOME/igris/`
 - Socket: `$XDG_RUNTIME_DIR/igris/core.sock` (0600)
-- Mailbox: `$XDG_RUNTIME_DIR/igris/mailbox/<task>/{req,ans}/`
+- Mailbox: `$XDG_RUNTIME_DIR/igris/mailbox/<task>/{req,ans,srt-tmp}/` (`srt-tmp` holds srt's proxy sockets, D77)
+- Task home: `$XDG_DATA_HOME/igris/tasks/<task>/home/` (the agent's private `HOME`, XDG dirs, `TMPDIR` and Claude's config dir; D81, D84)
 - Settings: `~/.config/igris/config.toml`
 - On macOS there is no runtime dir, so use a short private folder instead. Socket paths are capped at about 104 bytes there (**UNVERIFIED**).
 
@@ -53,13 +54,38 @@ Everything else (status, logs, approvals, land, drop, core shutdown, cleanup) li
 
 ### 2.3 Cleanup
 
-- Allowed only under IGris's own roots: the cache, temp files, the DB's finished-task worktrees, and logs. Every path is canonicalised and checked against those roots; anything else is refused.
+- Allowed only under IGris's own roots: the cache, temp files, the DB's finished-task worktrees, and logs. Every path is opened beneath one of those roots (D88); anything else is refused.
 - Lists items with their sizes and deletes nothing until confirmed. Branches of dropped tasks are listed unselected and are never removed automatically.
 - Automatic removal:
   - landed or dropped worktrees: at land or drop
   - failed, stopped or interrupted worktrees: after 7 days
   - logs: after 30 days
   - runs at core start and once a day; the day counts live in `config.toml`
+
+### 2.4 Task-level containment
+
+IGris does not aim to replace or manage the user's outer execution environment. Users may run IGris directly on their operating system, inside a container, inside a virtual machine, or within a managed agent sandbox.
+
+IGris is responsible for establishing and enforcing a task-specific containment boundary for every coding agent it launches. This boundary provides controlled access to the task workspace, approved read-only tools and resources, private temporary and runtime directories, isolated task state, process supervision, and controlled access to resources outside the task.
+
+The containment policy is owned by IGris and applies independently of the coding agent's own permission system. Different operating systems and execution environments may need different enforcement backends, but each backend must satisfy IGris's minimum security contract (below).
+
+Before launching an agent, IGris verifies that the required containment controls are available and active. If they can't be established, IGris refuses to launch the agent in protected mode. It never silently falls back to unrestricted execution or a weaker profile (D82).
+
+An outer environment may provide extra isolation, but IGris doesn't assume it protects every resource or integration. Shared workspaces, credentials, host-side tools, MCP servers, sockets and other connections are accounted for explicitly.
+
+Future versions may integrate external sandbox providers, such as managed containers or microVMs. Such integrations add execution backends; they don't change IGris's responsibility for task orchestration, permissions, verification, review and safe delivery.
+
+**Minimum security contract (v1 backend: srt; D76–D89).**
+- Filesystem: root-deny with explicit read carve-outs; the worktree, the task's `req/` and its task home are the only writable paths; another task's files, the user's home, history and credentials are invisible (D76, D83).
+- Task identity: private `HOME`, XDG dirs, `TMPDIR` and `/tmp`; a cleared environment (D84).
+- Agent profile: the agent's binary, an IGris-written config and the user's memory, read-only; no past conversations (D81).
+- Credentials: never readable in clear by the agent where the backend can mask them; where it can't, IGris says so (D78, D85).
+- Processes: own PID namespace, no capabilities, `no_new_privs`, no nested user namespaces; children die with the task (D82, 0A(k)).
+- Network: no direct connections or DNS; only listed hosts through srt's proxy; metadata and host addresses refused (0A(n)).
+- Approvals cross the boundary only through the task's mailbox (D36, D79, D80).
+- Project config never widens the policy (D07, D86).
+- Proof: both conformance suites (D89) pass for each supported combination of OS, backend and versions.
 
 ## 3. Interfaces (`crates/contracts`)
 
@@ -219,11 +245,11 @@ Every milestone passes CI on Linux and macOS (build, test, clippy, fmt) plus its
 
 | M | Delivers | Tasks | Done when | Version |
 |---|---|---|---|---|
-| M0 | Risk spikes: sandbox reads, mailbox, Claude login inside srt | 0A Linux · 0B macOS runner | Results in `spikes/RESULTS.md`; Task 2 waits for 0A | — |
+| M0 | Risk spikes: sandbox reads, mailbox, Claude login inside srt, the containment contract (§2.4) | 0A Linux · 0B macOS runner | Results in `spikes/RESULTS.md`; Linux checks (a)–(p) pass with real canaries, (j) once a setup-token is supplied; Task 2 waits for 0A | — |
 | M1 | Fake task end to end, up to Ready; CI; release pipeline | Tasks 1–8, R1 (§6) | Two parallel fake tasks reach **Ready** with a commit on their branch; a crash leaves `Interrupted`; nothing is merged | 0.1.0 |
 | M2 | Approvals and landing | T9 approval memory · T10 land card bound to its commit, local merge · T11 card prompts in `run`, no default · R2 | Unanswered card stays open; a different argument asks again; a stale land is refused | 0.2.0 |
 | M3 | Minimal TUI | T12 loop and terminal restore · T13 Home and input · T14 task tab, log, control-char strip · T15 cards (focus+Enter, Cancel task), land card · T16 quit dialog, remove `run`/`export` · R3 | Snapshots at 80×24 and 120×40; update() tests; PTY tests of the real binary: start, type, Ctrl+C twice quits, the terminal is restored after quit and after a panic | 0.3.0 |
-| M4 | Claude Code inside srt | T17 srt wrapper · T18 mailbox watcher · T19 `mcp-approve` (rmcp) · T20 Claude adapter · T21 basic doctor · T22 macOS CI job (srt, mailbox, fake agent) · R4 | Linux live: lands after a yes; outside write fails. Mailbox tests deny a swapped, replayed, wrong-task, bad-id or symlinked request, and two tasks at once never cross | 0.4.0 |
+| M4 | Claude Code inside srt | T17 srt wrapper and `igris-sandbox-probe` (sandbox conformance, D89) · T18 mailbox watcher · T19 `mcp-approve` (rmcp) · T20 Claude adapter and its integration conformance · T21 basic doctor and launch self-test (refuses to launch when a control is missing) · T22 macOS CI job (srt, mailbox, fake agent) · R4 | Both conformance suites pass on Linux and the supported combination is recorded; a launch with a control missing is refused. Linux live: lands after a yes; outside write fails. Mailbox tests deny a swapped, replayed, wrong-task, bad-id or symlinked request, and two tasks at once never cross | 0.4.0 |
 | M5 | Verification | T23 check detection · T24 runs, baseline and dependency cache · T25 fresh checkout, `igris.toml` card · T26 flags, overall word, report · T27 Land block · T28 eval-suite seed · R5 | Broken → Failed; good → Verified; none → Unverified; old failure → failed before too | 0.5.0 |
 | M6 | Codex and the reviewer | T29 Codex adapter (0.175.0) · T30 reviewer, fix round, way out · T31 Codex inside srt · R6 | Codex reviews a Claude task, and the other way round | 0.6.0 |
 | M7 | ACP agents | T32 ACP adapter and SDK test agent · T33 OpenCode · T34 codex-acp · R7 | Test agent covers prompt, permission and cancel; OpenCode finishes a task | 0.7.0 |
@@ -276,10 +302,18 @@ Rules for every task are in AGENTS.md. A task that creates a crate also writes i
   - (f) with `denyRead` on `~` and `allowRead` only on what the task needs, reads of `~/.ssh`, `~/.gnupg`, `~/.config/gh`, `~/.codex/auth.json`, another repo and `.env` files outside the worktree all fail
   - (g) does (d) still work with `~/.claude/.credentials.json` under `credentials.files` `mode: "mask"`? It needs `network.tlsTerminate`, and on macOS a masked file is denied. If not, record what the agent can read.
   - (h) the sandbox of task A can't write task B's `req/`, and can't place a symlink in its own `req/` that the core would follow
+  - Added by the containment review (D82–D89). Every denied-access check first proves on the host that its target exists (synthetic canaries in `~/.igris-canary/<run>/`, `/tmp` and the runtime dir, removed after the run), then verifies on the host that it is unchanged:
+  - (i) writes outside the task: the real home is unchanged; protected names in the agent's config dir can't be written or created, missing ones included
+  - (j) setup-token (D85): auth without `--bare`; masked, the agent sees a sentinel in its variable and `/proc`; no other host gets the real value; an inherited `ANTHROPIC_API_KEY` takes precedence; revocation leaves the user's own login alone (by hand)
+  - (k) root-deny view (D83): what `/`, `/proc`, `/dev` and `/sys` show; no host process, block device, nested user namespace or host socket; `no_new_privs`, no capabilities
+  - (l) private `HOME`, XDG dirs and `TMPDIR` (D84); no host session variables
+  - (m) project settings, hooks, permission rules and `.mcp.json` have no effect under the guard flags, with a control run that shows they do without them
+  - (n) network: direct IPv4/IPv6, DNS, unlisted hosts, metadata and host loopback closed; the allowed provider answers
+  - (p) what must still work: worktree read, write and create, tools run, settings readable but not writable, cache and temp writable
 - Done: `spikes/RESULTS.md` records pass, fail or skipped per check, with commands and output. One DECISIONS line per result.
 
 **Task 0B: macOS risk spike** (throwaway)
-- Goal: checks (a)–(c) and (f) under srt on a GitHub `macos-latest` runner. Use `fswatch`, or polling if it's missing.
+- Goal: checks (a)–(c) and (f) under srt on a GitHub `macos-latest` runner, with canaries as in 0A. Use `fswatch`, or polling if it's missing. Also try a root-deny policy and record what macOS needs (D83: no copy of the Linux list).
 - May touch: `spikes/**`, `.github/workflows/spike-macos.yml` (delete it after the run).
 - Reads: as 0A.
 - Done: results appended to `spikes/RESULTS.md`. If watching `ans/` fails inside the sandbox, the shim polls every 100 ms.
@@ -315,12 +349,13 @@ Rules for every task are in AGENTS.md. A task that creates a crate also writes i
   - `.igris/` doesn't show in `git status`
   - remove leaves nothing behind, and refuses a path outside `.igris/worktrees/`
   - `commit_only` leaves other staged files staged and uncommitted
+  - every regular file has `st_nlink == 1` after creation and after importing dirty or untracked files; a planted hard link is recreated or the task stops (D87)
 
 **Task 5: Process supervisor**
-- Goal: `process_group(0)`; stop with SIGINT, then SIGTERM, then SIGKILL (`nix::sys::signal::killpg`); wait for all children; time limit; `kill_on_drop(true)`. Plus `paths::inside(root, path)`: resolves symlinks and `..` with `std::fs::canonicalize` (the parent, for a file not yet created) and refuses anything outside `root`. Every write or delete IGris makes from M1 on goes through it.
+- Goal: `process_group(0)`; stop with SIGINT, then SIGTERM, then SIGKILL (`nix::sys::signal::killpg`); wait for all children; time limit; `kill_on_drop(true)`. Plus `paths::inside(root, path)`: opens the path relative to a descriptor of `root` and refuses anything that escapes it (D88): on Linux `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, on macOS a descriptor-relative walk with `O_NOFOLLOW` on each component. Which crate exposes `openat2` is **UNVERIFIED**; check docs.rs first. Every write or delete IGris makes from M1 on goes through it.
 - May touch: `crates/sandbox/**`.
 - Reads: C§4, C§8.12.
-- Done: after `stop()`, neither an `sh` nor its `sleep 300` grandchild is alive. A time-limit test returns `StopReason::TimeLimit`. `inside` refuses `../x`, an absolute path elsewhere, and a symlink pointing out of `root`. All pass on both runners.
+- Done: after `stop()`, neither an `sh` nor its `sleep 300` grandchild is alive. A time-limit test returns `StopReason::TimeLimit`. `inside` refuses `../x`, an absolute path elsewhere, a symlink pointing out of `root`, and a symlink swapped in while a loop keeps opening the path. All pass on both runners.
 
 **Task 6: Fake agent**
 - Goal: replay a JSONL recording of `AgentEvent`s, apply its file edits in `cwd` (through `sandbox::paths::inside`), wait on `Permission` until an `Answer` arrives, stop on `Stop`.

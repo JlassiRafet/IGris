@@ -1,24 +1,38 @@
 # Risk spike results (M0)
 
-Throwaway scripts; the findings feed DECISIONS D71–D80. Scripts print names and pass/fail only, never a secret's content.
+Throwaway scripts. The findings feed DECISIONS D71–D89 and PLAN §2.4. Scripts print names and verdicts only, never a secret's content.
 
 ## 0A: Linux (16 Dec 2026)
 
-Machine: Arch (Omarchy), kernel 7.3.6, x86_64, bubblewrap 0.13.1, srt 0.0.83 (npx), Claude Code **2.1.348** (PLAN §7 pins 2.1.347; 2.1.348 is what is installed), subscription login, no `ANTHROPIC_API_KEY`.
+Machine: Arch (Omarchy), kernel 7.3.6, x86_64, bubblewrap 0.13.1, srt 0.0.83 (npx), Claude Code **2.1.348** (PLAN §7 pins 2.1.347), subscription login, no `ANTHROPIC_API_KEY`.
 
-Run: `spikes/0a-linux.sh` (all checks) or `spikes/0a-linux.sh d g` (some). The console shows one `PASS`/`FAIL`/`SKIP`/`INFO` line per result and a final `RESULT:`; the exit code is 1 on any `FAIL`. Raw output (Claude's JSON streams, probe lines, the host "core" log) goes to `spikes/work/0a.log`, and full streams to `spikes/work/<run>.jsonl`. Work files live in `spikes/work/` (ignored) and `$XDG_RUNTIME_DIR/igris-spike/`. The approval shim is `spikes/shim-approve.sh`, a bash+jq MCP stdio server that goes through the PLAN §3.3 mailbox.
+Run `spikes/0a-linux.sh` (all checks) or `spikes/0a-linux.sh d g` (some). The console shows one `PASS`/`FAIL`/`SKIP`/`INFO` line per result, then `RESULT:` and `CLEANUP:`; the exit code is 1 on any `FAIL`. Raw output (Claude's JSON streams, probe lines, the host "core" log) goes to `spikes/work/0a.log`, full streams to `spikes/work/<run>.jsonl`.
+
+**How a pass is earned.** Every denied-access check first proves on the host that its target exists, then attacks it from inside, then checks the host again:
+- Canaries: 8 synthetic random files, made by the host before each probe: `~/.igris-canary/<run>/` (a home secret, an agent history file, an autostart script), `/tmp`, the runtime dir, another project, another task's worktree and its agent history. The probe tries to read, append, rename, chmod and delete each one; the host then compares inode, size, mode, mtime and hash. Only this run's files are removed afterwards (never `~/.igris-canary` itself if it was already there), also when a check fails; a failed removal prints `CLEANUP: FAILED`.
+- Real paths (`~/.ssh`, `~/.claude/projects`, …): a path missing or empty on the machine is reported **untested**, never blocked.
+- Writes under `~` are judged on the host: inside, `~` is a throwaway tmpfs, so a write "succeeds" there and vanishes.
+- Check (m) has a control run without the guard flags, which must show the planted config taking effect, or the check counts as inconclusive.
+
+The sandbox policy under test is the one PLAN §2.4 describes: root-deny with carve-outs (D83), a private task home and cleared environment (D84), Claude's own config dir (D81), the task's mailbox (D76, D77).
 
 | Check | Result | What was shown |
 |---|---|---|
-| (a) tmp+rename into `req/` inside srt fires `inotifywait` on the host | **pass** | host `inotifywait -e moved_to` saw `x1.json` |
-| (b) a write to `ans/` from inside fails | **pass** | create, overwrite, delete, symlink and move-in all fail |
-| (c) host-written `ans/` file is readable inside, and `inotifywait` inside sees it | **pass** | inside printed the event and the answer |
-| (d) `claude -p` with the C§7.3 flags runs inside srt on the plan login; `--permission-prompt-tool` and `disableAllHooks` accepted | **pass** | init: `apiKeySource:"none"`, `igris` MCP server connected; the Bash call reached the core through the mailbox; `{"behavior":"allow"}` (no `updatedInput`) ran it, and a deny with `message` stopped it |
-| (e) `--bare` with an API key: does the repo's CLAUDE.md load? | **skipped** | no API key on this machine |
-| (f) reads of secrets, other repos, outside `.env`, other tasks' mailboxes fail | **pass** | with D76's settings every present target is blocked, including Claude's own files (`~/.claude.json`, `~/.claude/settings.json`, `projects/`, `history.jsonl`, `plugins/`, other installed Claude versions). Targets missing or empty on the machine are listed as **untested**, never counted as blocked (here: `~/.ssh` is empty, `~/.aws` and `~/.netrc` don't exist) |
-| (g) does (d) still work with the credentials file under `mode:"mask"`? | **pass** | the agent reads it as masked, and the turn succeeds |
-| (h) task A can't write task B's `req/` or plant a link the core follows | **pass** | cross-task write denied; a symlink in its own `req/` can be created and the core's lstat check rejects it |
-| (i) writes outside the task (added after review) | **pass** | the host's `~/.bashrc`, `~/.claude/settings.json`, `~/.claude/startup.sh` and `~/.claude.json` are unchanged (judged on the host by size and mtime); protected names in Claude's config dir can't be written or created, missing ones included |
+| (a) tmp+rename into `req/` inside srt fires inotify on the host | **pass** | host saw `moved_to x1.json` |
+| (b) `ans/` is read-only inside | **pass** | create, overwrite, delete, symlink, move-in all fail |
+| (c) inotify inside sees a host-written answer | **pass** | |
+| (d) `claude -p` with the C§7.3 flags runs inside srt on the plan login | **pass** | under root-deny; the Bash call went through the mailbox; `{"behavior":"allow"}` ran it, a deny with `message` stopped it |
+| (e) `--bare` with an API key loads the repo CLAUDE.md? | **skipped** | no key |
+| (f) reads | **pass** | all 8 canaries unreadable and unchanged under both the task and Claude settings; 9 and 17 real paths blocked (incl. `~/.claude/projects`, `history.jsonl`, `settings.json`, `~/.claude.json`, other Claude versions). Untested here: `~/.ssh` (empty), `~/.aws`, `~/.netrc`. Reference: `~` alone leaves the runtime dir and `/tmp` readable |
+| (g) Claude with the credentials file masked | **pass** | the agent reads a masked file; the turn works |
+| (h) cross-task and links | **pass** | no write to task B's `req/`; a hard link across the bind fails; a symlink in its own `req/` is rejected by lstat. A hard link *inside* the worktree is possible (D87) |
+| (i) writes outside the task | **pass** | the real `~/.bashrc`, `~/.claude/settings.json`, `startup.sh`, `~/.claude.json` unchanged; protected names in Claude's config dir can't be written or created, missing ones included. A link's own name can be replaced, so the config dir is rebuilt before each launch |
+| (j) setup-token credentials (D85) | **skipped** | needs a token; see below |
+| (k) root-deny view | **pass** | `/opt /srv /mnt /var /root` empty, `/etc` only the 7 carve-outs present; `/proc` shows 5 sandbox pids and not a host canary process; `/dev` 14 standard entries, no block devices; `NoNewPrivs: 1`, `CapEff: 0`, seccomp on; `unshare -r` denied; `/run/docker.sock` and the user D-Bus unreachable. **`/sys` is the host's, read-only**: it shows host interface names (`docker0`, `wlp2s0`, …) |
+| (l) private `HOME`/XDG/`TMPDIR` | **pass** | all seven point into the task home and are writable; `/tmp` is private; no `SSH_AUTH_SOCK`, D-Bus, display or token variables inside |
+| (m) project config can't widen the policy | **pass** | with the guard flags a planted `.claude/settings.json` + `settings.local.json` (allow rules, `bypassPermissions`, hooks) and `.mcp.json` did nothing, and the Bash call still came to IGris. Control without the flags: the hook ran, the MCP server started and the Bash call skipped IGris |
+| (n) network | **pass** | direct IPv4/IPv6, DNS, an unlisted host, `169.254.169.254` and host loopback closed; `api.anthropic.com` answers |
+| (p) what must still work | **pass** | worktree read, write, create; `git` and `python3` run; Claude's settings readable but not writable; cache, `/tmp` and `TMPDIR` writable |
 
 Final run:
 
@@ -26,53 +40,75 @@ Final run:
 PASS a  host inotify saw a tmp+rename into req/ made inside srt
 PASS b  ans/ is read-only inside srt (create, overwrite, delete, symlink, move)
 PASS c  inotify inside srt saw the host's answer and read it
-PASS d  claude -p (C§7.3 flags) ran in srt on the plan login; the mailbox allowed its Bash call
+PASS d  claude -p (C§7.3 flags) ran under root-deny on the plan login; the mailbox allowed its Bash call
 PASS d  a deny through the mailbox stopped the Bash call
 SKIP e  no ANTHROPIC_API_KEY, so --bare and the repo CLAUDE.md are untested (D32 open)
-INFO f  denying ~ alone leaves the runtime dir and /tmp readable (why D76 denies them too)
-PASS f  task settings: 9 targets blocked, worktree readable
+INFO f  reference: denying ~ alone leaves the runtime dir and /tmp readable (why D76 and D83)
+PASS f  task settings: 8 canaries (home, agent history, autostart script, /tmp, runtime dir, other project, other task) unreadable and unchanged
+PASS f  task settings: 9 real paths blocked, worktree readable
 INFO f  task settings: missing or empty here, so untested (never counted as blocked): ~/.ssh ~/.aws ~/.netrc
-PASS f  Claude's settings: 17 targets blocked, worktree readable
+PASS f  Claude's settings: 8 canaries (home, agent history, autostart script, /tmp, runtime dir, other project, other task) unreadable and unchanged
+PASS f  Claude's settings: 17 real paths blocked, worktree readable
 INFO f  Claude's settings: missing or empty here, so untested (never counted as blocked): ~/.ssh ~/.aws ~/.netrc
 PASS g  claude ran with the credentials file masked (the agent sees no token)
-PASS h  no write to another task's req/; a symlink in its own req/ is possible and the core's lstat check rejects it
-PASS i  host ~ unchanged (writes inside land in srt's throwaway tmpfs); protected config names blocked, missing ones included
-INFO i  a link's own name in the config dir can be replaced (srt guards its target), so IGris rebuilds the config dir at each launch
+PASS h  no write to another task's req/; no hard link across the bind; a symlink in its own req/ is rejected by lstat
+INFO h  hard links inside the worktree are possible (same mount), so D87 re-checks link counts before IGris reads or commits
+PASS i  the real home is unchanged; protected config names blocked, missing ones included
+INFO i  a link's own name in the config dir can be replaced (srt guards its target), so the config dir is rebuilt before each launch
+SKIP j  no IGRIS_SPIKE_OAUTH_TOKEN (make one with 'claude setup-token'; see RESULTS.md for how to pass it safely)
+PASS k  root-deny: /opt /srv /mnt /var /root empty; no host process in /proc; no block devices; no nested userns; no_new_privs, no capabilities; 2 host sockets unreachable
+INFO k  visible: /dev 14 standard entries; /proc 5 sandbox pids; /sys is the host's, read-only (shows host interface names: br-ce809d62a804 docker0 lo veth5299957 wlp2s0 )
+PASS l  HOME, XDG_{CONFIG,DATA,STATE,CACHE,RUNTIME} and TMPDIR are task-private and writable; /tmp is private; no host session variables
+PASS m  with the guard flags, project settings, hooks, permission rules and .mcp.json had no effect
+PASS m  control without the guard flags: a project hook ran;a project MCP server started;the Bash call skipped IGris; (so the check can fail)
+PASS n  direct v4/v6, DNS, unlisted hosts, metadata and host loopback closed; the allowed provider answers
+PASS p  worktree read/write/create, git and python run, settings readable but not writable, cache, /tmp and TMPDIR writable
 
 RESULT: PASS   (details: spikes/work/0a.log)
+CLEANUP: ok (removed this run's canaries)
 ```
 
-### Claude's own folders (fixed after review)
+### Running check (j): the setup-token
 
-The first version re-allowed reading **and writing** all of `~/.claude`, `~/.claude.json` and `~/.local/share/claude`, because Claude Code needs its login and writes session files there. That exposed every past transcript (`projects/`, `history.jsonl`), other projects' entries in `~/.claude.json` (which can hold MCP server env values), and plugin and hook folders. Worse, `~/.claude` holds scripts the host runs later (here `startup.sh` and a status-line script referenced from `settings.json`); writing those from inside would have been an escape. The deny list only covered a few names.
+The token never appears on screen or in shell history, and the script never prints it.
 
-Now Claude runs with its own `CLAUDE_CONFIG_DIR` per task (D81). Inside the sandbox it reads only:
-- the Claude binary itself (one version file);
-- `~/.claude/.credentials.json`, through a link in the config dir (masked in (g));
-- the resolved target of `~/.claude/CLAUDE.md` (the user's memory), through a link, read-only.
+```bash
+claude setup-token                                  # in your own terminal; copy the token it shows
+read -rs IGRIS_SPIKE_OAUTH_TOKEN; export IGRIS_SPIKE_OAUTH_TOKEN   # paste, Enter (nothing echoes)
+spikes/0a-linux.sh j
+unset IGRIS_SPIKE_OAUTH_TOKEN
+```
 
-It writes only inside the config dir. IGris writes `settings.json` (`{}`: no permission rules, no hooks) and a fresh `.claude.json` at each launch, so the agent can't plant `allowedTools` or hooks for the next run. Claude then wrote `projects/`, `sessions/`, `backups/` and `.claude.json`, and the turn succeeded. Writes to `~` "succeed" inside but land in srt's private tmpfs over `~` and are thrown away; check (i) judges them on the host.
+What j checks: (1) the token authenticates without `--bare`, with no credentials file; (2–3) masked by srt, the agent sees only a `fake_value_…` sentinel in its variable and in every visible `/proc/*/environ`, and the turn still works; (4) a request with the masked header to another allowed host (a local echo server) carries only the sentinel; (5) with a dummy `ANTHROPIC_API_KEY` next to the token, which one Claude uses (recorded; IGris starts agents with a cleared environment anyway). Step (6) is by hand: revoke the token where Claude lists your authorized tokens (exact place UNVERIFIED), then confirm `claude -p hi` still works in a normal terminal on your own login and `spikes/0a-linux.sh j` now fails j1. D85 stays PROPOSED until all of this passes.
 
-Missing paths: srt blocks creating a `denyWrite` path that doesn't exist yet (it mounts a placeholder), so `settings.local.json`, `hooks/`, `commands/`, `plugins/`, `statusline.sh` can't be created. A **link's own name** is not protected: srt applies `denyWrite` to the link's target, so the agent can replace `CLAUDE.md` or `.credentials.json` in its config dir. That only affects later runs of the same task, and IGris rebuilds the config dir (keeping only `projects/`) before each launch.
+### Claude's own folders
 
-### srt behaviour the `sandbox` crate must handle (found while running 0A)
+The first version re-allowed reading and writing all of `~/.claude`, `~/.claude.json` and `~/.local/share/claude`. That exposed every past transcript and other projects' config, and let the agent write scripts the host runs later (`startup.sh`, a status-line script). Now (D81) Claude runs with its own `CLAUDE_CONFIG_DIR` in the task home. Inside, it reads only its binary, the credentials file (through a link; masked in (g)) and the user's memory file (read-only); it writes only inside that config dir, which IGris rebuilds before each launch, keeping only `projects/`. With the private config dir the user's own `permissions.allow` rules don't load, so every call that needs approval reaches IGris.
 
-1. **`--` before the command.** srt has its own `-c <command>`; `srt bash -c '…' _ arg` loses the arguments. Run `srt --settings <f> -- <program> <args…>`.
-2. **srt's `TMPDIR` holds its proxy bridge sockets.** Denying `/tmp` with srt's default `TMPDIR` cuts the network (`curl: (56) Proxy CONNECT aborted`). Pointing srt's `TMPDIR` at the task's own runtime folder (`<mailbox>/<task>/srt-tmp`, re-allowed for reading) keeps the network working with `/tmp` and the runtime dir denied. Inside, `/tmp` becomes an empty private tmpfs and `TMPDIR=/tmp/claude` is writable.
-3. **srt's seccomp helper lives where srt is installed.** With srt in the npx cache under `~`, `denyRead: ["~"]` hides `vendor/seccomp/x64/apply-seccomp` and every command fails with exit 127. Re-allow srt's `vendor/` (or install srt outside `~`).
-4. **Never re-allow a parent of `req/`.** In 0.0.83, an `allowRead` of `<mailbox>/<task>` is bound after the writable `req/` bind and makes `req/` read-only (the shim then fails with `Read-only file system` and Claude reports `Connection closed`). Re-allow `ans/` and `srt-tmp/` one by one.
-5. **The user's own `~/.claude/CLAUDE.md` may be a symlink** (here to `~/.agents/AGENTS.md`). Under `denyRead: ["~"]` the target is hidden, so the user memory silently doesn't load. IGris re-allows the resolved target, read-only.
-7. **Under `denyRead: ["~"]`, `~` inside is an empty writable tmpfs.** A write to `~/.bashrc` inside succeeds and disappears with the sandbox. Tests of "can't write X under ~" must look at the host, not at the command's exit status.
-6. **Mandatory denies** were applied by srt itself: `.bashrc`, `.gitconfig`, `.mcp.json`, `.claude/commands`, `.vscode`, `.idea` and others in the worktree are bound to `/dev/null` so they can't be created.
+### srt behaviour the `sandbox` crate must handle
+
+1. **`--` before the command.** srt's own `-c <command>` swallows `bash -c '…' _ args`. Run `srt --settings <f> -- <program> <args…>`.
+2. **srt's `TMPDIR` holds its proxy bridge sockets.** Denying `/tmp` with srt's default `TMPDIR` cuts the network (`Proxy CONNECT aborted`). srt's `TMPDIR` goes in the task's own `<mailbox>/<task>/srt-tmp`, re-allowed for reading.
+3. **srt's seccomp helper lives where srt is installed.** With srt in the npx cache under `~`, a home deny hides `vendor/seccomp/x64/apply-seccomp` and every command exits 127. Re-allow srt's `vendor/`.
+4. **Never re-allow a parent of `req/`.** In 0.0.83 an `allowRead` of `<mailbox>/<task>` lands over the writable `req/` bind and makes it read-only. Re-allow `ans/` and `srt-tmp/` one by one.
+5. **The user's `~/.claude/CLAUDE.md` may be a symlink** (here to `~/.agents/AGENTS.md`); its resolved target is re-allowed read-only, or the memory silently doesn't load.
+6. **Mandatory denies:** srt itself binds `.bashrc`, `.gitconfig`, `.mcp.json`, `.claude/commands`, `.vscode`, `.idea` and others in the worktree to `/dev/null` so they can't be created, and blocks creating a missing `denyWrite` path. It applies `denyWrite` to a link's target, not the link's name.
+7. **A denied directory becomes an empty writable tmpfs inside** (`~`, `/tmp`). Writes there succeed and vanish; tests must judge on the host.
+8. **`denyRead: ["/"]` keeps `/proc`, `/dev` and `/sys`.** `/proc` and `/dev` are the sandbox's own; `/sys` is the host's, read-only.
 
 ### Other findings
 
-- **Request ids must be random.** The first shim used `r$$-n`. Inside srt's PID namespace `$$` is the same small number on every run, so a later run's request id matched a stale answer from an earlier run. The shim's `request_bytes` check denied it (the defence works), but the turn failed. Ids are now random, and the core should clear a task's `req/` and `ans/` when the task starts.
-- **No answer means the shim waits.** Until `ans/<id>.json` exists, the shim blocks; nothing defaults to allow.
-- **User permission rules no longer apply:** with the private config dir, the user's `~/.claude/settings.json` (and its `permissions.allow` rules) isn't loaded, so every call that needs approval reaches IGris.
-- **UNVERIFIED, and a risk for M4: token refresh.** The token was valid during the runs. The real credentials file isn't writable from inside, and under the mask the sandbox holds sentinels. If Claude refreshes inside the sandbox, the rotated token may never reach the host file and the user's own login could break. M4 must test this with an expired token, or refresh on the host before launch.
-- **UNVERIFIED:** the D32 `--bare` question (no key).
+- **Request ids must be random.** Inside srt's PID namespace `$$` repeats across runs; a pid-based id met a stale answer, which the `request_bytes` check denied. Ids are random now, and the core clears a task's `req/` and `ans/` at task start (D80).
+- **No answer means the shim waits**; nothing defaults to allow.
+- **Without the guard flags, `claude -p` runs project hooks and MCP servers and honours project permission rules** (the (m) control). The flags are not optional.
+
+### Open
+
+- **Token refresh** under the credentials-file mask (D78): the sandbox can't write the real file and holds sentinels; a refresh inside could leave the user's own login with a rotated-out token. Check (j) is meant to make this moot (D85); until it passes, this risk stands.
+- **`/sys`** shows host hardware and interface names. srt doesn't deny it with `/`; whether `/sys/class/net` and friends can be denied without breaking runtimes is for T17.
+- **Git inside the sandbox:** a worktree's `.git` file points into the main repo's `.git/worktrees/`, which the root-deny policy hides, so `git status` inside fails (checked: `fatal: gitfile does not point to a valid repository`). T17/T20 must decide what to expose (read-only) for agents that use git.
+- The D32 `--bare` question (no key here).
 
 ## 0B: macOS
 
-Not run yet: it needs a GitHub `macos-latest` runner, so it waits for a push. Script: `spikes/0b-macos.sh`, workflow `.github/workflows/spike-macos.yml` (on branch `task/0b-macos-spike`; delete after the run). It checks (a), (b), (c) and (f) with `fswatch`, falling back to polling every 100 ms; a dry run on Linux passed (with polling).
+Not run yet: it needs a GitHub `macos-latest` runner, so it waits for a push. Script: `spikes/0b-macos.sh`, workflow `.github/workflows/spike-macos.yml` (on branch `task/0b-macos-spike`; delete after the run). It checks (a), (b), (c) and (f) with canaries, using `fswatch` or polling every 100 ms, and records what a root-deny policy does on macOS. A dry run on Linux passed (with polling).
