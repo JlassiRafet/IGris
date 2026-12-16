@@ -1,0 +1,3 @@
+{"event": {"type": "text", "delta": "thinking\n"}}
+{"sleep_ms": 60000}
+{"write": {"path": "never.txt", "content": "x\n"}}

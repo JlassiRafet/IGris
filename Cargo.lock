@@ -215,6 +215,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "igris-agents"
+version = "0.1.0"
+dependencies = [
+ "igris-contracts",
+ "igris-sandbox",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "igris-contracts"
 version = "0.1.0"
 dependencies = [

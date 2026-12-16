@@ -1,0 +1,4 @@
+{"event": {"type": "started", "session_id": "fake-2", "version": "fake", "capabilities": {}}}
+{"event": {"type": "permission", "id": "p1", "kind": "edit", "command": null, "paths": ["notes.txt"], "cwd": ".", "network_hosts": [], "raw": {}}}
+{"write": {"path": "notes.txt", "content": "approved\n"}}
+{"event": {"type": "text", "delta": "Done.\n"}}

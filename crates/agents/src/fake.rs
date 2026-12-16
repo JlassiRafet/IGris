@@ -1,0 +1,240 @@
+//! The fake agent: replays a JSONL recording, so the core, approvals and reports can be tested
+//! without spending tokens. Its `AgentSpec::program` is the recording file.
+//!
+//! Each line is one step: `{"event": <AgentEvent>}`, `{"write": {"path", "content"}}` (applied
+//! beneath `cwd` through `paths::Root`, then reported as a `FileChange`) or `{"sleep_ms": n}`.
+//!
+//! - Replay starts at the first `Prompt`.
+//! - A `Permission` event waits for the matching `Answer`. Allow continues; Deny emits a
+//!   `Text` saying so and skips the step after the permission (the action it guarded).
+//! - `Stop` during a turn gives `TurnEnded { Interrupted }`, then `Exited`.
+//! - A recording that doesn't end its turn gets `TurnEnded { Completed }`.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use igris_contracts::{
+    Adapter, AgentCommand, AgentError, AgentEvent, AgentHandle, AgentKind, AgentSpec, Answer,
+    Capabilities, Mode, TurnOutcome,
+};
+use igris_sandbox::paths::Root;
+use serde::Deserialize;
+use tokio::sync::mpsc::{self, Receiver, Sender};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Step {
+    Event(AgentEvent),
+    Write { path: PathBuf, content: String },
+    SleepMs(u64),
+}
+
+pub struct Fake {
+    caps: Capabilities,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Fake {
+            caps: Capabilities {
+                read_only_modes: vec![Mode::Plan, Mode::Ask, Mode::Review],
+                approvals: true,
+                effort: false,
+                resume: false,
+                tested_version: None,
+            },
+        }
+    }
+}
+
+pub fn load(recording: &Path) -> Result<Vec<Step>, AgentError> {
+    let text = std::fs::read_to_string(recording)
+        .map_err(|_| AgentError::NotFound(recording.to_owned()))?;
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, l)| {
+            serde_json::from_str(l).map_err(|e| {
+                AgentError::Protocol(format!("{}:{}: {e}", recording.display(), i + 1))
+            })
+        })
+        .collect()
+}
+
+impl Adapter for Fake {
+    fn kind(&self) -> AgentKind {
+        AgentKind::Fake
+    }
+
+    fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    /// Needs a running tokio runtime.
+    fn spawn(
+        &self,
+        spec: AgentSpec,
+        events: Sender<AgentEvent>,
+    ) -> Result<AgentHandle, AgentError> {
+        let steps = load(&spec.program)?;
+        let root = Root::open(&spec.cwd).map_err(|e| AgentError::Spawn(e.to_string()))?;
+        let (commands, rx) = mpsc::channel(16);
+        tokio::spawn(run(steps, root, rx, events));
+        Ok(AgentHandle { commands })
+    }
+}
+
+/// Why the replay ended early.
+enum Halt {
+    Stopped,
+    /// The core went away (both channels closed).
+    Gone,
+    Failed(String),
+}
+
+async fn run(steps: Vec<Step>, root: Root, mut rx: Receiver<AgentCommand>, tx: Sender<AgentEvent>) {
+    let exit = match wait_prompt(&mut rx).await {
+        None => None,
+        Some(()) => match replay(&steps, &root, &mut rx, &tx).await {
+            Ok(()) => idle(&mut rx, &tx).await,
+            Err(Halt::Stopped) => {
+                let _ = tx
+                    .send(AgentEvent::TurnEnded {
+                        outcome: TurnOutcome::Interrupted,
+                    })
+                    .await;
+                None
+            }
+            Err(Halt::Failed(message)) => {
+                let _ = tx
+                    .send(AgentEvent::TurnEnded {
+                        outcome: TurnOutcome::Failed { message },
+                    })
+                    .await;
+                Some(1)
+            }
+            Err(Halt::Gone) => return,
+        },
+    };
+    let _ = tx.send(AgentEvent::Exited { code: exit }).await;
+}
+
+/// Waits for the first prompt; `None` when stopped or abandoned first.
+async fn wait_prompt(rx: &mut Receiver<AgentCommand>) -> Option<()> {
+    loop {
+        match rx.recv().await? {
+            AgentCommand::Prompt(_) => return Some(()),
+            AgentCommand::Stop => return None,
+            AgentCommand::Answer { .. } => {}
+        }
+    }
+}
+
+async fn replay(
+    steps: &[Step],
+    root: &Root,
+    rx: &mut Receiver<AgentCommand>,
+    tx: &Sender<AgentEvent>,
+) -> Result<(), Halt> {
+    let send = |e: AgentEvent| async { tx.send(e).await.map_err(|_| Halt::Gone) };
+    let mut ended = false;
+    let mut skip_next = false;
+    for step in steps {
+        if matches!(rx.try_recv(), Ok(AgentCommand::Stop)) {
+            return Err(Halt::Stopped);
+        }
+        if std::mem::take(&mut skip_next) {
+            continue;
+        }
+        match step {
+            Step::SleepMs(ms) => {
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(*ms)) => {}
+                    cmd = rx.recv() => if matches!(cmd, Some(AgentCommand::Stop) | None) {
+                        return Err(Halt::Stopped);
+                    }
+                }
+            }
+            Step::Write { path, content } => {
+                let (added, removed) = write(root, path, content).map_err(Halt::Failed)?;
+                send(AgentEvent::FileChange {
+                    path: path.clone(),
+                    added,
+                    removed,
+                })
+                .await?;
+            }
+            Step::Event(AgentEvent::Permission(req)) => {
+                send(AgentEvent::Permission(req.clone())).await?;
+                match wait_answer(rx, &req.id).await? {
+                    Answer::AllowOnce | Answer::AllowForTask => {}
+                    Answer::Deny | Answer::DenyAndCancel => {
+                        send(AgentEvent::Text {
+                            delta: format!("Permission {} was denied.\n", req.id),
+                        })
+                        .await?;
+                        skip_next = true;
+                    }
+                }
+            }
+            Step::Event(e) => {
+                ended |= matches!(e, AgentEvent::TurnEnded { .. });
+                send(e.clone()).await?;
+            }
+        }
+    }
+    if !ended {
+        send(AgentEvent::TurnEnded {
+            outcome: TurnOutcome::Completed,
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+async fn wait_answer(rx: &mut Receiver<AgentCommand>, id: &str) -> Result<Answer, Halt> {
+    loop {
+        match rx.recv().await {
+            Some(AgentCommand::Answer { request_id, answer }) if request_id == id => {
+                return Ok(answer);
+            }
+            Some(AgentCommand::Stop) | None => return Err(Halt::Stopped),
+            Some(_) => {}
+        }
+    }
+}
+
+/// After the recording: later prompts end at once; returns the exit code on Stop.
+async fn idle(rx: &mut Receiver<AgentCommand>, tx: &Sender<AgentEvent>) -> Option<i32> {
+    loop {
+        match rx.recv().await {
+            Some(AgentCommand::Prompt(_)) => {
+                let _ = tx
+                    .send(AgentEvent::TurnEnded {
+                        outcome: TurnOutcome::Completed,
+                    })
+                    .await;
+            }
+            Some(AgentCommand::Answer { .. }) => {}
+            Some(AgentCommand::Stop) | None => return Some(0),
+        }
+    }
+}
+
+/// Writes `content` beneath the worktree; returns (lines added, lines removed) as whole-file
+/// counts, which is all a fake needs.
+fn write(root: &Root, path: &Path, content: &str) -> Result<(u32, u32), String> {
+    let fail = |e: std::io::Error| format!("write {}: {e}", path.display());
+    let old = match root.read(path) {
+        Ok(mut f) => std::io::read_to_string(&mut f).map_err(fail)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(fail(e)),
+    };
+    if let Some(parent) = path.parent() {
+        root.create_dir_all(parent).map_err(fail)?;
+    }
+    std::io::Write::write_all(&mut root.write(path).map_err(fail)?, content.as_bytes())
+        .map_err(fail)?;
+    let lines = |s: &str| u32::try_from(s.lines().count()).unwrap_or(u32::MAX);
+    Ok((lines(content), lines(&old)))
+}
