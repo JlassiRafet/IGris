@@ -212,6 +212,11 @@ name = "igris"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "igris-contracts",
+ "igris-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
