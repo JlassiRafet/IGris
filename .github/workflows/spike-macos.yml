@@ -13,6 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: brew install fswatch coreutils jq
-      - run: spikes/0b-macos.sh 2>&1 | tee spikes-0b.txt
-      - uses: actions/upload-artifact@v7
+      - run: spikes/0b-macos.sh; s=$?; cp spikes/work/0b.log spikes-0b.txt; exit $s
+      - if: always()
+        uses: actions/upload-artifact@v7
         with: { name: spike-0b, path: spikes-0b.txt }
