@@ -10,12 +10,14 @@ pub mod paths;
 mod util;
 
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use igris_sandbox::paths::Root;
-use tokio::net::{UnixListener, UnixStream};
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
+use tokio::net::UnixListener;
 
 pub use paths::Paths;
 
@@ -46,31 +48,46 @@ impl Config {
 pub struct Core {
     listener: UnixListener,
     shared: Arc<engine::Shared>,
+    /// Held for the core's lifetime: one core per runtime folder.
+    _lock: Flock<std::fs::File>,
 }
 
 impl Core {
     /// Opens the database (marking tasks left running by a crash `Interrupted`) and binds the
-    /// socket, owner-only. Fails if another core is already listening.
+    /// socket, owner-only. Fails with `AddrInUse` if another core holds the runtime folder.
     pub async fn bind(mut cfg: Config) -> io::Result<Core> {
         cfg.paths.ensure()?;
         if cfg.fake_recording.is_none() {
             cfg.fake_recording = Some(write_default_recording(&cfg.paths)?);
         }
+        // The lock, not the socket, decides who runs: two cores starting together could
+        // otherwise each take the other's half-made socket for a stale one.
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(cfg.paths.runtime.join("core.lock"))?;
+        let lock =
+            Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| match e {
+                Errno::EWOULDBLOCK => {
+                    io::Error::new(io::ErrorKind::AddrInUse, "a core is already running")
+                }
+                e => e.into(),
+            })?;
         let sock = cfg.paths.socket();
         if sock.exists() {
-            if UnixStream::connect(&sock).await.is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    "a core is already running",
-                ));
-            }
-            // Left by a core that died; the folder is ours and private.
+            // Left by a core that died: we hold the lock, and the folder is ours and private.
             std::fs::remove_file(&sock)?;
         }
         let listener = UnixListener::bind(&sock)?;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
         let shared = engine::Shared::open(cfg).map_err(io::Error::other)?;
-        Ok(Core { listener, shared })
+        Ok(Core {
+            listener,
+            shared,
+            _lock: lock,
+        })
     }
 
     /// Serves clients until a `shutdown` request, then removes the socket.

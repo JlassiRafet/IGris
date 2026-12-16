@@ -391,3 +391,21 @@ async fn tasks_left_running_are_interrupted_on_start_and_errors_explain_themselv
         m => panic!("{m:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cores_started_together_leave_exactly_one_running() {
+    let e = env(SLOW);
+    let tries: Vec<_> = (0..8)
+        .map(|_| tokio::spawn(Core::bind(e.cfg.clone())))
+        .collect();
+    let mut won = vec![];
+    for t in tries {
+        match t.await.unwrap() {
+            Ok(core) => won.push(core),
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}"),
+        }
+    }
+    assert_eq!(won.len(), 1);
+    tokio::spawn(won.pop().unwrap().run());
+    Client::connect(&e.cfg).await;
+}
