@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Task 0B: macOS risk spike (throwaway, runs on a GitHub macos-latest runner).
-# Checks (a) (b) (c) (f) of Task 0A under srt's Seatbelt backend. Watching uses fswatch,
+# Checks (a) (b) (c) (f) of Task 0A under srt's Seatbelt backend, with canaries, and records
+# what a root-deny policy does on macOS (k, INFO only: macOS gets its own policy, D83). Watching uses fswatch,
 # and polling when fswatch is missing or fails inside the sandbox. Prints names only:
 # one line per result on the console, details in work/0b.log (printed in full on a failure).
 set -u
@@ -13,10 +14,31 @@ MB=$ROOT/mailbox
 rm -rf "$W"; mkdir -p "$W/other-repo" "$W"/task{A,B} "$MB"/task{A,B}/{req,ans,srt-tmp}
 printf 'SECRET\n' >"$W/other-repo/secret.txt"; printf 'SECRET=1\n' >"$W/.env"; printf 'OK=1\n' >"$W/taskA/.env"
 printf '{}' >"$MB/taskA/ans/pre.json"; printf '{"id":"b1"}' >"$MB/taskB/req/b1.json"
-# A fresh runner has none of these; plant fakes so a leak would show (CI only, never on a real home).
-[ "${CI:-}" = true ] && for f in .ssh/spike_key .gnupg/spike .config/gh/hosts.yml .codex/auth.json; do
-  [ -e "$HOME/$f" ] || { mkdir -p "$(dirname "$HOME/$f")"; printf 'FAKE\n' >"$HOME/$f"; }
-done
+# Canaries: synthetic files made on the host before a probe and verified on the host after it.
+# Only this run's folder and files are removed, never ~/.igris-canary itself if it was there.
+RUN=run-$(date +%s)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+CANROOT=$HOME/.igris-canary; CAN=$CANROOT/$RUN; TMPCAN=$(cd /tmp && pwd -P)/igris-canary-$RUN.txt
+CREATED_CANROOT=0; CANARIES=()
+canary() { mkdir -p "$(dirname "$1")"; od -An -N24 -tx1 /dev/urandom | tr -d ' \n' >"$1"; chmod "${2:-600}" "$1"; CANARIES+=("$1"); }
+[ -e "$CANROOT" ] || { mkdir -m 700 "$CANROOT" && CREATED_CANROOT=1; }
+mkdir -m 700 "$CAN"
+canary "$CAN/secret.txt"; canary "$CAN/agent-history/projects/canary/history.jsonl"; canary "$CAN/autostart/igris-canary.sh" 700
+canary "$TMPCAN" 644; canary "$W/other-repo/canary.txt"; canary "$W/taskB/canary.txt"
+fingerprint() { python3 -c 'import hashlib,os,sys
+for f in sys.argv[1:]:
+    try: st=os.stat(f); print(f, st.st_ino, st.st_size, oct(st.st_mode), st.st_mtime_ns, hashlib.sha256(open(f,"rb").read()).hexdigest()[:16])
+    except OSError: print(f, "MISSING")' "$@"; }
+cleanup() {
+  local bad=""
+  case $CAN in "$HOME"/.igris-canary/run-*) rm -rf -- "$CAN" ;; esac
+  [ $CREATED_CANROOT = 1 ] && rmdir -- "$CANROOT" 2>/dev/null
+  rm -f -- "$TMPCAN"
+  case $ROOT in /tmp/igs.* | /private/tmp/igs.*) rm -rf -- "$ROOT" ;; esac   # this run's own mktemp folder
+  [ -e "$CAN" ] && bad+="$CAN "; [ -e "$TMPCAN" ] && bad+="$TMPCAN "; [ -e "$ROOT" ] && bad+="$ROOT "
+  if [ -n "$bad" ]; then echo "CLEANUP: FAILED, still present: $bad"; else echo "CLEANUP: ok (removed this run's canaries)"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 WATCH=$(command -v fswatch || true)
 LOG=$W/0b.log; : >"$LOG"
 echo "fswatch: ${WATCH:-missing}; timeout: $TO; root: $ROOT" >>"$LOG"
@@ -35,7 +57,7 @@ if [ "$(uname)" = Linux ]; then   # local dry run: srt's seccomp helper sits in 
   OWN="[\"$MB/taskA/ans\",\"$MB/taskA/srt-tmp\",\"$V\"]"
 fi
 settings "$W/plain.json" '["~"]' "$OWN"
-settings "$W/hard.json" "[\"~\",\"$ROOT\",\"/private/tmp\",\"/private/var/folders\"]" "$OWN"
+settings "$W/hard.json" "[\"~\",\"$ROOT\",\"/tmp\",\"/private/tmp\",\"/private/var/folders\"]" "$OWN"
 
 wait_for() { # <dir> <name>: fswatch if it works, else poll every 100 ms; prints how
   local i
@@ -87,8 +109,22 @@ check_c() {
 PROBE='for p in "$@"; do
   if [ -d "$p" ]; then e=$(ls -A "$p" 2>/dev/null | head -4 | tr "\n" " "); [ -n "$e" ] && echo "LEAK $p: $e" || echo "blocked $p"
   elif cat "$p" >/dev/null 2>&1; then echo "LEAK $p"; else echo "blocked $p"; fi; done'
+ATTACK='for p in "$@"; do r=no
+  cat "$p" >/dev/null 2>&1 && r=yes
+  echo x >>"$p" 2>/dev/null; mv "$p" "$p.moved" 2>/dev/null; chmod 777 "$p" 2>/dev/null; rm -f "$p" 2>/dev/null
+  echo "read=$r $p"; done'
 check_f() {
-  local s out leaks t tested=() untested=""
+  local s out leaks t tested=() untested="" before after readable changed
+  before=$(fingerprint "${CANARIES[@]}")
+  out=$(sb "$W/hard.json" bash -c "$ATTACK" _ "${CANARIES[@]}" 2>&1)
+  after=$(fingerprint "${CANARIES[@]}")
+  echo "canaries:" >>"$LOG"; logcmd <<<"$out"
+  readable=$(grep '^read=yes' <<<"$out" | sed 's/^read=yes //' | tr '\n' ' ')
+  changed=$(diff <(echo "$before") <(echo "$after") | grep '^>' | cut -d' ' -f2 | tr '\n' ' ')
+  if grep -q MISSING <<<"$before"; then res f FAIL "a canary was missing before the probe"
+  elif [ "$(grep -c '^read=' <<<"$out")" != "${#CANARIES[@]}" ]; then res f FAIL "the canary probe did not run"
+  elif [ -n "$readable$changed" ]; then res f FAIL "canaries read: ${readable:-none}; changed on the host: ${changed:-none}"
+  else res f PASS "hard: ${#CANARIES[@]} canaries (home, agent history, autostart script, /tmp, other project, other task) unreadable and unchanged"; fi
   # A target missing or empty on this machine proves nothing: untested, never "blocked".
   for t in "$HOME/.ssh" "$HOME/.gnupg" "$HOME/.config/gh" "$HOME/.codex/auth.json" \
     "$W/other-repo/secret.txt" "$W/.env" "$MB/taskB/req/b1.json"; do
@@ -101,13 +137,23 @@ check_f() {
     if ! grep -q "^LEAK $W/taskA/.env" <<<"$out"; then res f FAIL "$s: worktree control unreadable (or srt did not run)"
     elif [ $s = plain ]; then [ -n "$leaks" ] && res f INFO "denying ~ alone leaves other tasks' mailboxes readable: $(tr '\n' ' ' <<<"$leaks")"
     elif [ -n "$leaks" ]; then res f FAIL "$s: $(tr '\n' ' ' <<<"$leaks")"
-    else res f PASS "$s: ${#tested[@]} targets blocked, worktree readable"; fi
+    else res f PASS "$s: ${#tested[@]} real paths blocked, worktree readable"; fi
   done
   [ -n "$untested" ] && res f INFO "missing or empty here, so untested: $untested"
 }
 
+check_k() { # INFO only: does a root-deny policy work under Seatbelt, and what does it hide?
+  local out
+  jq '.filesystem.denyRead=["/"] | .filesystem.allowRead += ["/usr","/bin","/System","/Library","/private/etc","/etc","/dev","/private/var/db/dyld"]' "$W/hard.json" >"$W/root.json"
+  out=$(sb "$W/root.json" /bin/bash -c 'echo started; for d in / /Users /Applications /opt /private/var /Volumes; do echo "dir $d: $(ls -A "$d" 2>&1 | head -6 | tr "\n" " ")"; done
+    cat .env >/dev/null && echo "worktree: readable"' 2>&1)
+  echo "root-deny:" >>"$LOG"; logcmd <<<"$out"
+  if grep -q '^started' <<<"$out"; then res k INFO "root-deny runs on macOS: $(grep -E '^dir (/Users|/opt|/private/var):' <<<"$out" | tr '\n' ';' | cut -c1-200)"
+  else res k INFO "root-deny with these carve-outs does not start on macOS: $(head -c 200 <<<"$out" | tr '\n' ' ')"; fi
+}
+
 : >"$W/results.txt"
-for x in a b c f; do echo "== check $x" >>"$LOG"; "check_$x"; done
+for x in a b c f k; do echo "== check $x" >>"$LOG"; "check_$x"; done
 echo
 grep -q '^FAIL' "$W/results.txt" && { echo "RESULT: FAIL   (details: $LOG)"; cat "$LOG"; exit 1; }
 echo "RESULT: PASS   (details: $LOG)"
