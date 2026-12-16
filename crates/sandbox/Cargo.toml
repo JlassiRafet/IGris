@@ -1,0 +1,20 @@
+[package]
+name = "igris-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+igris-contracts = { path = "../contracts" }
+nix = { version = "0.32.0", features = ["dir", "fs", "process", "signal"] }
+tokio = { version = "1.54.2", default-features = false, features = ["process", "time"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.2", default-features = false, features = ["io-util", "macros", "process", "rt", "time"] }
+
+[lints]
+workspace = true
