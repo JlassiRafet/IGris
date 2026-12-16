@@ -1,0 +1,2 @@
+{"id":"0f1e2d3c","request_bytes":"{\"id\":\"0f1e2d3c\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"rm -rf build\"},\"created_at\":\"2026-12-16T20:00:00Z\"}","allow":true,"message":null}
+{"id":"0f1e2d3c","request_bytes":"{\"id\":\"0f1e2d3c\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"rm -rf build\"},\"created_at\":\"2026-12-16T20:00:00Z\"}","allow":false,"message":"denied by the user"}

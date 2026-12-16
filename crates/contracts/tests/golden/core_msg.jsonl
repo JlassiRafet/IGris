@@ -1,0 +1,43 @@
+{"type":"welcome","proto":1,"core_version":"0.1.0"}
+{"type":"ok","id":7}
+{"type":"error","id":null,"code":"proto","problem":{"what":"w","why":"y","fix":"f"}}
+{"type":"card_closed","card":"c1"}
+{"type":"export","task":"t-0000","record":{"events":[]}}
+{"type":"cleanup_list","items":[{"path":"/d/x","kind":"worktree","bytes":4096,"age_days":9}]}
+{"type":"task","id":"t-0000","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"queued","overall":null,"cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":false}
+{"type":"task","id":"t-0001","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"preparing","overall":"verified","cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":false}
+{"type":"task","id":"t-0002","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"baseline","overall":"partly_verified","cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":false}
+{"type":"task","id":"t-0003","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"running","overall":"unverified","cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":false}
+{"type":"task","id":"t-0004","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"needs_you","overall":"failed","cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":true}
+{"type":"task","id":"t-0005","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"checking","overall":null,"cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":false}
+{"type":"task","id":"t-0006","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"reviewing","overall":"verified","cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":false}
+{"type":"task","id":"t-0007","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"ready","overall":"partly_verified","cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":false}
+{"type":"task","id":"t-0008","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"landed","overall":"unverified","cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":false}
+{"type":"task","id":"t-0009","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"dropped","overall":"failed","cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":false}
+{"type":"task","id":"t-000a","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"failed","overall":null,"cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":false}
+{"type":"task","id":"t-000b","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"stopped","overall":"verified","cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":false}
+{"type":"task","id":"t-000c","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"interrupted","overall":"partly_verified","cost_usd":0.5,"cost_estimate":false,"elapsed_ms":60000,"needs_you":false}
+{"type":"event","task":"t-0000","seq":1,"at":"2026-12-16T20:00:00Z","event":{"type":"state","data":"needs_you"}}
+{"type":"event","task":"t-0000","seq":2,"at":"2026-12-16T20:00:00Z","event":{"type":"criteria","data":[{"text":"a","state":{"type":"shown","evidence":"test x"}},{"text":"b","state":{"type":"not_shown"}},{"text":"c","state":{"type":"unchecked"}},{"text":"d","state":{"type":"cant_be_met","reason":"no db"}}]}}
+{"type":"event","task":"t-0000","seq":3,"at":"2026-12-16T20:00:00Z","event":{"type":"check","data":{"phase":"final","result":{"check":{"name":"test","command":"cargo test","dir":"/w","required":true},"state":"failed_before","exit_code":101,"duration_ms":1234,"log_path":"/d/logs/test.log"}}}}
+{"type":"event","task":"t-0000","seq":4,"at":"2026-12-16T20:00:00Z","event":{"type":"report","data":{"summary":"done","overall":"partly_verified","checks":[{"check":{"name":"test","command":"cargo test","dir":"/w","required":true},"state":"failed_before","exit_code":101,"duration_ms":1234,"log_path":"/d/logs/test.log"}],"criteria":[{"text":"a","state":{"type":"shown","evidence":"test x"}},{"text":"b","state":{"type":"not_shown"}},{"text":"c","state":{"type":"unchecked"}},{"text":"d","state":{"type":"cant_be_met","reason":"no db"}}],"flags":["tests-changed"],"review":null,"base_commit":"abc123","final_commit":"def456","failed_step":null}}}
+{"type":"event","task":"t-0000","seq":5,"at":"2026-12-16T20:00:00Z","event":{"type":"progress","data":{"step":2,"of":5,"label":"baseline"}}}
+{"type":"event","task":"t-0000","seq":6,"at":"2026-12-16T20:00:00Z","event":{"type":"note","data":"note"}}
+{"type":"event","task":"t-0000","seq":7,"at":"2026-12-16T20:00:00Z","event":{"type":"agent","data":{"type":"started","session_id":"s1","version":"2.1.347","capabilities":{"resume":true}}}}
+{"type":"event","task":"t-0000","seq":8,"at":"2026-12-16T20:00:00Z","event":{"type":"agent","data":{"type":"text","delta":"hi\n"}}}
+{"type":"event","task":"t-0000","seq":9,"at":"2026-12-16T20:00:00Z","event":{"type":"agent","data":{"type":"thought","text":"plan"}}}
+{"type":"event","task":"t-0000","seq":10,"at":"2026-12-16T20:00:00Z","event":{"type":"agent","data":{"type":"tool_use","kind":"edit","title":"Edit","detail":"src/lib.rs"}}}
+{"type":"event","task":"t-0000","seq":11,"at":"2026-12-16T20:00:00Z","event":{"type":"agent","data":{"type":"file_change","path":"src/lib.rs","added":3,"removed":1}}}
+{"type":"event","task":"t-0000","seq":12,"at":"2026-12-16T20:00:00Z","event":{"type":"agent","data":{"type":"usage","cost_usd":0.25,"estimate":true,"input_tokens":10,"output_tokens":null}}}
+{"type":"event","task":"t-0000","seq":13,"at":"2026-12-16T20:00:00Z","event":{"type":"agent","data":{"type":"permission","id":"r-7f3a","kind":"execute","command":"cargo test","paths":["/w/src/lib.rs"],"cwd":"/w","network_hosts":["crates.io"],"raw":{"input":{"command":"cargo test"},"tool":"Bash"}}}}
+{"type":"event","task":"t-0000","seq":14,"at":"2026-12-16T20:00:00Z","event":{"type":"agent","data":{"type":"turn_ended","outcome":{"type":"completed"}}}}
+{"type":"event","task":"t-0000","seq":15,"at":"2026-12-16T20:00:00Z","event":{"type":"agent","data":{"type":"turn_ended","outcome":{"type":"interrupted"}}}}
+{"type":"event","task":"t-0000","seq":16,"at":"2026-12-16T20:00:00Z","event":{"type":"agent","data":{"type":"turn_ended","outcome":{"type":"failed","message":"boom"}}}}
+{"type":"event","task":"t-0000","seq":17,"at":"2026-12-16T20:00:00Z","event":{"type":"agent","data":{"type":"exited","code":null}}}
+{"type":"card","id":"c0","task":"fix-login-bug-1a2b","kind":{"type":"criteria"}}
+{"type":"card","id":"c1","task":"fix-login-bug-1a2b","kind":{"type":"first_repo"}}
+{"type":"card","id":"c2","task":"fix-login-bug-1a2b","kind":{"type":"uncommitted"}}
+{"type":"card","id":"c3","task":"fix-login-bug-1a2b","kind":{"type":"risk"}}
+{"type":"card","id":"c4","task":"fix-login-bug-1a2b","kind":{"type":"commit_config"}}
+{"type":"card","id":"c5","task":"fix-login-bug-1a2b","kind":{"type":"permission","id":"r-7f3a","kind":"execute","command":"cargo test","paths":["/w/src/lib.rs"],"cwd":"/w","network_hosts":["crates.io"],"raw":{"input":{"command":"cargo test"},"tool":"Bash"}}}
+{"type":"card","id":"c6","task":"fix-login-bug-1a2b","kind":{"type":"land","commit":"def456","overall":"verified","flags":[]}}
