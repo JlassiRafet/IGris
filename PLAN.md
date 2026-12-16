@@ -245,7 +245,7 @@ Every milestone passes CI on Linux and macOS (build, test, clippy, fmt) plus its
 
 | M | Delivers | Tasks | Done when | Version |
 |---|---|---|---|---|
-| M0 | Risk spikes: sandbox reads, mailbox, Claude login inside srt, the containment contract (§2.4) | 0A Linux · 0B macOS runner | Results in `spikes/RESULTS.md`; Linux checks (a)–(p) pass with real canaries (j with a setup-token, then revoked); Task 2 waits for 0A | — |
+| M0 | Risk spikes: sandbox reads, mailbox, Claude login inside srt, the containment contract (§2.4) | 0A Linux · 0B macOS runner | Results in `spikes/RESULTS.md`; Linux checks (a)–(p) pass with real canaries (j with a setup-token, then revoked; e is partial and deferred until an API key with credits, and blocks nothing); Task 2 waits for 0A | — |
 | M1 | Fake task end to end, up to Ready; CI; release pipeline | Tasks 1–8, R1 (§6) | Two parallel fake tasks reach **Ready** with a commit on their branch; a crash leaves `Interrupted`; nothing is merged | 0.1.0 |
 | M2 | Approvals and landing | T9 approval memory · T10 land card bound to its commit, local merge · T11 card prompts in `run`, no default · R2 | Unanswered card stays open; a different argument asks again; a stale land is refused | 0.2.0 |
 | M3 | Minimal TUI | T12 loop and terminal restore · T13 Home and input · T14 task tab, log, control-char strip · T15 cards (focus+Enter, Cancel task), land card · T16 quit dialog, remove `run`/`export` · R3 | Snapshots at 80×24 and 120×40; update() tests; PTY tests of the real binary: start, type, Ctrl+C twice quits, the terminal is restored after quit and after a panic | 0.3.0 |
