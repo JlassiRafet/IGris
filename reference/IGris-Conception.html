@@ -1,0 +1,773 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>IGris-Conception</title>
+<style>
+:root{--ink:#202b36;--muted:#596775;--line:#dce2e8;--accent:#5942a6;--paper:#fff;--bg:#f4f5f8;--pale:#f4f1fc;--warn:#805314;--warn-bg:#fff8e8}*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:24px}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.layout{display:grid;grid-template-columns:255px minmax(0,940px);gap:40px;max-width:1300px;margin:auto;padding:42px 28px 80px}nav{position:sticky;top:30px;align-self:start;max-height:calc(100vh - 60px);overflow:auto;padding-right:12px}nav .label{font-size:.75rem;font-weight:750;letter-spacing:.1em;color:var(--muted);text-transform:uppercase}nav ol{list-style:none;padding:0;margin:12px 0}nav a{display:block;padding:4px 0;color:#515668;font-size:.86rem;line-height:1.4;text-decoration:none}nav a:hover,nav a:focus{color:var(--accent);text-decoration:underline}main{min-width:0;background:var(--paper);padding:48px 56px 75px;border:1px solid var(--line);border-radius:10px}h1,h2,h3,h4{line-height:1.25;letter-spacing:-.025em}h1{font-size:2.35rem;margin:0 0 15px}h2{font-size:1.55rem;margin:52px 0 18px;padding-top:25px;border-top:1px solid var(--line)}h3{font-size:1.12rem;margin:30px 0 10px}h4{font-size:1rem;margin:22px 0 8px}p{margin:12px 0}li{margin:6px 0}a{color:var(--accent);overflow-wrap:anywhere}strong{font-weight:700}blockquote,.note{margin:22px 0;padding:15px 20px;border-left:4px solid #8267d6;background:var(--pale)}.warning{border-color:#c88d2a;background:var(--warn-bg)}.meta{color:var(--muted)}.eyebrow{text-transform:uppercase;letter-spacing:.11em;color:var(--accent);font-size:.75rem;font-weight:750}.tag{display:inline-block;border:1px solid #d5cbed;background:#f4f1fc;color:#4c3d7c;border-radius:4px;padding:0 6px;font-size:.75rem;font-weight:700;white-space:nowrap}.table-wrap{overflow-x:auto;margin:20px 0}table{border-collapse:collapse;width:100%;font-size:.91rem;line-height:1.5}th,td{padding:10px 11px;border:1px solid var(--line);vertical-align:top;text-align:left}th{background:#f3f1f9}pre{overflow-x:auto;padding:18px;background:#f3f4f8;border:1px solid var(--line);border-radius:6px;font-size:.82rem;line-height:1.5}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.small{font-size:.9rem;color:var(--muted)}.source-list li{margin-bottom:10px}@media(max-width:850px){.layout{display:block;padding:20px 16px 50px}nav{position:static;max-height:none;margin:0 0 20px;background:white;border:1px solid var(--line);border-radius:8px;padding:18px 22px}nav ol{columns:2}main{padding:35px 25px 50px}}@media(max-width:480px){nav ol{columns:1}h1{font-size:1.8rem}}@media print{body{background:white}.layout{display:block;max-width:none;padding:0}nav{display:none}main{border:0;padding:0}h2{break-after:avoid}tr,pre{break-inside:avoid}a{color:inherit}}
+</style>
+</head>
+<body>
+<div class="layout">
+<nav aria-label="Table of contents">
+<div class="label">IGris-Conception · Contents</div>
+<ol>
+<li><a href="#summary">1. Summary</a></li>
+<li><a href="#goal">2. Goal, user and rules for deciding</a></li>
+<li><a href="#flow">3. How a task flows</a></li>
+<li><a href="#core">4. One core, several screens</a></li>
+<li><a href="#decide">5. The decision layer</a></li>
+<li><a href="#workspace">6. Workspaces and the Herdr question</a></li>
+<li><a href="#agents">7. Driving the agents</a></li>
+<li><a href="#roles">8. Builder, checks, reviewer and the report</a></li>
+<li><a href="#approvals">9. Approvals</a></li>
+<li><a href="#setup">10. Guided setup</a></li>
+<li><a href="#sample">11. The sample run</a></li>
+<li><a href="#secrets">12. Keys and logins</a></li>
+<li><a href="#hostcontainer">13. Isolation</a></li>
+<li><a href="#remote">14. Remote layer</a></li>
+<li><a href="#output">15. Output and records</a></li>
+<li><a href="#lessons">16. Lessons from the first prototype</a></li>
+<li><a href="#phases">17. Build order</a></li>
+<li><a href="#decisions">18. Decisions for Rafet</a></li>
+<li><a href="#gaps">19. Known minor gaps</a></li>
+<li><a href="#sources">20. Sources</a></li>
+</ol>
+</nav>
+<main>
+<div class="eyebrow">IGris · Conception</div>
+<h1>IGris conception: the design for building IGris from scratch</h1>
+<p class="meta">14 December 2026 · Final design for building IGris from scratch. Goes with IGris-tuiGuide.html. Older files stay unchanged for comparison.</p>
+
+<div class="note"><strong>How to read this.</strong> Each part gives the same five things: the <em>choice</em>, <em>why</em> it serves the goal, <em>how</em> to build it in the simplest way, what to <em>leave for later</em>, and the <em>evidence</em> behind it (official docs, community reports and similar open-source projects, listed in section 20 with numbers like [S3]). Where a fact could not be checked, the text says so.</div>
+
+<h2 id="summary">1. Summary</h2>
+<p>IGris is a terminal app that takes a coding task from you, gets it done by the coding agents you already use, checks the result itself, has a second agent look it over without changing anything, and brings you a short, honest report to approve. It runs on your own machine first; the phone comes after the first version.</p>
+<p>One line holds the whole idea: <strong>AI does the work. IGris manages the work. The developer owns the result.</strong></p>
+<p>This is the final design for building IGris from scratch. In short:</p>
+<ul>
+<li><strong>Isolated by default.</strong> Every agent and every check runs inside an isolation boundary that IGris sets up (Anthropic's sandbox runtime on macOS, Linux and WSL2; a container or VM on native Windows). Running on the bare host is an opt-out with a warning. Agents' own sandboxes are not enough: Claude Code's is off by default and doesn't cover hooks, MCP servers or file tools [S46][S41].</li>
+<li><strong>Agents in general, with three adapters.</strong> One adapter for the Agent Client Protocol (ACP) covers OpenCode, Antigravity CLI and dozens of other agents [S25][S28][S87]. Claude Code and Codex each get a small native adapter: Claude because of Anthropic's terms, Codex because its app-server is the interface OpenAI builds its own rich clients on [S38][S4]. Version 1 is tested with Claude Code, Codex, Antigravity CLI (Gemini CLI's successor) and OpenCode; any other ACP agent is offered as experimental until it passes the same tests (section 7.5).</li>
+<li><strong>Verification is part of the core, not an extra.</strong> Each task gets short acceptance criteria, a baseline run of the repo's checks, a final run that IGris does itself on the committed result in a fresh checkout, a read-only reviewer that is on by default, and a report with a state for every check and criterion (section 8).</li>
+<li><strong>Exact approvals.</strong> An approval covers the exact command in the exact folder for this task. Anything new asks again. An unanswered card never turns into a yes (section 9) [S50].</li>
+<li><strong>Safe landing.</strong> IGris commits with the repo's hooks turned off, never pushes to your main branch, and a failed required check blocks the normal Land button (section 8.11).</li>
+<li><strong>Small and durable.</strong> A background core with task state in SQLite, so a crash never leaves half-written state [S52]. A small first version: one machine, four tested agents, the decision provider, verification, the TUI and setup. Remote use starts as the TUI over SSH (section 14).</li>
+<li><strong>Local and open source.</strong> IGris runs agents you installed, unmodified, signed in with your own key or plan. It never bundles, patches or hosts an agent (section 7.7).</li>
+<li><strong>A decision provider suggests, rules enforce.</strong> Mode, difficulty and risk signals come from a decision provider you pick in setup: Jev (hosted), Laya (local) or rules only. You always see its guess and can change it; IGris's rules still decide permissions, and a low risk score never removes an approval (section 5).</li>
+</ul>
+<div class="note"><strong>Where this comes from.</strong> This design is concept v3 with the five changes from the comparison of four from-scratch plans (FOUR-PLANS-COMPARED-2026-12-14.html) worked in: (1) Codex runs through its own app-server, with codex-acp as a fallback (7.4); (2) Codex device-code login is treated as a beta that must be turned on, with two fallbacks (10.4); (3) a new part on terms and distribution (7.7); (4) more Claude Code adapter details: bare mode becoming the default, SIGINT to stop, Manual mode, input size (7.3); (5) remote starts as the TUI over SSH, with the Telegram bot after (14). It also adds a fake agent for testing the core and a platform order (17). Every choice that is Rafet's is marked <em>Default, you can change</em> and listed in section 18. Concept v1 to v3, the review, the verification research and the four-plan comparison stay as they were.</div>
+<div class="note"><strong>Second pass (14 Dec 2026).</strong> ChatGPT's final blueprint ("IGris — Architecture &amp; Build Blueprint") and the check of its Jev and Laya answer (JEV-LAYA-CHECK-2026-12-14.html) were read against the sources. What held up is worked in: six fixed rules for the code (2), process clean-up and core contracts (4), the decision provider with Jev, Laya and rules (5.4), a strong-tier retry (5.3), uncommitted changes (6), tighter container mounts (13), expiring phone approvals (14), and new decisions and gaps (18, 19). After Rafet's answer the same day, two points changed: IGris is presented as a product for coding agents in general, with Antigravity CLI tested in version 1 (7), and the decision provider is part of version 1 (5.4). What was not adopted, and why, is listed at the end of section 18.</div>
+
+<h2 id="goal">2. Goal, user and rules for deciding</h2>
+<h3>The goal</h3>
+<p>Let one developer, or a small team, hand coding tasks to several AI agents and get back work they can trust and merge, with as little babysitting as possible, from the terminal or from their phone.</p>
+<h3>Who it is for</h3>
+<ul>
+<li>A solo developer or small team that already uses at least one coding agent subscription.</li>
+<li>Someone who wants a second opinion on agent work and a real test run, without reading every line the agent prints.</li>
+<li>Someone who works in a terminal and sometimes away from the desk.</li>
+</ul>
+<h3>Rules for every decision in this document</h3>
+<ol>
+<li><strong>Goal first.</strong> A tool or feature is in only if it moves a task closer to "trusted and merged" or removes babysitting. Using a tool because it exists is not a reason.</li>
+<li><strong>Simplest thing that works.</strong> Pick the option with the fewest moving parts that meets the goal today. Write down what would make the bigger option worth it later.</li>
+<li><strong>Use what agents already offer.</strong> Their own login, approval and session features are maintained by their makers. IGris connects them; it does not rebuild them. The one exception is isolation: agents' own sandboxes don't cover everything, so IGris adds its own boundary (section 13).</li>
+<li><strong>The user stays in charge.</strong> Anything that leaves the machine, spends money or lands code waits for a yes.</li>
+<li><strong>Facts over claims.</strong> What IGris reports as passed, it ran itself.</li>
+<li><strong>Readable by default.</strong> Output is plain sentences for people; JSON is only behind <code>--json</code>.</li>
+</ol>
+<h3>Six fixed rules for the code</h3>
+<p>These hold in every part of IGris and are checked in code review. Each one comes from a decision in this document.</p>
+<ol>
+<li><strong>A screen never owns a task.</strong> Tasks live in the core; closing the TUI or losing SSH changes nothing (section 4).</li>
+<li><strong>An agent never lands its own work.</strong> IGris makes the commit and lands it after your yes (section 8.11).</li>
+<li><strong>No model grants a permission.</strong> Only your answer on a card, or a rule you set, allows an action. A rule or model may add a card, never skip one (sections 5.2, 5.4, 9).</li>
+<li><strong>An adapter claims only tested features.</strong> What IGris shows for an agent comes from its capability record, filled from testing (section 7).</li>
+<li><strong>Every task has a durable record and ends in a named state.</strong> Landed, dropped, failed, stopped or interrupted; never "unknown" (sections 4, 15).</li>
+<li><strong>The report separates what IGris ran from what an agent said.</strong> Check results come from IGris's own runs; an agent's claims are shown as claims (section 8.10).</li>
+</ol>
+<h3>Words used here</h3>
+<div class="table-wrap"><table>
+<tr><th>Word</th><th>Meaning</th></tr>
+<tr><td>Task</td><td>One thing you asked IGris to do, from the request to the landed commit.</td></tr>
+<tr><td>Core</td><td>The IGris background process that runs tasks and keeps their records.</td></tr>
+<tr><td>Client</td><td>Anything that shows tasks and sends your answers to the core: the TUI, the CLI, the phone channel.</td></tr>
+<tr><td>Agent</td><td>An outside coding tool IGris drives, such as Claude Code or Codex.</td></tr>
+<tr><td>Adapter</td><td>The small piece of IGris that speaks one agent's machine interface.</td></tr>
+<tr><td>Builder / Reviewer</td><td>The agent that does the work / a second agent that reviews it read-only.</td></tr>
+<tr><td>Criteria</td><td>3 to 6 plain sentences that say when the task is done and how each will be shown.</td></tr>
+<tr><td>Check</td><td>A shell command, confirmed once per repo, that IGris runs itself, such as <code>cargo test</code>. Replaces the vague "tester".</td></tr>
+<tr><td>Baseline</td><td>The checks run on the commit the task started from, before any change.</td></tr>
+<tr><td>Isolation</td><td>The boundary IGris puts around agents and checks, so they can't touch the rest of your machine.</td></tr>
+<tr><td>Approval card</td><td>A question that needs your answer: allow a command, land a change, send something out.</td></tr>
+</table></div>
+
+<h2 id="flow">3. How a task flows</h2>
+<pre>you type a task (TUI or CLI; phone later)
+        │
+        ▼
+ 1. Decide      mode, risk, model per role; draft 3–6 acceptance criteria
+                (you approve them only when the task is unclear, large or risky)
+        │
+        ▼
+ 2. Workspace   git worktree on a new branch; IGris records the base commit
+        │
+        ▼
+ 3. Baseline    IGris runs the repo's checks on the base commit
+        │
+        ▼
+ 4. Build       builder agent works inside isolation; may run checks itself;
+                its permission requests become approval cards
+        │
+        ▼
+ 5. Final run   IGris stops the builder, commits, and runs the checks itself
+                on that commit in a fresh checkout, inside isolation
+        │
+        ▼
+ 6. Review      a read-only reviewer reads task, criteria, diff and IGris's
+                check output (one fix round if needed, then 5 and 6 again)
+        │
+        ▼
+ 7. Report      a state for each check and criterion, flags, one overall word
+        │
+        ▼
+ 8. You decide  Land (branch and PR, or local merge) · Ask for changes · Drop</pre>
+<p><strong>Why this order.</strong> The goal is work you can trust. The baseline tells a new failure from an old one. The final run is IGris's own fact about the exact commit you land, not the builder's claim. The reviewer comes after the checks so it can judge the evidence, and you come last as the third opinion Rafet asked for: builder, reviewer, you.</p>
+<p><strong>Kept small on purpose.</strong> No DAG engine, no YAML workflows. Archon shows that workflow files are powerful [S19], but IGris has one flow that covers the goal, and coding has fewer truly parallel sub-tasks than research does [S54]. Custom flows can be added on top later.</p>
+
+<h2 id="core">4. One core, several screens</h2>
+<p><strong>Choice.</strong> IGris runs as two parts of the same binary: a small <em>core</em> that runs tasks in the background, and <em>clients</em> (the TUI, the CLI, later the phone channel) that talk to it over a local socket. The TUI starts the core by itself when it isn't running, so the user never manages it.</p>
+<p><strong>Why.</strong> Tasks take minutes. In the first build, closing Home stopped the task ("Interrupted: Home was closed") and Ctrl+C took down the Herdr server. A core that lives on its own fixes both. It also means remote access is just one more client, not a second app.</p>
+<p><strong>How.</strong></p>
+<ul>
+<li><code>igris</code> opens the TUI; it connects to the core socket, or starts <code>igris core</code> in the background first.</li>
+<li>The socket is a Unix socket in the user's runtime folder (a named pipe on Windows), readable by the user only.</li>
+<li>Messages are one JSON object per line: commands from clients (start task, answer approval, stop), events from the core (task state, log lines, approval requests). The same events are written to the task's record on disk.</li>
+<li><code>igris core stop</code> stops it; quitting the TUI asks whether to keep running tasks.</li>
+<li><strong>Child processes.</strong> Each agent and each check runs in its own process group. When a task stops or the core exits, IGris ends the whole group and waits for every child, so nothing is left running. Tokio does not kill a child when its handle is dropped unless <code>kill_on_drop</code> is set, and an ended child must still be waited on [S77]. How to end a process tree on native Windows is a gap (section 19).</li>
+<li><strong>Tasks after a crash.</strong> When the core starts and finds a task that was running, it marks it interrupted and offers Resume or Drop. Resume is offered only where the agent's capability record says it works (Claude Code <code>--resume</code>, Codex <code>thread/resume</code>, ACP <code>session/load</code> where offered) [S2][S4][S25].</li>
+</ul>
+<p><strong>Core contracts.</strong> Phase 1 starts by writing seven contracts as Rust types, because every client and adapter depends on them: the <em>task</em> with its states; the <em>agent</em> (start, send, events, stop); the <em>permission request</em> and its answer; the <em>workspace</em> (worktree, base commit, clean-up); the <em>check</em> and its result; <em>stop and failure</em> (time limit, cancel, crash); and the <em>decision provider</em> (question in, choice and confidence out, section 5.4).</p>
+<p><strong>Later.</strong> A network listener for other machines. Until then, remote use is the TUI over SSH to the machine that runs the core, and later a Telegram bot (section 14). Neither needs IGris to open a port.</p>
+<p><strong>Evidence.</strong> The same split is used by the tools IGris drives and by the projects most like it: Codex's app-server speaks JSON lines over stdio to any client [S4]; OpenCode has an HTTP server API with an OpenAPI description that other programs can drive [S5]; ACP agents run as a child process that any editor or tool can drive over stdio [S25]; Herdr runs a background server that survives SSH drops, with a CLI and socket API [S10]; Coucou talks to agents over a local socket [S12].</p>
+
+<h2 id="decide">5. The decision layer</h2>
+<p>Rafet's concept asks the decision layer for three things: the category of the task, its risk (does it need approval), and the model to use. IGris does all three with a decision provider that suggests and rules that enforce: you see every guess and can change it, and no guess can grant a permission (section 5.4).</p>
+
+<h3>5.1 Category becomes a visible mode</h3>
+<p><strong>Choice.</strong> The input box shows a mode chip: <strong>Build</strong> (change code), <strong>Plan</strong> (write a plan, change nothing), <strong>Ask</strong> (answer a question about the code), <strong>Review</strong> (review a branch or PR). The decision provider (5.4) guesses the mode, with simple word rules as the fallback ("why", "explain" → Ask; "review", a PR link → Review; otherwise Build), and IGris shows the guess; you switch it with <kbd>Shift+Tab</kbd> before sending.</p>
+<p><strong>Why.</strong> The category decides what IGris is allowed to do (Plan and Ask never write files). A wrong hidden guess would write code you didn't ask for. A visible chip costs one glance and is always right.</p>
+<p><strong>How.</strong> Each mode maps to agent settings: Plan and Ask start the agent read-only (Claude Code permission mode <code>plan</code>; Codex app-server with sandbox <code>read-only</code>; other ACP agents through <code>session/set_mode</code> where they offer a read-only or plan mode) [S2][S4][S25]; Build uses a writable workspace; Review runs only the reviewer. If an ACP agent offers no read-only mode, IGris answers every write request in Plan and Ask with a deny, so the rule still holds.</p>
+<p><strong>Later.</strong> IGris logs the guessed mode and the mode you finally sent (section 15). Once there are a few hundred tasks, that log can fine-tune Laya on your own choices (section 5.4). The chip stays, and you still choose.</p>
+<p><strong>Evidence.</strong> OpenCode and Claude Code both put the mode next to the input and cycle it with Shift+Tab (screenshots in tui-inspiration, kitty-1 and kitty-5). Claude Code's <code>--permission-mode plan</code>, Codex's read-only sandbox and ACP's session modes exist for this [S2][S4][S25].</p>
+
+<h3>5.2 Risk is rules plus the agents' own questions</h3>
+<p><strong>Choice.</strong> Two layers. Before the task: a few rules mark it as higher risk (touches paths like <code>migrations/</code>, <code>.github/</code>, lock files, secrets files; words like "delete", "deploy", "drop table"). A higher-risk task asks you before it starts. During the task: every permission request the agent sends (run this command, write outside the workspace) becomes an approval card, unless it matches what you already allowed.</p>
+<p><strong>Why.</strong> The agent knows best what it is about to do, and Claude Code, Codex and every ACP agent send that as a structured request [S1][S4][S26]. IGris doesn't need to predict every risk; it needs to show these requests well and remember your "allow for this task" answers.</p>
+<p><strong>How.</strong> Rules live in <code>igris.toml</code> with sensible defaults. ACP agents ask with <code>session/request_permission</code>, which carries the tool call (its kind: read, edit, delete, move, search, execute, fetch and so on) and the options allow once, allow always, reject once, reject always [S26]. Codex sends <code>item/commandExecution/requestApproval</code> and <code>item/fileChange/requestApproval</code> [S4]. Claude Code sends permission prompts to a tool IGris provides through <code>--permission-prompt-tool</code> [S1]. All of them end up as the same card (section 9).</p>
+<p><strong>Risk signals from the decision provider.</strong> The provider can mark a task as higher risk (section 5.4). Such a signal may only add a card; a low risk score never removes a card or allows anything.</p>
+
+<h3>5.3 Model is a setting per role, with two tiers</h3>
+<p><strong>Choice.</strong> Each role has a model setting with a light tier and a strong tier, for example builder = Sonnet, planner = Opus, reviewer = a Codex model. Plan mode uses the strong tier. For Build, the decision provider answers one difficulty question at task start and picks the tier; with rules only, Build uses the strong tier unless you choose light. IGris logs cost and time per task.</p>
+<p><strong>Why.</strong> Rafet wants the cheapest model that does the job. Automatic routers only beat simple rules when trained on preference data from your own tasks [S15], and a 2026 preprint found that the fast single-pass models it tested did no better than chance as zero-shot routers [S16]. So the tier comes from one narrow question, not an open "which model?" (5.4), with a per-role setting behind it, and the cost log shows whether it pays off.</p>
+<p><strong>How.</strong> Pass the model at start: Claude Code <code>--model</code> (aliases such as <code>sonnet</code>, <code>opus</code>, and <code>opusplan</code>, which plans with Opus and executes with Sonnet) and <code>--effort</code> [S2]; Codex through <code>model</code> and <code>effort</code> on each <code>turn/start</code> [S4]; ACP agents through <code>session/set_config_option</code> or the agent's own model option where it offers one [S25]. ACP has no shared effort setting, so effort is shown only for agents that expose it [S44]. Show the model on the status line so the user always knows what is spending.</p>
+<p><strong>When the light tier fails.</strong> If a Build task on the light tier ends Failed after its fix round, the report offers "Retry with the strong tier" (section 8.10). It is a button, not automatic, because it spends again and you may prefer to change the task. Google's test of a cheap router found real but small savings per task, and switching models mid-task loses the prompt cache, so IGris picks the tier once per task [S83].</p>
+<p><strong>Later.</strong> The log keeps tier, cost and result per task (section 15), so the tier question can be tuned on your own tasks.</p>
+
+<h3>5.4 The decision provider: Jev, Laya or rules</h3>
+<p><strong>Choice.</strong> The decision layer is one interface with three providers, picked in setup (section 10.5):</p>
+<ul>
+<li><strong>Jev</strong>, TypeSafe's hosted decision model, launched in early access on 15 September 2026, with a documented API [S79][S80]. Recommended for accuracy.</li>
+<li><strong>Laya</strong>, Convai's open model (Apache 2.0, 421M parameters), run locally. For people who want nothing to leave the machine.</li>
+<li><strong>Rules only</strong>, built in. Always present, and the fallback for the other two.</li>
+</ul>
+<p>The provider suggests three things: the mode (5.1), the difficulty that picks the tier (5.3), and risk signals (5.2). It never grants a permission. IGris's rules still decide what needs approval, and a low risk score never removes an approval.</p>
+<p><strong>Why.</strong> Both models are made for this kind of fast choice and are in real use. Vercel reported that 35% of paid teams on its AI Gateway used Jev within two weeks of launch [S89], and Laya had 19,243 downloads in the last month and 275 fine-tuned models on Hugging Face [S82]. The one independent comparison found Jev more accurate on 9 of 11 tasks [S16], so Jev is the recommended provider. The same evidence sets the limits: neither model beat chance when asked to route tasks zero-shot [S16]; Jev did poorly on decisions that take several steps [S84]; TypeSafe's docs say Jev is unreliable at counting, arithmetic and date comparison [S90]; and Laya's card calls the base model "a fast base to specialise, not a zero-shot decision engine", with a 512-token English context and over-confident scores [S82]. So IGris asks each provider short, single-step questions, keeps counting and comparing in code, and keeps the rules as the fallback.</p>
+<p><strong>How.</strong></p>
+<ul>
+<li><strong>Questions.</strong> One question per decision, each with fixed options: mode (Build, Plan, Ask, Review); difficulty, as Google's narrow question: does the task "require performing more than one sequential calculation, simulation step or logical deduction"? It matched hand labels far better than a broad "simple or complex" one [S83]; and risk (does the task ask to delete, deploy, migrate or touch secrets?). The mode is asked when you pause typing, so the chip shows the guess before you send; once you change the chip yourself, IGris stops guessing for that task. Difficulty and risk are asked once, when the task starts, so the model never changes mid-task and the prompt cache is kept [S83].</li>
+<li><strong>What is sent.</strong> The task text and the question, nothing else: no code, file contents, paths or repo name. IGris counts files and checks paths itself.</li>
+<li><strong>Fallback.</strong> If the provider fails, takes longer than 2 seconds (a starting guess), or answers below a set confidence, the rules decide and the chip shows the rule guess. Jev's quoted latency is 70 to 500 ms [S90]; Laya's model card gives 193 to 464 ms on a CPU [S82].</li>
+<li><strong>Laya, local.</strong> Its server listens on every address with no key unless <code>LAYA_API_KEY</code> is set [S82], so IGris starts it on localhost only, with a key. Because Laya changed 30% of its answers when the options were reversed [S16], IGris asks Laya each question twice with the options in opposite order, and treats a disagreement as unsure. Long task text is cut to fit the 512-token context.</li>
+<li><strong>Jev, hosted.</strong> Setup says plainly that the task text goes to TypeSafe's API in the US; TypeSafe's policy says input is not used for training and is kept "as long as reasonably necessary", with no zero-retention option stated [S81]. The key is kept in the OS credential store. The price is $0.042 per million input tokens [S90], so cost is not a reason to avoid it.</li>
+<li><strong>Measured, not assumed.</strong> Every guess is logged with the choice you finally made (section 15). The test suite (8.13) runs each provider against rules on the same tasks, and setup can show how often your provider's guesses were kept.</li>
+</ul>
+<p><strong>Later.</strong> Fine-tuning Laya on your own log of chosen modes and tiers; a domain dimension (frontend, backend, data) and a 1 to 5 difficulty score, once there is data showing they change a decision.</p>
+<p><strong>Evidence.</strong> The full check of ChatGPT's Jev and Laya answer is in JEV-LAYA-CHECK-2026-12-14.html, with its own sources.</p>
+
+<h2 id="workspace">6. Workspaces and the Herdr question</h2>
+<p><strong>Choice.</strong> Each Build task runs in its own git worktree on a new branch, made and cleaned up by IGris. IGris records the base commit when the task starts. Herdr is not required; it stays an optional viewer.</p>
+<p><strong>Why.</strong> A worktree keeps parallel tasks apart and keeps your checkout clean. The base commit is what the baseline check runs on, what the diff is measured against, and what the check definitions are read from (section 8.3). Herdr is a pane runtime with status detection, a socket API and a background server [S10]; IGris gets status as events from the agents' machine interfaces, so Herdr would be a second runtime to keep alive. In the first build Ctrl+C stopped the Herdr server, and its setup step came before the user saw any value.</p>
+<p><strong>How.</strong></p>
+<ul>
+<li><code>git worktree add .igris/worktrees/&lt;task&gt; -b igris/&lt;task&gt; &lt;base&gt;</code> from the repo root; the agent's working folder is the worktree; <code>git worktree remove</code> when the task is landed or dropped [S49].</li>
+<li>IGris adds <code>.igris/</code> to <code>.git/info/exclude</code> once per repo. Without it, the main checkout shows <code>?? .igris/</code> as an untracked folder (tested with git 2.43).</li>
+<li>IGris makes the commit itself (section 8.11).</li>
+</ul>
+<p><strong>Folder that isn't a git repo.</strong> Default, you can change: IGris offers <code>git init</code>. Before the first commit it shows what that commit will hold, proposes a <code>.gitignore</code>, and leaves out files that look like secrets (<code>.env</code>, keys, credential files). A copy-to-a-staging-folder mode comes later.</p>
+<p><strong>New project.</strong> For an empty folder, IGris runs <code>git init</code> and makes an empty first commit before the task, so the task has a base commit and a worktree.</p>
+<p><strong>Uncommitted changes.</strong> Default, you can change: when the repo has uncommitted changes, a card asks "Start from the last commit" or "Include my changes". Include copies changed and untracked files into the worktree, not ignored ones. IGris never stashes, resets or cleans your checkout. If git refuses a local merge because of your changes, IGris shows that as a card and changes nothing.</p>
+<p><strong>Folder trust.</strong> An earlier draft asked once per repo whether to trust it, because <code>claude -p</code> runs a repo's hooks and connects its <code>.mcp.json</code> servers "even in a folder you've never trusted" [S1]. This design removes the reason instead: IGris starts Claude Code without project settings, with all hooks off and with only IGris's own MCP server (section 7.3), as Anthropic's permissions page suggests for untrusted repos [S45]. Other agents run inside isolation (section 13). The first task in a repo shows one card that says agents and checks will run this repo's code inside isolation, and which check commands were found.</p>
+<p><strong>Later.</strong> "Open in Herdr" for a running task, for users who have it.</p>
+<p><strong>Evidence.</strong> Claude Squad uses tmux plus worktrees [S20]; Archon creates a worktree per run [S19]; Claude Code has <code>--worktree</code>, which puts worktrees under <code>.claude/worktrees/</code> [S2]. Worktrees are the common choice.</p>
+
+<h2 id="agents">7. Driving the agents</h2>
+<p><strong>Choice.</strong> IGris works with coding agents in general, not with two named products. It has one internal adapter contract, written in the vocabulary of the Agent Client Protocol (ACP), and three adapters behind it: a <strong>generic ACP adapter</strong> for every agent that speaks ACP, a <strong>native Claude Code adapter</strong> for Claude Code's headless mode, and a <strong>native Codex adapter</strong> for Codex's app-server. Reading an agent's terminal screen is not part of the plan.</p>
+<p><strong>Why.</strong> Rafet's goal is "hand tasks to several AI agents", so the agent layer has to be general. Most coding agents now speak ACP, an open JSON-RPC protocol that editors such as Zed and JetBrains use to drive any agent [S25][S28]. One ACP adapter buys IGris dozens of agents. Two agents get their own adapters: Claude Code for a policy reason (7.3), Codex because its app-server gives approvals, effort and steering directly, with one layer less than the ACP bridge (7.4). Which agents are tested first is a build-order choice, not a limit of the product: any agent that passes IGris's agent tests is marked supported.</p>
+
+<h3>7.1 Why machine interfaces, not screens</h3>
+<p>The goal needs reliable status, approvals and results. Machine interfaces give typed events, real approval requests with real answers, session ids to resume, and usage numbers [S1][S25]. Screen reading works more often than expected, but one tool author who does it lists its limits, such as fragile prompt-glyph heuristics and screens that can mean two things [S21], and agents' screens change between releases [S22].</p>
+
+<h3>7.2 The adapter contract</h3>
+<p>Every adapter does the same things, so the rest of IGris doesn't care which agent runs. The names follow ACP [S25][S26]; the Codex column is from the app-server page [S4]:</p>
+<div class="table-wrap"><table>
+<tr><th>IGris needs</th><th>ACP</th><th>Claude Code headless</th><th>Codex app-server</th></tr>
+<tr><td>Start a task in a folder with a mode and model</td><td><code>initialize</code>, <code>session/new</code> (cwd), <code>session/set_mode</code>, <code>session/set_config_option</code></td><td><code>claude -p</code> in the worktree with the flags in 7.3, <code>--permission-mode</code> and <code>--model</code></td><td><code>codex app-server</code>, <code>initialize</code> then <code>initialized</code>, <code>thread/start</code> (cwd, model, approvalPolicy, sandbox)</td></tr>
+<tr><td>Send the task and follow-ups</td><td><code>session/prompt</code></td><td><code>--input-format stream-json</code> messages</td><td><code>turn/start</code> (input, model, effort, outputSchema); <code>turn/steer</code> during a turn</td></tr>
+<tr><td>Events: text, tool use, file change, plan, usage, finished, failed</td><td><code>session/update</code> notifications</td><td><code>--output-format stream-json --verbose</code> events and the result message</td><td><code>turn/started</code>, <code>item/started</code>, <code>item/completed</code>, <code>item/agentMessage/delta</code>, <code>thread/tokenUsage/updated</code>, <code>turn/completed</code></td></tr>
+<tr><td>Approval requests</td><td><code>session/request_permission</code></td><td><code>--permission-prompt-tool</code> calling a small MCP tool served by IGris</td><td><code>item/commandExecution/requestApproval</code>, <code>item/fileChange/requestApproval</code></td></tr>
+<tr><td>Stop</td><td><code>session/cancel</code></td><td>SIGINT to the process (SIGTERM leaves the turn unfinished) [S1]</td><td><code>turn/interrupt</code></td></tr>
+<tr><td>Resume</td><td><code>session/load</code> or <code>session/resume</code>, where the agent supports it</td><td><code>--resume &lt;session id&gt;</code></td><td><code>thread/resume</code></td></tr>
+</table></div>
+<p><strong>Kept simple on purpose.</strong> IGris advertises no ACP <code>fs</code> or <code>terminal</code> capabilities, so agents use their own tools inside the worktree, inside isolation [S25].</p>
+<p><strong>What IGris never trusts from an agent.</strong> ACP's security page says the agent "runs with whatever permissions its process is given", that "ACP itself does not sandbox it", and that "The Agent enforces permission decisions": a client's answer counts only if the agent honours it. It also says the agent's <code>info</code> in <code>initialize</code> is self-reported and should not be used for security decisions, and that clients printing agent text to a terminal should neutralize terminal control sequences [S47]. So IGris keeps its own guard (isolation, section 13), identifies agents by the launch command it configured, and strips control sequences from all agent text before showing it.</p>
+
+<h3>7.3 Claude Code: its own small adapter</h3>
+<p><strong>Why not ACP for Claude.</strong> Claude Code reaches ACP only through an adapter built on the Claude Agent SDK [S28][S31]. Anthropic's terms say products built on the Agent SDK should use API keys, and that third-party developers may not offer claude.ai login or route requests through Pro or Max plans; the same page says this "does not prevent an end user from signing in to the unmodified Claude Code binary with their own Claude subscription" [S38][S39]. So IGris runs the user's own, unmodified <code>claude</code> program in headless mode and never sees or stores a Claude token.</p>
+<p><strong>How IGris starts it</strong> (inside isolation, in the worktree):</p>
+<pre>claude -p --output-format stream-json --verbose --input-format stream-json \
+  --setting-sources user \
+  --settings '{"disableAllHooks": true}' \
+  --strict-mcp-config --mcp-config &lt;igris-mcp.json&gt; \
+  --permission-prompt-tool mcp__igris__approve \
+  --model &lt;model&gt; --max-turns &lt;n&gt;</pre>
+<ul>
+<li><strong>Why these flags.</strong> Without <code>--bare</code>, <code>claude -p</code> runs the hooks in a project's <code>.claude/settings.json</code> and connects the servers in its <code>.mcp.json</code> "even in a folder you've never trusted", with no trust dialog [S1]. <code>--setting-sources user</code> leaves out project and local settings, <code>disableAllHooks</code> turns off hooks, and <code>--strict-mcp-config</code> skips <code>.mcp.json</code> and loads only the servers passed with <code>--mcp-config</code> [S2][S45]. The repo's <code>CLAUDE.md</code> instructions still load, which is wanted.</li>
+<li><strong>Approvals.</strong> From Claude Code v2.1.302 a <code>-p</code> run starts in Manual mode, where "a call that needs approval is denied unless something approves it", such as a <code>--permission-prompt-tool</code> [S1]. IGris serves that tool; each prompt becomes a card (section 9).</li>
+<li><strong>Subscription login.</strong> These flags change which settings load, not how Claude signs in, so the user's own <code>claude auth login</code> should keep working. This is an inference to test early (section 19). Inside the sandbox runtime, OAuth sign-in and token refresh need <code>claude.ai</code> and <code>platform.claude.com</code> as allowed hosts, besides <code>api.anthropic.com</code> [S46].</li>
+<li><strong>API key.</strong> The same command plus <code>--bare</code>, with <code>ANTHROPIC_API_KEY</code> in the child's environment. Bare mode never uses the claude.ai login, still reads settings files and their permission rules, runs no hooks, and connects only servers passed with <code>--mcp-config</code>, so the approval tool still works [S1].</li>
+<li><strong>Bare mode will become the default.</strong> Anthropic says <code>--bare</code> "will become the default for -p in a future release", and bare mode uses neither the claude.ai login nor <code>CLAUDE_CODE_OAUTH_TOKEN</code> [S1][S3b]. So the plan login needs a guard: IGris records the Claude Code version it tested, runs one short <code>-p</code> turn after every Claude Code update, and says plainly if plan sign-in stopped working in headless mode, with the API key as the way forward.</li>
+<li><strong>Stopping.</strong> IGris sends SIGINT. SIGTERM makes Claude exit with code 143 and leaves the turn unfinished [S1].</li>
+<li><strong>Startup check.</strong> The first <code>system/init</code> event carries a <code>capabilities</code> list; IGris logs it with the version, so a changed release shows up in the task record [S1].</li>
+<li><strong>Input size.</strong> Piped input is capped at 10 MB, so IGris passes large context as files in the worktree, not as one big message [S1].</li>
+<li><strong>Limits.</strong> <code>--max-turns</code> caps turns. <code>--max-budget-usd</code> stops a run on Claude Code's client-side cost estimate (the same estimate as <code>total_cost_usd</code>), which "can differ from your bill", and spend can pass the cap, so IGris treats it as a guide and keeps its own time limit (section 8.12) [S2][S1].</li>
+<li>Anthropic says plan usage limits "assume ordinary, individual usage", so IGris runs few tasks at once by default (decision 13) [S38].</li>
+</ul>
+
+<h3>7.4 Codex: its own app-server</h3>
+<p><strong>Choice.</strong> IGris drives Codex through <code>codex app-server</code>, a JSON-RPC interface over stdio (one JSON message per line). OpenAI calls it "the interface Codex uses to power rich clients" and recommends it for deep product integrations [S4]. codex-acp stays available as a fallback that goes through the generic ACP adapter [S29].</p>
+<p><strong>Why.</strong> The app-server gives IGris what it needs without a bridge in between: real approval requests with accept, decline and cancel; model and effort on each turn; <code>turn/steer</code> for follow-ups; token usage events; and an output schema so the reviewer's answer comes back in a fixed shape [S4]. Codex itself then needs no Node.js, because it has its own installer [S70].</p>
+<p><strong>How.</strong></p>
+<ul>
+<li>Start <code>codex app-server</code> in the worktree, inside isolation. Send <code>initialize</code>, then <code>initialized</code>.</li>
+<li><code>thread/start</code> with cwd, model, <code>approvalPolicy</code> <code>on-request</code> and sandbox <code>workspace-write</code> for Build, <code>read-only</code> for Plan, Ask and review.</li>
+<li><code>turn/start</code> with the input, model and effort, and for the reviewer an <code>outputSchema</code> (section 8.8). <code>turn/completed</code> ends each turn as completed, interrupted or failed.</li>
+<li>Approval requests become cards (section 9). IGris answers accept, decline or cancel, and never <code>acceptForSession</code>, for the same reason it never sends ACP "allow always".</li>
+<li><code>turn/interrupt</code> stops a turn; <code>thread/resume</code> resumes a thread.</li>
+<li>Sign-in state and login go through <code>account/read</code> and <code>account/login/start</code> (API key, ChatGPT, or ChatGPT device code) (section 10.4).</li>
+<li>Some methods need <code>capabilities.experimentalApi</code>. IGris uses stable methods only, where it can.</li>
+<li><strong>Billing shown in setup.</strong> With an API key, Codex bills at standard API rates; signed in with ChatGPT, usage comes from the ChatGPT plan [S4b]. Setup shows which one is in use.</li>
+</ul>
+<p class="warning"><strong>Watch out.</strong> OpenAI's CLI reference marks <code>codex app-server</code> as Experimental, "primarily for development and debugging and may change without notice" [S4b], while the app-server page presents it as the interface for rich clients [S4]. So IGris pins a tested Codex version, generates its message types from that version with <code>codex app-server generate-json-schema</code> (the output is "specific to the Codex version you ran") [S4], and keeps the codex-acp fallback working.</p>
+<p><strong>Fallback.</strong> codex-acp, the ACP adapter kept in the ACP project's own organisation. Its npm package "includes a compatible <code>@openai/codex</code> dependency"; reasoning effort, approval and sandbox modes are configurable; sign-in is ChatGPT login or <code>CODEX_API_KEY</code> / <code>OPENAI_API_KEY</code>. It installs with npm, so it needs Node.js [S29].</p>
+
+<h3>7.5 Which agents, and when</h3>
+<div class="table-wrap"><table>
+<tr><th>Agent</th><th>Interface</th><th>Approvals</th><th>Plan</th></tr>
+<tr><td>Claude Code</td><td>Headless <code>-p</code>, stream-json [S1]</td><td>Yes, permission prompt tool</td><td>Version 1, tested</td></tr>
+<tr><td>Codex</td><td>Native app-server, <code>codex app-server</code> [S4]; codex-acp as fallback [S29]</td><td>Yes: accept, decline, cancel</td><td>Version 1, tested</td></tr>
+<tr><td>Antigravity CLI (Google, Gemini CLI's successor)</td><td>Native ACP, <code>agy acp</code>; model and thinking level (<code>thought_level</code>) as session options; sessions can be loaded and resumed [S87]</td><td>Yes: permission requests pause the turn until allowed or denied [S87]</td><td>Version 1, tested over ACP</td></tr>
+<tr><td>Gemini CLI</td><td>Native ACP, <code>gemini --acp</code> [S76]. Its docs say Antigravity CLI replaced it on 18 June 2026 [S32]</td><td>Through ACP</td><td>Experimental, for existing installs; new users are pointed to Antigravity CLI</td></tr>
+<tr><td>OpenCode</td><td>Native ACP, <code>opencode acp</code> [S34]; HTTP server [S5]</td><td>Allow once, always, reject</td><td>Version 1, tested over ACP</td></tr>
+<tr><td>GitHub Copilot CLI</td><td>Native ACP, <code>copilot --acp --stdio</code>, public preview [S33]</td><td>Through ACP; tools fixed at start</td><td>Experimental, marked preview</td></tr>
+<tr><td>Goose, Kimi, Kiro, OpenHands, Junie, Mistral Vibe, Augment, Qoder and others in the ACP list</td><td>Native ACP [S28][S35]</td><td>Through ACP</td><td>Experimental, untested</td></tr>
+<tr><td>Cursor CLI, Qwen Code, Cline, Factory Droid</td><td>ACP with a setup guide [S28]; Cursor: Zed lists native <code>agent acp</code> [S42]; Qwen also has <code>-p</code> [S36]</td><td>Through ACP</td><td>Experimental; recheck each before listing</td></tr>
+<tr><td>Hermes Agent, OpenClaw</td><td>ACP (<code>hermes acp</code>, <code>openclaw acp</code>) [S28]</td><td>Through ACP</td><td>Experimental as agents; also candidates for the phone assistant (14)</td></tr>
+<tr><td>Pi</td><td>RPC [S6]; ACP through pi-acp [S28]. Pi has no permission prompts by design: it "does not include permission popups" [S71]</td><td>None of its own</td><td>Experimental, offered only with isolation on</td></tr>
+<tr><td>Amp</td><td>No ACP; <code>--execute</code> with stream JSON [S37]</td><td>No: execute mode exits when a tool needs approval</td><td>Later, only with permissions set up front</td></tr>
+<tr><td>Aider</td><td><code>--message</code> and <code>--yes</code>; Python API "not officially supported" [S40]</td><td>No</td><td>Not supported for now</td></tr>
+</table></div>
+<p><strong>What IGris keeps per agent.</strong> A small capability record filled from testing, not from what the agent says about itself: which modes are read-only, whether approvals arrive, whether effort and resume exist, sign-in methods, and the last version tested. The mode chip and the reviewer step use this record.</p>
+<p><strong>Any other ACP agent.</strong> Setup has an "Other ACP agent" row. IGris stores the launch command as a program and a list of arguments (for example <code>kimi</code>, <code>acp</code>), never as a shell string, runs <code>initialize</code>, shows what the agent reports, and marks it untested.</p>
+
+<h3>7.6 How mature ACP is</h3>
+<ul>
+<li>Version 1 of the protocol is stable and documented. Version 2 is "in Preview" and not frozen [S25][S48]. IGris speaks v1 and moves to v2 once it is final.</li>
+<li>The only transport defined is stdio, a child process with newline-separated JSON; HTTP is a draft [S27]. That fits IGris, which runs agents as child processes.</li>
+<li>Some agents' ACP support is new: Copilot's is "in public preview and subject to change" [S33]. IGris labels such agents.</li>
+<li>There is an official Rust library, <code>agent-client-protocol</code>, so IGris doesn't write the protocol by hand [S30].</li>
+<li>Since Codex has its own adapter, the generic ACP path is proven with OpenCode (<code>opencode acp</code>), Antigravity CLI (<code>agy acp</code>) and codex-acp [S34][S87][S29]. ACP's own agents list does not yet show Antigravity CLI, so IGris goes by Google's docs [S28][S87].</li>
+</ul>
+
+<h3>7.7 Terms and distribution</h3>
+<p><strong>Choice.</strong> IGris version 1 is a local, open-source tool. It runs the agents you installed, unmodified, signed in with your own key or plan. It never bundles, patches or hosts an agent, and it never runs as a service for other people.</p>
+<p><strong>Why.</strong> The vendors draw their lines there:</p>
+<ul>
+<li><strong>Anthropic.</strong> Products or services that run Claude Code fall under Anthropic's Commercial Terms unless agreed otherwise; the binary must stay unmodified; each user signs in with their own key or plan; and the terms don't stop an end user from signing in to the unmodified binary with their own plan, "including where a platform hosts Claude Code" [S38]. IGris never offers claude.ai login itself and never stores a Claude token (7.3, 10.4).</li>
+<li><strong>OpenAI.</strong> "If you've built a local or open-source application using Codex app-server authentication, you can continue using it", and "App-server authentication has never been permitted for commercial or hosted services" [S4].</li>
+<li><strong>Google.</strong> Google revised the Antigravity terms to allow third-party tools to start Antigravity through ACP or its headless CLI, using Google's unmodified runtime; using Antigravity credentials outside that runtime, proxying its model calls, and pooling subscriptions across users stay forbidden [S88]. This is from a news report; the terms text itself is to read before release (section 19).</li>
+</ul>
+<p><strong>How.</strong> The README says that IGris drives agents you install and sign in to yourself, and that you keep each vendor's terms. Setup shows which login pays for each agent (10.1). A paid or hosted version of IGris is a separate decision that needs its own terms review first (decision 22).</p>
+
+<h2 id="roles">8. Builder, checks, reviewer and the report</h2>
+<p>Verification is not a nice extra. Agents often claim success they didn't reach: in one benchmark of impossible tasks, GPT-5 "passed" 54% of them by exploiting the tests [S58]; in METR's tests o3 reward-hacked in 30.4% of its runs on one task suite, and on one task, telling it not to cheat changed the rate very little [S59]; and models struggle to correct themselves without outside feedback [S68]. Anthropic's own advice for Claude Code starts with "Give Claude something it can run that comes back pass or fail" [S57]. This section is the merged design from the verification research page, kept as small as the evidence allows.</p>
+
+<h3>8.1 Builder</h3>
+<p>The agent you picked in setup. One builder per task. It works only in the task's worktree, inside isolation, and may run the checks itself as it works. Those runs help it; they don't count as proof.</p>
+
+<h3>8.2 Acceptance criteria</h3>
+<p><strong>Choice.</strong> For every Build task, IGris has the builder draft 3 to 6 acceptance criteria in plain words during a short read-only first turn. Each one says how it will be shown: by a named check, by a command's output, or by a file IGris can read. The criteria sit on the task and can be edited at any time. <strong>Default, you can change:</strong> IGris waits for your approval of the criteria only when the task is unclear, large or higher-risk (section 5.2); otherwise the build starts right away.</p>
+<p><strong>Why.</strong> A clear "done when" is the basis of everything after it; OpenAI's Codex guide says the same [S65]. Unclear tasks are common even in curated benchmarks: OpenAI's audit of SWE-bench Verified found material problems in test design or problem description in 59.4% of the 138 tasks it checked (ones its o3 model did not solve consistently) [S63]. Asking for approval every time would slow small tasks for little gain, so approval is kept for the cases where a wrong reading is likely or costly.</p>
+
+<h3>8.3 The check set (what "tester" means)</h3>
+<p><strong>Choice.</strong> The tester is not a third agent. It is a small set of check commands that IGris proposes from the repo, that you confirm once per repo, and that IGris runs itself. Each check is stored with its exact command, the folder it runs in, and whether it is required.</p>
+<div class="table-wrap"><table>
+<tr><th>Repo has</th><th>IGris proposes</th></tr>
+<tr><td><code>Cargo.toml</code></td><td><code>cargo test</code>; <code>cargo fmt --check</code> and <code>cargo clippy</code> if CI runs them</td></tr>
+<tr><td><code>package.json</code> with a <code>test</code> script</td><td><code>npm test</code> (or the repo's package manager); the lint script in its check-only form</td></tr>
+<tr><td><code>pyproject.toml</code> or <code>pytest.ini</code></td><td><code>pytest</code></td></tr>
+<tr><td><code>go.mod</code></td><td><code>go test ./...</code></td></tr>
+<tr><td><code>Makefile</code> with <code>test</code> or <code>check</code></td><td><code>make test</code></td></tr>
+<tr><td>CI workflow file</td><td>the test and lint steps' commands, shown for you to confirm</td></tr>
+<tr><td>none of these</td><td>"No checks found. Add one, or run with criteria and review only." The report then can't say Verified.</td></tr>
+</table></div>
+<ul>
+<li><strong>Check-only variants first</strong> (<code>--check</code>, no <code>--fix</code>), so a check never changes the code it judges. Aider, for example, lints after every edit by default but runs tests only when asked [S66].</li>
+<li><strong>Read from the base commit.</strong> The confirmed check set lives in <code>igris.toml</code>, and IGris reads it from the base commit, not from the task branch, so a builder that edits <code>igris.toml</code> can't change which checks run. This does not make the checks tamper-proof: <code>npm test</code> still runs scripts and code from the branch (8.7).</li>
+<li>Rafet's own note asks for "a bash executable checking requirements" with a formatted report, and says typing your own command from nothing "makes no sense". Archon uses the same idea: plain bash steps between agent steps [S19].</li>
+</ul>
+
+<h3>8.4 Baseline</h3>
+<p>Before the builder starts, IGris runs the check set on the base commit, inside isolation, and keeps the result. It is cached per base commit, so parallel tasks from the same base pay once. The report can then say "failed before too" instead of blaming the task for an old failure. SWE-bench grades the same way, with tests that must go from failing to passing and tests that must keep passing [S69].</p>
+
+<h3>8.5 Final run, done by IGris</h3>
+<ol>
+<li>The builder says it is done. IGris stops the builder process, so nothing changes while checks run.</li>
+<li>IGris commits the worktree (8.11).</li>
+<li>IGris checks out that commit in a fresh, separate worktree (<code>git worktree add --detach</code>) and runs every check there, inside isolation, with a time limit [S49].</li>
+<li>Dependency installs run inside isolation too, because install scripts run repo code; npm's <code>--ignore-scripts</code> "only postpones them" [S51].</li>
+</ol>
+<p><strong>Why a fresh checkout.</strong> Leftover untracked files, build caches or a process the builder left running can't change the result, and the result belongs to the exact commit you land. Anthropic found that machine and setup differences alone can move agent benchmark scores by more than the gaps being measured [S56], so IGris keeps the run environment the same each time.</p>
+
+<h3>8.6 Way out for the builder</h3>
+<p>The builder can mark a criterion as "can't be met as written" with a reason. The report shows it as such instead of the builder forcing a pass. In the impossible-task benchmark, giving models this option cut GPT-5's cheating from 54% to 9% [S58].</p>
+
+<h3>8.7 Flags, not locks</h3>
+<p>IGris flags, and does not block, changes to tests, test config, package scripts, CI files, lockfiles, <code>igris.toml</code> and screenshot baselines. Flags appear on the report and the land card. This is honest about its limits: making tests read-only stops test edits but not special-casing the code under test [S58], and the checks still run code from the branch. A separate verifier environment, where the agent never touches the tests or the result, as Harbor does for benchmarks [S62], comes later.</p>
+
+<h3>8.8 Reviewer: read-only, on by default</h3>
+<p><strong>Choice.</strong> <strong>Default, you can change:</strong> every Build task gets a reviewer. It runs read-only (Plan mode for Claude Code, sandbox <code>read-only</code> with an output schema for Codex, a read-only mode or denied writes for other ACP agents), preferably from a different vendor than the builder, otherwise the same agent in a fresh session.</p>
+<ul>
+<li><strong>Gets:</strong> the task, the criteria, the diff, and IGris's own check output. Not the builder's summary, so it judges the work, not the story about it.</li>
+<li><strong>Returns, in a fixed short shape:</strong> for each criterion, shown or not shown with evidence (a check name, a file and line); a list of problems; and signs of gaming the checks (special-cased test values, weakened or skipped tests).</li>
+<li><strong>Never overrides a failed check.</strong> OpenAI puts it plainly for its own reviewer: "Codex Code Review is still an additional reviewer; tests, branch protections, and required approvals continue to provide hard enforcement" [S64].</li>
+</ul>
+<p><strong>Why on by default.</strong> A fresh-context reviewer catches what the builder missed, though Anthropic notes it is "not a smarter answer", just a second look [S57]. In a reward-hacking benchmark, an LLM judge produced "only one false positive, and, to our knowledge, no false negatives" on clear-cut problems, while held-out tests gave "only minimal improvement" [S60]. The two outside answers Rafet collected both put the reviewer in the first version, and the evidence supports them.</p>
+
+<h3>8.9 One fix round</h3>
+<p>If a required check fails or the reviewer lists problems, IGris sends the failures and findings back to the builder once, then repeats 8.5 and 8.8 and reports either way. Default, you can change: one round.</p>
+
+<h3>8.10 The report</h3>
+<div class="table-wrap"><table>
+<tr><th>Part</th><th>States</th></tr>
+<tr><td>Each check</td><td>passed · failed · failed before too · couldn't run · not available</td></tr>
+<tr><td>Each criterion</td><td>shown, with evidence · not shown · unchecked · can't be met as written</td></tr>
+<tr><td>Flags</td><td>changed tests, test config, scripts, CI, lockfiles, <code>igris.toml</code>, baselines</td></tr>
+<tr><td>Overall word</td><td><strong>Verified</strong> · <strong>Partly verified</strong> · <strong>Unverified</strong> · <strong>Failed</strong></td></tr>
+</table></div>
+<p><strong>The overall word follows a fixed rule.</strong> Verified only when every required check passed (or failed before too, unchanged) and every criterion has evidence from a check or from output IGris captured itself. Failed when a required check failed that passed at baseline. Unverified when no check could run. Partly verified otherwise. A plain one-line summary sits above the table, and the base commit and the landed commit are shown.</p>
+<p><strong>Next step buttons.</strong> The report ends with what you can do: Land, Ask for changes, Drop, View diff; "Land anyway (recorded)" when a required check failed; and "Retry with the strong tier" when a light-tier task ended Failed after its fix round (section 5.3).</p>
+
+<h3>8.11 Landing</h3>
+<ul>
+<li><strong>IGris makes the commit.</strong> A worktree's real git folder is outside the worktree, and agent sandboxes protect git metadata on purpose: a Codex commit made <code>.git</code> read-only "to make --full-auto safer" [S7]; Claude Code's sandbox protects <code>.git/config</code> [S41]; Codex's own sandbox also applies to the git commands it runs [S73]; the sandbox runtime denies <code>.git/hooks</code> and <code>.git/config</code> at the project root [S46]; users report blocked git writes in worktrees [S8]; Docker says to commit from the host [S9]. Rafet hit this in the first prototype.</li>
+<li><strong>Hooks off when IGris commits.</strong> The repo's commit hooks are code the task may have changed, so IGris runs its own git commands with hooks turned off (for example <code>git -c core.hooksPath=/dev/null commit</code>; the exact form per OS is to test). OWASP's agent guide says to run git for untrusted workspaces inside the sandbox [S50]; the repo's own hooks can be added to the check set and run there instead.</li>
+<li><strong>A failed required check blocks the normal Land.</strong> "Land anyway" stays available and is recorded as an override with who chose it.</li>
+<li><strong>Where it lands.</strong> Default, you can change: when the repo has a remote, IGris pushes the task branch and opens a pull request (with <code>gh</code> when it is installed, otherwise it prints the branch to open one). Without a remote, it merges into the base branch locally. IGris never pushes to your main branch: GitHub's branch protection doesn't block direct pushes unless it is set up to, and admins bypass it by default [S53].</li>
+<li><strong>If the base moved</strong> since the task started, IGris merges the new base into the task branch, reruns the final checks, and shows a new land card.</li>
+</ul>
+
+<h3>8.12 Limits</h3>
+<p>Every task has a wall-clock time limit and every check run has its own; Claude Code also gets <code>--max-turns</code>. IGris enforces the time limits itself, because cost caps are estimates that a run can pass [S2]. Default, you can change: 30 minutes per task and 10 minutes per check run, as starting guesses to tune with the suite in 8.13.</p>
+
+<h3>8.13 Measuring IGris itself</h3>
+<p>A suite of 20 to 50 tasks taken from real failures, graded by deterministic checks, run on every change to IGris. Anthropic calls this "a great start" and says "deterministic graders are natural for coding agents" [S55]. Runs are compared on the same machine and settings, because setup noise can exceed small differences [S56]. This suite is the one place for hidden holdout checks: one study saw an agent reach "97% on validation tests and 0% on held-out tests" [S61]. A fake agent that replays recorded event streams tests the core, approvals and the report without spending tokens. The suite also runs each task with a single agent and no IGris, so the gain from verification and review is measured, not assumed.</p>
+
+<h3>8.14 Later</h3>
+<p>A separate verifier environment [S62]; tests written and locked by a separate agent before the build; browser runs and screenshots for UI work; property-based tests from criteria; the staging-copy mode for non-git folders; mutation testing (an idea with no source behind it yet).</p>
+
+<h2 id="approvals">9. Approvals</h2>
+<p>Three kinds of approval, all shown the same way, as cards in the TUI (and later on the phone):</p>
+<div class="table-wrap"><table>
+<tr><th>When</th><th>Asked</th><th>Answers</th></tr>
+<tr><td>Before start</td><td>Higher-risk or unclear tasks (criteria to approve, section 8.2); the first task in a repo (checks found, code runs inside isolation)</td><td>Start · Change · Cancel</td></tr>
+<tr><td>During the task</td><td>Each agent permission request that no earlier answer covers exactly</td><td>Allow once · Allow this exact command for this task · Deny (and Cancel task)</td></tr>
+<tr><td>At the end</td><td>Always: land the change</td><td>Land (or Land anyway after a failed required check) · Ask for changes · Drop</td></tr>
+</table></div>
+<ul>
+<li><strong>Exact, not broad.</strong> The card shows the exact command or file paths, the folder, and the scope of the answer. "For this task" remembers that exact command in that exact folder; a different command, argument or folder asks again. OWASP's agent guide says to bind each approval to the exact action [S50].</li>
+<li><strong>Never a yes by default.</strong> A card that no one answers waits; a task that waits too long is stopped and marked as such. Nothing times out into an allow.</li>
+<li><strong>No stray keys.</strong> In the TUI a card is answered only after you move focus to it and confirm with Enter, never by a single letter while you type (IGris-tuiGuide, section 7).</li>
+<li>A task waiting on a card shows <strong>Needs you</strong> everywhere (tab, status line, later the phone).</li>
+<li>Every answer is written to the task record with who answered and from where.</li>
+<li>A land approval is tied to the exact commit it shows. If the branch changes after the card is sent, the card is replaced.</li>
+<li>Answers never carry over to other tasks. Repo-wide rules are edited in <code>igris.toml</code> on purpose.</li>
+<li><strong>Mapping to agents.</strong> IGris remembers "for this task" itself and answers each matching ACP request with <em>allow once</em>; it never sends <em>allow always</em>, because under ACP v1 the agent owns remembered decisions and they would outlive the task [S26]. Deny maps to <em>reject once</em>; Cancel task sends <code>session/cancel</code>. For Codex, IGris answers accept, decline or cancel and never <code>acceptForSession</code> [S4]. For Claude Code the prompt tool returns allow or deny [S1].</li>
+</ul>
+<p><strong>Evidence.</strong> ACP defines allow once, allow always, reject once and reject always [S26]; Codex offers accept, acceptForSession, decline and cancel [S4]; Claude Code Remote Control pushes permission prompts to the phone [S17]; Coucou fails open when its app isn't running so the agent is never stuck [S12]. IGris fails closed instead, since it started the agent.</p>
+
+<h2 id="setup">10. Guided setup</h2>
+<p><strong>Choice.</strong> One short guided path inside the TUI, seven screens, where every screen updates itself. It ends with a sample run you can watch, then Home.</p>
+<p><strong>How setup opens.</strong> The first time IGris starts with no saved settings, setup opens by itself. Later, <code>igris setup</code> opens the same screens again, and <code>igris setup &lt;step&gt;</code> (for example <code>igris setup builder</code>) jumps straight to one step; <code>/setup</code> does the same from inside the TUI. Setup's own home is a map of the seven steps, drawn in text with square nodes and right-angle lines, where each node shows its state and opens its screen (IGris-tuiGuide, setup section). Once setup is done, IGris opens on Home with your tasks, not on the map.</p>
+<pre>1 Scan       what's installed, signed in, and what this machine is
+2 Isolation  check or install the sandbox runtime (or container on Windows)
+3 Builder    pick one; if missing, install in background; sign in
+4 Reviewer   pick a different one (or the same agent, fresh session); sign in
+5 Decisions  pick the decision provider: Jev, Laya or rules only
+6 Checks     proposed checks for the current repo; accept or edit
+7 Try it     a small sample task, shown live in a task tab
+→ Home</pre>
+<h3>10.1 Scan and states</h3>
+<p>Each agent shows how far it has got, with a word and a glyph, never colour alone:</p>
+<div class="table-wrap"><table>
+<tr><th>State</th><th>How IGris knows</th><th>Next action offered</th></tr>
+<tr><td>Not found</td><td>Binary not on PATH or in its known install folder</td><td>Install</td></tr>
+<tr><td>Found</td><td>Binary found, version read</td><td>(checks that it starts)</td></tr>
+<tr><td>Starts</td><td>It starts and answers: <code>claude --version</code>; an ACP agent answers <code>initialize</code></td><td>Sign in</td></tr>
+<tr><td>Signed in</td><td><code>claude auth status</code> OK; the ACP agent needs no <code>authenticate</code>; Codex answers <code>account/read</code> with an account [S4]. The row says which login and who pays: "Claude subscription" or "Anthropic API key"; "ChatGPT plan" or "OpenAI API key, billed at API rates" [S3b][S4b]</td><td>Use · Sign out</td></tr>
+<tr><td>Passed sample</td><td>The sample run (section 11) finished with this agent, inside isolation</td><td>—</td></tr>
+<tr><td>Problem</td><td>Version too old, start fails, sign-in rejected</td><td>The one-line reason and a fix</td></tr>
+</table></div>
+<p><strong>Auto rescan.</strong> IGris rescans after every action and every few seconds while a setup screen is open. There is no "Check now" button.</p>
+<p><strong>Why the first build missed new installs.</strong> A running program keeps the PATH it started with. Fix: also look in each installer's known folder (Claude Code's native installer puts the launcher at <code>~/.local/bin/claude</code> [S3]) and in common user bin folders, and use the full path once found.</p>
+<p><strong>Hardware scan.</strong> Record CPU, memory, GPU and OS quietly for later local-model support, show one line about it, and ask nothing.</p>
+<h3>10.2 Isolation</h3>
+<p>On macOS: nothing to install. On Linux and WSL2: check for <code>bubblewrap</code>, <code>socat</code> and <code>ripgrep</code> and show the install command for the distribution [S46]. The runtime itself installs with <code>npm install -g @anthropic-ai/sandbox-runtime</code> [S46], so isolation still needs Node.js on these systems, even though Codex no longer does. On native Windows: offer WSL2 or a container. A short test run proves that a write outside the worktree is blocked. Skipping isolation is possible and leaves a warning on every task.</p>
+<h3>10.3 Install in the background</h3>
+<ul>
+<li>Use only the agent's official installer, shown before it runs. IGris keeps a small table per agent: install command from its docs, known install folder, version check. For example Claude Code <code>curl -fsSL https://claude.ai/install.sh | bash</code> (or Homebrew, WinGet, apt/dnf/apk or npm) [S3]; Codex <code>curl -fsSL https://chatgpt.com/codex/install.sh | sh</code> (on Windows a PowerShell installer; also npm or Homebrew) [S70]. codex-acp is installed only if the fallback is chosen [S29].</li>
+<li>Antigravity CLI and OpenCode install with the command from their own docs, shown before it runs. Experimental agents are not installed by IGris; the screen shows their docs link and launch command.</li>
+<li>Run it as a child process; show a progress line and the last output line; keep the full log.</li>
+<li>The user can keep going to other steps while it installs.</li>
+</ul>
+<h3>10.4 Sign in</h3>
+<p>Show only the methods the agent supports, recommended first. IGris never asks for, sees or stores a subscription password or token.</p>
+<ul>
+<li><strong>Claude Code, sign in with your account.</strong> IGris runs <code>claude auth login</code>, Claude Code's own login, as a child process and shows the link and code inside IGris with a copy action; if the browser can't open, it accepts a pasted code [S3b]. The login completes through Anthropic's own flow, and Claude Code keeps the credentials [S38]. This fixes "login sends me to another terminal".</li>
+<li><strong>Codex, sign in with ChatGPT.</strong> Through the app-server's <code>account/login/start</code>, or <code>codex login</code> [S4][S4b]. On a machine without a browser, such as a container or an SSH session, the browser login's callback to <code>localhost:1455</code> fails (it did in the first prototype [S11]). Three ways round it, in this order [S72]:
+<ol>
+<li><strong>Device code</strong> (<code>codex login --device-auth</code>). It is a beta that must first be turned on in ChatGPT's security settings, or by a workspace admin. Setup tries it and, if it is off, says so in one line.</li>
+<li><strong>SSH port forward.</strong> Run the browser login with <code>ssh -L 1455:localhost:1455</code> from a machine that has a browser.</li>
+<li><strong>Copy the login.</strong> Sign in on a machine with a browser and copy <code>~/.codex/auth.json</code> (into a container with <code>docker cp</code>). IGris warns that this file is as sensitive as a password.</li>
+</ol></li>
+<li><strong>Other ACP agents.</strong> The ACP <code>authenticate</code> step with the methods the agent lists, or the agent's own login command [S25].</li>
+<li><strong>Paste an API key.</strong> A masked box (section 12). For Claude Code this is the route Anthropic asks products to use, and IGris then runs Claude with <code>--bare</code> [S1][S39].</li>
+</ul>
+<p><strong>Not offered.</strong> The long-lived Claude token (<code>claude setup-token</code>): storing it in IGris would be IGris holding claude.ai credentials, which Anthropic's terms don't allow third-party tools to do [S38].</p>
+<h3>10.5 Decision provider</h3>
+<p>Three rows, each saying in one line what it does with your task text:</p>
+<ul>
+<li><strong>Jev</strong>, recommended: "Sends each task's text to TypeSafe's API in the US. Not used for training; kept as long as reasonably necessary." Needs a TypeSafe API key, pasted into the masked box [S81].</li>
+<li><strong>Laya</strong>: "Runs on this machine. Nothing leaves it." Downloads the model and starts its server on localhost with a key [S82].</li>
+<li><strong>Rules only</strong>: "No model. Simple word rules."</li>
+</ul>
+<p>Nothing is sent anywhere until you pick Jev. Until you pick, IGris uses rules only. <code>igris setup decisions</code> changes it later.</p>
+<h3>10.6 Checks</h3>
+<p>If IGris was started inside a repo, it shows the proposed check set (section 8.3), each check with its command, folder and "required" switch, and Accept and Edit. If not, it says checks are set per repo and moves on.</p>
+<h3>10.7 One "test the setup"</h3>
+<p>The sample run (section 11) tests install, sign-in, isolation, adapter, worktree, checks and review in one go and explains any failure in one sentence.</p>
+<p><strong>Evidence.</strong> OpenClaw's onboarding is a single guided path that can be rerun without wiping settings, with <code>configure --section</code> to change one part later [S18]. IGris copies that shape: <code>igris setup</code> again only changes what you touch, and <code>igris setup builder</code> jumps to one step.</p>
+
+<h2 id="sample">11. The sample run</h2>
+<p><strong>Choice.</strong> A tiny task in a small throwaway repo that IGris creates (one function with a failing test). It opens in a real task tab, so the user sees what a normal task looks like: criteria, baseline, live log, an approval card, the final check, the review, the report and the land card.</p>
+<p><strong>Why.</strong> In the first build the sample was invisible, got stuck on Codex folder trust, said "did not pass" without a reason, and ran in <code>/tmp/igris-sample-*</code> with no <code>igris.toml</code>, so <code>igris continue</code> failed. The sample's job is to prove the setup works and teach the screen.</p>
+<p><strong>How.</strong></p>
+<ul>
+<li>Create the repo under IGris's own data folder with a valid <code>igris.toml</code> and check set, so every command works on it.</li>
+<li>Run it inside isolation like any task. If an agent asks to trust the sample folder, answer for that folder only and say so on screen.</li>
+<li>Expected result: baseline shows the test failing, the builder fixes the function, the final check passes, the reviewer marks each criterion shown, the report says Verified, the land card appears. Landing only commits to the sample repo.</li>
+<li>On failure, say which step failed and the one fix, for example "Codex is not signed in. Sign in and try again."</li>
+<li>Keep the sample repo until the user deletes it from Home.</li>
+</ul>
+
+<h2 id="secrets">12. Keys and logins</h2>
+<p><strong>Choice.</strong> Prefer the agent's own login and storage. IGris's key box holds API keys only, never subscription tokens. When the user pastes an API key, IGris stores it in the operating system's credential store, gives it only to the agent process that needs it, and never writes it anywhere else.</p>
+<p><strong>Why.</strong> Rafet asked for a key box with no telemetry and no traces in shell history, pipeline history or logs, and a way to delete it. The OS store is encrypted and per user; the agents' own stores are maintained by their makers.</p>
+<p><strong>How.</strong></p>
+<ul>
+<li><strong>Input.</strong> A masked single-line box in the TUI. The key never touches argv, the shell, the clipboard history IGris controls, or any log. Logs show <code>key saved (ending …a1b2)</code> at most.</li>
+<li><strong>Codex.</strong> Pass the key to the official login over stdin (documented as <code>printenv OPENAI_API_KEY | codex login --with-api-key</code>) so Codex stores it the way its user chose (file, keyring, auto or ephemeral) [S4b][S72]. IGris keeps no copy.</li>
+<li><strong>Claude Code.</strong> Store in the OS store (the <code>keyring</code> crate: macOS Keychain, Windows Credential Manager, Linux Secret Service) [S23] and inject <code>ANTHROPIC_API_KEY</code> into the Claude child process environment only. Claude Code always uses <code>ANTHROPIC_API_KEY</code> in <code>-p</code> mode when it's set [S3b], so IGris must not set it when the user chose the subscription login. With a key, IGris runs Claude with <code>--bare</code> [S1].</li>
+<li><strong>Other agents.</strong> The same pattern: the key goes into the child process's environment under the name the agent's docs give (for example <code>GEMINI_API_KEY</code>, <code>AMP_API_KEY</code>) and nowhere else.</li>
+<li><strong>Memory.</strong> Hold the key in a buffer that is wiped after use (<code>zeroize</code>) [S23].</li>
+<li><strong>Delete.</strong> "Remove key" deletes it from the OS store (and for Codex runs its logout) and confirms in one line.</li>
+<li><strong>No OS store</strong> (headless Linux without Secret Service): say so, and offer the agent's own file storage with its permissions (Claude Code uses <code>~/.claude/.credentials.json</code> with mode 0600 on Linux [S3b]).</li>
+</ul>
+<p class="warning"><strong>Watch out.</strong> OpenClaw stores keys in plain text by default and offers a safer reference mode as an option [S18]. IGris should start with the safe mode, not offer it later.</p>
+
+<h2 id="hostcontainer">13. Isolation</h2>
+<p><strong>Choice.</strong> <strong>Default, you can change:</strong> every agent process and every check runs inside an isolation boundary that IGris sets up per task.</p>
+<div class="table-wrap"><table>
+<tr><th>Machine</th><th>Isolation</th></tr>
+<tr><td>macOS, Linux, WSL2</td><td>Anthropic's sandbox runtime, <code>srt</code>, wrapping the whole agent process, including its file tools, hooks and MCP servers, with Seatbelt on macOS and bubblewrap on Linux [S46]</td></tr>
+<tr><td>Native Windows</td><td>A container or VM, or IGris inside WSL2; the runtime doesn't support native Windows [S46]</td></tr>
+<tr><td>You opt out</td><td>Host, with a warning on every task</td></tr>
+</table></div>
+<p><strong>Why.</strong> An earlier draft said "agents already ship sandboxes". That was wrong. Claude Code's sandbox is off by default and covers only shell commands; its file tools, MCP servers and hooks run outside it, and "anyone who can choose the commands Claude runs, for example through a malicious repository, can get around" it [S46][S41][S75]. ACP says it does not sandbox the agent, and the agent enforces its own permissions [S47]. So the boundary has to be IGris's own. The cost is small: no Docker on macOS and Linux.</p>
+<p><strong>What it protects, and what not.</strong></p>
+<ul>
+<li><strong>Protects:</strong> the rest of your machine, your other repos, SSH keys and credentials, from code the task runs: repo hooks, install scripts, tests, and commands an agent was tricked into by text it read [S50][S51][S67].</li>
+<li><strong>Doesn't protect:</strong> what goes to the model provider. "Your prompts and the files Claude reads are transmitted… with or without a sandbox" [S46]. It also doesn't stop changes inside the worktree; that is what the review and the land card are for.</li>
+<li><strong>Network is the leak path.</strong> "A session that can reach the network can leak data Claude can read" [S46], so network is limited to the agent's own provider hosts by default.</li>
+</ul>
+<p><strong>How (simplest version).</strong></p>
+<ul>
+<li>IGris writes a settings file per task: writes allowed to the worktree and to the agent's own config and temp folders; writes denied to the agent's config files that would run code next time (for Claude Code, <code>~/.claude/settings.json</code> and similar), as Anthropic's page warns [S46]; network allowed to the provider hosts (for Claude Code with a subscription: <code>api.anthropic.com</code>, <code>claude.ai</code>, <code>platform.claude.com</code>) [S46].</li>
+<li>A repo that needs a package registry gets that host added once, by a card, stored in <code>igris.toml</code>.</li>
+<li>The runtime blocks writes to <code>.git/hooks</code>, <code>.git/config</code> and <code>.mcp.json</code> at the project root by itself [S46]. On Linux it builds that list once at launch, so it doesn't cover nested repos created later; IGris never runs <code>git init</code> inside a task.</li>
+<li>The runtime is a "beta research preview" whose configuration format may change [S46], so IGris keeps this code small and pins a tested version.</li>
+</ul>
+<p><strong>Containers, when used.</strong></p>
+<ul>
+<li>Login: API keys, Codex's device code where it is turned on, or a copied <code>auth.json</code>; never a browser login on the remote machine [S72].</li>
+<li>Git: IGris commits from the host (8.11); Docker's own guide says the agent in host-worktree mode "can't resolve the .git pointer file" [S9].</li>
+<li>Paths: the repo is mounted at the path IGris records. Tools: the check commands must exist in the container; setup runs them once. Secrets: passed at run time, never baked into the image.</li>
+<li>Mounts: only the task's worktree is writable. Docker bind mounts are writable unless marked read-only, so every other mount gets <code>readonly</code> [S85]. No home folder, SSH agent or Docker socket is mounted.</li>
+<li>Rootless Docker or Podman where available, so the daemon and the containers run without root [S86].</li>
+</ul>
+
+<h2 id="remote">14. Remote layer</h2>
+<p>Rafet wants to follow and approve tasks away from the desk, from a phone through a messaging app, maybe with an assistant (Hermes, OpenClaw), and likes the Coucou companion idea. The research suggests doing these in order of effort.</p>
+<div class="table-wrap"><table>
+<tr><th>Option</th><th>What it gives</th><th>Cost and risk</th></tr>
+<tr><td>0. The TUI over SSH (optionally Tailscale SSH)</td><td>The full TUI from any device with an SSH client, attached to the core that keeps running (section 4)</td><td>Nothing new to build. IGris opens no port of its own. Small screen on a phone; no push notifications</td></tr>
+<tr><td>A. Telegram bot built into the core</td><td>Notifications, approval buttons, short status, "start task" by message</td><td>Small: one HTTPS client. Outbound-only with long polling. Telegram bot chats are not end-to-end encrypted</td></tr>
+<tr><td>B. Hermes or OpenClaw as assistant</td><td>Many chat apps, natural-language questions about tasks. Both also speak ACP, so they could drive agents themselves [S28]</td><td>A second big product to install and secure; its tools include terminal access, so its allow-list must be strict [S13]</td></tr>
+<tr><td>C. Coucou-style companion app</td><td>Best experience: native notifications, approvals on lock screen</td><td>Several products to build and sign: Coucou ships native macOS, iPhone and Android apps, a shared Windows and Linux app, and a relay for iPhone push [S12]</td></tr>
+<tr><td>D. ntfy push</td><td>Simple notifications</td><td>Approval buttons need an endpoint the phone can reach, so IGris would need an open port or relay [S24]</td></tr>
+</table></div>
+<p><strong>Choice.</strong> <strong>Default, you can change:</strong> in version 1, remote means option 0: SSH to the machine that runs the core and open <code>igris</code>, which attaches to the running core. Tailscale SSH is a good fit for reaching a home machine: access is set by the tailnet's policy, and its optional check mode asks for a fresh sign-in before a session [S74]. After version 1, option A adds push notifications and one-tap approvals. Hermes/OpenClaw (B) is an optional add-on that talks to the core through the same commands as the TUI. A companion app (C) comes last, once the core API is stable.</p>
+<p><strong>Why.</strong> SSH needs no new code, because the core already outlives the TUI, and copy works over SSH through OSC 52 (IGris-tuiGuide). What SSH lacks is a push when a card needs you; a bot adds that with the least code. Telegram's <code>getUpdates</code> long polling needs no open port or public address (it can't be used together with a webhook) [S14], and inline buttons on a message give one-tap answers. Claude Code's own Remote Control uses the same outbound-only idea ("makes outbound HTTPS requests only and never opens inbound ports") [S17].</p>
+<p><strong>How (the Telegram step, after version 1).</strong></p>
+<ul>
+<li>Setup step "Phone (optional)": paste the bot token from BotFather into the masked key box; IGris shows a one-time pairing code; the user sends it to the bot; IGris saves that Telegram user id to the allow-list. Messages from anyone else are ignored. This mirrors Hermes's DM pairing with codes and deny-by-default allow-list [S13].</li>
+<li>Messages carry the minimum: task name, state, the question on a card, short check result. No code, no diffs, no secrets by default, since bot chats aren't end-to-end encrypted.</li>
+<li>Approval messages show the exact command and folder, like the TUI card. Buttons carry the card id; the core checks the card is still open and, for land, that the commit is still the one shown.</li>
+<li>Off by default. When off, nothing leaves the machine.</li>
+<li>A phone approval expires (default 30 minutes, a starting guess), works once, and is recorded with who answered.</li>
+</ul>
+<p><strong>Later.</strong> Signal or WhatsApp through Hermes or OpenClaw; a companion app.</p>
+
+<h2 id="output">15. Output and records</h2>
+<ul>
+<li><strong>People first.</strong> Every command prints short sentences: what happened, what's next. <code>igris doctor</code> prints one checklist, once. JSON only with <code>--json</code>. (The first build printed JSON by default and printed doctor twice.)</li>
+<li><strong>Task state in SQLite.</strong> One database file in IGris's user data folder, on a local disk (SQLite's WAL mode "does not work over a network filesystem" [S78]), holds tasks, criteria, approvals with who answered, check results, review results and landing decisions. SQLite commits are atomic, so a crash or power cut never leaves a half-written task [S52]. Large outputs (full check logs, diffs) are plain files next to it, referenced from the database.</li>
+<li><strong>Fields for learning later.</strong> Per task: the guessed mode and the mode sent, agent, model and tier, cost as the agent reported it, time, and the overall word. Plus the decision provider's guesses and confidence. These feed the cost log (5.3) and the provider comparison (5.4).</li>
+<li><strong>Export.</strong> <code>igris export &lt;task&gt; --json</code> writes the whole record as JSON, for sharing or for the phone channel later.</li>
+<li><strong>The report</strong> is built from the record (section 8.10), with the land card.</li>
+<li><strong>No telemetry.</strong> IGris sends nothing anywhere except to the agents you run and, later, the phone channel you turn on.</li>
+</ul>
+
+<h2 id="lessons">16. Lessons from the first prototype</h2>
+<p>From Rafet's own test of the first prototype ("the first build") [S11], and where this design answers each problem.</p>
+<div class="table-wrap"><table>
+<tr><th>What happened</th><th>Cause found</th><th>Fix in this concept</th></tr>
+<tr><td>JSON output, doctor printed twice</td><td>Machine format as default</td><td>Human output by default, <code>--json</code> opt-in (15)</td></tr>
+<tr><td>Assistant step forced, "terminal only" option</td><td>Remote mixed into setup</td><td>Phone is an optional last setup step (14)</td></tr>
+<tr><td>Install not in background; rescan missed it</td><td>Blocking install; stale PATH</td><td>Background installs; rescan known install folders (10.1, 10.3)</td></tr>
+<tr><td>Copy and mouse selection broken</td><td>Mouse capture blocks native selection</td><td>Copy action and modifier-select (Shift in most terminals); see IGris-tuiGuide</td></tr>
+<tr><td>Login opened another terminal</td><td>Login not run as a child</td><td>Login runs inside IGris, link and code shown in place (10.4)</td></tr>
+<tr><td>No key box; keys leave traces</td><td>Not designed</td><td>Masked box, OS store, zeroize, delete (12)</td></tr>
+<tr><td>Codex login failed in container</td><td>Browser callback to localhost:1455</td><td>Device code where it is turned on, else an SSH port forward or a copied login (10.4, 13)</td></tr>
+<tr><td>Checks step confusing</td><td>Empty command box</td><td>Proposed check set from repo files, run by IGris (8.3, 8.5)</td></tr>
+<tr><td>Sample invisible, failed without reason, no igris.toml</td><td>Hidden run in /tmp</td><td>Visible task tab, real repo with config, clear failure (11)</td></tr>
+<tr><td>Codex couldn't commit in worktree</td><td>Codex makes .git read-only by design</td><td>IGris commits, with hooks off (8.11)</td></tr>
+<tr><td>Ctrl+C killed Herdr; closing Home stopped the task</td><td>Tasks tied to the TUI and to Herdr</td><td>Background core; Herdr optional (4, 6)</td></tr>
+<tr><td>Codex sample stuck on folder trust</td><td>Trust asked per new folder, invisibly</td><td>Claude starts without the repo's hooks and MCP servers; agents run inside isolation; the sample answers trust for its own folder only (6, 7.3, 11)</td></tr>
+<tr><td>Only two agents possible</td><td>One hand-written adapter per agent</td><td>Generic ACP adapter plus Claude Code and Codex adapters (7)</td></tr>
+</table></div>
+
+<h2 id="phases">17. Build order</h2>
+<p>Built from scratch: the first prototype is a source of lessons (section 16), not of code. Version 1 is one machine, four tested agents (Claude Code, Codex, Antigravity CLI, OpenCode), the decision provider, verification, the TUI and setup. <strong>Default, you can change:</strong> platforms in this order: Linux and WSL2 first, macOS next, native Windows later (it needs a container or VM for isolation, section 13). Each phase ends with something Rafet can use.</p>
+<ol>
+<li><strong>Core, isolation and Claude Code.</strong> First the seven core contracts as types (section 4), the rules provider, then the background core, socket, SQLite records, worktree and base commit, the isolation wrapper, the Claude Code adapter with approvals, IGris commit, CLI with human output, and a fake agent that replays recorded events so the core can be tested without an agent. Done when <code>igris run "…"</code> lands a commit after a yes, with Claude running inside isolation on Linux.</li>
+<li><strong>Verification.</strong> Criteria, check-set detection and confirmation, baseline, final run in a fresh checkout, flags, the report with states and the overall word, the land block. Done when a task with a broken test reports Failed and a good one reports Verified. Start the 20–50 task suite here.</li>
+<li><strong>Codex, ACP, the reviewer and decision providers.</strong> The Codex app-server adapter on a pinned Codex version; the generic ACP adapter on the Rust crate, proven with OpenCode, Antigravity CLI and codex-acp; the read-only reviewer; one fix round; the builder's way out; the Jev and Laya providers with the fallback. Done when Codex reviews a Claude-built task read-only, and the reverse, OpenCode and Antigravity CLI finish the sample task over ACP, and the suite compares each provider with rules.</li>
+<li><strong>The TUI</strong> (IGris-tuiGuide). Remote use over SSH works from here on, because the TUI attaches to the running core.</li>
+<li><strong>Guided setup.</strong> Scan, isolation, agents, sign-in, key box, decision provider, checks, sample run, "Other ACP agent". Then macOS. <em>Version 1 ends here.</em></li>
+<li><strong>After version 1.</strong> The Telegram bot; native Windows; moving more ACP agents out of "experimental"; the separate verifier environment and locked tests; browser checks; the staging-copy mode; Herdr viewer; fine-tuning Laya on your log (5.4); companion app; local models.</li>
+</ol>
+
+<h2 id="decisions">18. Decisions for Rafet</h2>
+<p>These choices change the product, so they are yours. Each one is already set to the recommended default, so the build can start without waiting; change any of them and the rest of the document still holds. Items 12, 18, 22 and 23 were set after the four-plan comparison; items 24 to 26 after ChatGPT's final blueprint and Rafet's answer to it; items 1 to 9 came from the verification research.</p>
+<ol>
+<li><strong>Isolation.</strong> Default, you can change: on for every task (sandbox runtime on macOS, Linux and WSL2; container or VM on native Windows), host only on opt-out with a warning. Other options: host by default; containers only.</li>
+<li><strong>Reviewer.</strong> Default, you can change: on for every Build task, read-only, another vendor when one is set up. Other options: off by default; only for higher-risk tasks.</li>
+<li><strong>Acceptance criteria approval.</strong> Default, you can change: criteria drafted for every task, your approval asked only for unclear, large or higher-risk tasks. Other options: always ask; never ask.</li>
+<li><strong>Failed required check.</strong> Default, you can change: blocks the normal Land; "Land anyway" is recorded as an override. Other option: warn only.</li>
+<li><strong>Where a task lands.</strong> Default, you can change: branch and pull request when the repo has a remote, local merge when it doesn't; never a push to the main branch. Other options: always local merge; always branch only.</li>
+<li><strong>Folders that aren't git repos.</strong> Default, you can change: offer <code>git init</code> with a preview of the first commit. Other option: refuse until you run it yourself (staging copy comes later).</li>
+<li><strong>Claude Code start flags.</strong> Default, you can change: no project settings, hooks off, only IGris's MCP server; plus <code>--bare</code> with an API key. Other option: plain <code>-p</code> with a trust question per repo.</li>
+<li><strong>Task store.</strong> Default, you can change: SQLite in the user data folder, JSON export. Other option: JSON-lines files per task.</li>
+<li><strong>Time limits.</strong> Default, you can change: 30 minutes per task, 10 minutes per check run, tuned later with the test suite.</li>
+<li><strong>Background core.</strong> Default: yes (tasks survive closing the TUI; remote is easy later). Other option: TUI-only for the first release.</li>
+<li><strong>Agent layer.</strong> Default: generic ACP adapter plus native Claude Code and Codex adapters; tested in version 1: Claude Code, Codex, Antigravity CLI and OpenCode; any other ACP agent offered as experimental until it passes the same tests. Other options: one native adapter per agent; more tested agents in v1.</li>
+<li><strong>Codex route.</strong> Default: native app-server on a pinned, tested Codex version, with codex-acp as the fallback. Other option: codex-acp only (needs Node.js, one more layer).</li>
+<li><strong>Parallel tasks per agent account.</strong> Default: 2. Other options: 1; no limit.</li>
+<li><strong>Review fix rounds.</strong> Default: one. Other options: zero; up to N.</li>
+<li><strong>Category.</strong> Default: visible mode chip, guessed by the decision provider, with rules as the fallback. Other option: rules only.</li>
+<li><strong>Model per role.</strong> Default: builder Sonnet, planner Opus (or <code>opusplan</code>), reviewer a Codex model. Other option: your pick.</li>
+<li><strong>Untested ACP agents in setup.</strong> Default: shown under "More agents" as experimental, plus "Other ACP agent". Other option: hidden until tested.</li>
+<li><strong>Remote.</strong> Default: the TUI over SSH in version 1 (Tailscale SSH optional), then a built-in Telegram bot. Other options: Hermes or OpenClaw first; wait for a companion app.</li>
+<li><strong>Claude API key storage.</strong> Default: OS credential store plus the child process environment. Other option: Claude Code's <code>apiKeyHelper</code> pointing at the OS store.</li>
+<li><strong>Hardware scan in setup.</strong> Default: record quietly. Other options: show details; leave out until local models.</li>
+<li><strong>Herdr.</strong> Default: optional viewer later. Other options: required runtime; drop it.</li>
+<li><strong>Distribution.</strong> Default: local and open source; IGris never bundles, patches or hosts agents (7.7). Other option: a paid or hosted version, only after its own terms review.</li>
+<li><strong>Platform order.</strong> Default: Linux and WSL2, then macOS, then native Windows. Other option: macOS first.</li>
+<li><strong>Strong-tier retry.</strong> Default: a button on the report after a failed light-tier task. Other option: retry on the strong tier automatically.</li>
+<li><strong>Uncommitted changes.</strong> Default, you can change: a card with "Start from the last commit" or "Include my changes". Other option: always start from the last commit.</li>
+<li><strong>Decision provider.</strong> Default, you can change: picked in setup, with Jev recommended, Laya for local use and rules only as the third choice; nothing is sent until you pick Jev. Other option: rules only for everyone, no setup step.</li>
+</ol>
+<div class="note"><strong>Changed or not adopted from ChatGPT's blueprint.</strong>
+<ul>
+<li><strong>Gemini CLI and OpenCode first, Claude Code and Codex later.</strong> All are kept, with Antigravity CLI in place of Gemini CLI, which it replaced [S32]. Claude Code and Codex keep their native adapters for the reasons in 7.3 and 7.4, not because they come first.</li>
+<li><strong>Economy, Balanced and Quality profiles, and a 1 to 5 score.</strong> Kept two tiers per role, picked by one difficulty question; a score waits for data (5.4).</li>
+<li><strong>A staging copy of folders that aren't git repos in version 1.</strong> Still later (section 6).</li>
+<li><strong>"Trusted host" as a normal mode.</strong> Running on the host stays an opt-out with a warning (decision 1).</li>
+</ul>
+</div>
+
+<h2 id="gaps">19. Known minor gaps</h2>
+<p>Small things this pass could not settle. None changes the design; each is a check to do early in the rebuild.</p>
+<ul>
+<li><strong>Claude subscription login with these start flags.</strong> <code>--setting-sources user</code>, hooks off and strict MCP should not affect sign-in, but this is an inference; test it in phase 1, inside the sandbox runtime.</li>
+<li><strong>Approval tool inside isolation.</strong> IGris's approval MCP server runs as Claude's child inside the sandbox and must reach the core's socket; how the runtime's settings allow that is to test.</li>
+<li><strong>Hooks off when IGris commits.</strong> The exact form per OS (<code>core.hooksPath</code> set to an empty or null path, and Windows) is to test, together with other git settings that can run code.</li>
+<li><strong>Codex inside the sandbox runtime.</strong> Which hosts Codex needs, and whether Codex's own sandbox (Seatbelt on macOS, bubblewrap on Linux, with an AppArmor rule needed on Ubuntu 24.04) works nested inside the runtime, are untested [S73].</li>
+<li><strong>Sandbox runtime is a beta.</strong> Its configuration format may change [S46]; pin a tested version.</li>
+<li><strong>Node.js is still needed for isolation.</strong> The sandbox runtime installs with npm [S46], so IGris needs Node.js on macOS, Linux and WSL2 even though Codex installs without it [S70]. No standalone runtime download is documented.</li>
+<li><strong>Codex app-server is marked Experimental</strong> in the CLI reference [S4b]. Pin a tested version, regenerate the schemas on each upgrade, and keep the codex-acp fallback tested.</li>
+<li><strong>Bare mode as the <code>-p</code> default.</strong> When it happens, plan sign-in in headless mode may stop working [S1]. The check after each Claude Code update (7.3) will show it; the API key is the way forward.</li>
+<li><strong>Cursor CLI.</strong> Zed lists Cursor's ACP mode as native (<code>agent acp</code>), but Cursor's own CLI docs address now redirects to the Grok CLI docs; recheck [S42][S43].</li>
+<li><strong>Codex device-code login.</strong> It is a beta that must be turned on in ChatGPT security settings or by a workspace admin [S72]. Test it once in a container, together with the port-forward and copied-login fallbacks.</li>
+<li><strong>Pi without permission prompts.</strong> Pi asks for nothing by design [S71]; how IGris shows that on the card and the report is to settle before Pi is offered.</li>
+<li><strong>Antigravity CLI over ACP.</strong> Google's ACP page gives no stability label, and ACP's agents list doesn't include it yet [S87][S28]. Fill its capability record (read-only mode, approvals, resume) in testing.</li>
+<li><strong>Qwen Code's ACP flag.</strong> The ACP list gives only a setup guide; the exact launch command wasn't confirmed.</li>
+<li><strong>Copilot CLI permissions over ACP.</strong> Its ACP server is in public preview and its docs don't fully describe approvals [S33].</li>
+<li><strong>ACP version 2.</strong> In preview; watch for breaking changes [S48].</li>
+<li><strong>Amp approvals.</strong> Execute mode exits when a tool needs approval; how that fits IGris is untested [S37].</li>
+<li><strong>Aider.</strong> No event stream or approval protocol; left out until it has one [S40].</li>
+<li><strong>Other vendors' terms.</strong> Anthropic's terms [S38] and OpenAI's app-server rule [S4] were read. Google's revised Antigravity terms are known from a news report [S88]; read the terms text itself, and other vendors' terms, before a public release.</li>
+<li><strong>Each agent's read-only mode over ACP.</strong> Mode ids differ per agent; fill the capability record during testing. Agents without a read-only mode can still review with every write denied.</li>
+<li><strong>Six claims from the outside answers</strong> could not be checked (listed on the verification research page), and one was only partly confirmed. None is needed by this design.</li>
+<li><strong>Time-limit defaults</strong> are starting guesses.</li>
+<li><strong>Telegram button wording</strong> and message limits, hardware scan details, and the missing <code>python</code> alias in containers from the first build's test.</li>
+<li><strong>Ending process trees on native Windows.</strong> Unix process groups don't exist there; a Job Object is the likely route, to test with each agent.</li>
+<li><strong>Laya out of the box.</strong> How accurate the base model is on IGris's three questions, how often the order check calls it unsure, and how many logged tasks a fine-tune needs are untested [S82][S16].</li>
+<li><strong>Jev data handling.</strong> Retention is "as long as reasonably necessary" and no zero-retention option is stated [S81]; ask TypeSafe, and say in setup whatever they answer.</li>
+<li><strong>Provider thresholds.</strong> The 2-second limit and the confidence cut-off are starting guesses, to tune with the test suite.</li>
+<li><strong>Reviewer independence.</strong> A reviewer from another vendor is assumed to catch more; no study measured this for coding agents.</li>
+</ul>
+
+<h2 id="sources">20. Sources</h2>
+<p class="small">Official documentation first, then research and community reports. S1 to S69 come from concept v3; S70 to S76 were added for this design. Every source with a web address was opened again on 14 December 2026. Where a page said something narrower than an earlier draft, the text was corrected: two issue titles, the scope of the METR and SWE-bench figures, the ACP security wording, the Rust crate's default, the Pi approval wording and the Codex device-code status.</p>
+<ol class="source-list">
+<li>[S1] Claude Code, Run Claude Code programmatically (headless, stream-json, permission prompt tool, --bare warning). <a href="https://code.claude.com/docs/en/headless">code.claude.com/docs/en/headless</a></li>
+<li>[S2] Claude Code, CLI reference and model configuration (--model aliases incl. opusplan, --effort, --permission-mode, --max-budget-usd, --worktree). <a href="https://code.claude.com/docs/en/cli-reference">code.claude.com/docs/en/cli-reference</a>, <a href="https://code.claude.com/docs/en/model-config">code.claude.com/docs/en/model-config</a></li>
+<li>[S3] Claude Code, Advanced setup (installers, ~/.local/bin/claude launcher, Homebrew, WinGet, npm). <a href="https://code.claude.com/docs/en/setup">code.claude.com/docs/en/setup</a></li>
+<li>[S3b] Claude Code, Authentication (auth login/status, paste code, setup-token, credential precedence and storage). <a href="https://code.claude.com/docs/en/authentication">code.claude.com/docs/en/authentication</a></li>
+<li>[S4] OpenAI Codex, App server (stdio JSON lines by default; threads, turns, approvals and their answers, sandbox, account login methods; schemas generated per Codex version; local or open-source use allowed, commercial or hosted use of its authentication not). <a href="https://learn.chatgpt.com/docs/app-server.md">learn.chatgpt.com/docs/app-server.md</a></li>
+<li>[S4b] OpenAI Codex, Authentication and CLI reference (API key billing vs ChatGPT plan; credential store file, keyring, auto or ephemeral; <code>codex login</code> with ChatGPT, device auth, an API key or a token over stdin; <code>codex app-server</code> marked Experimental). <a href="https://learn.chatgpt.com/docs/auth">learn.chatgpt.com/docs/auth</a>, <a href="https://learn.chatgpt.com/docs/cli/reference">learn.chatgpt.com/docs/cli/reference</a></li>
+<li>[S5] OpenCode, Server (HTTP server API with an OpenAPI 3.1 description; parts marked experimental). <a href="https://opencode.ai/docs/server/">opencode.ai/docs/server</a></li>
+<li>[S6] Pi coding agent, RPC mode (JSON lines over stdin and stdout; extensions can ask the user for input through extension UI requests). <a href="https://unpkg.com/@earendil-works/pi-coding-agent@0.80.9/docs/rpc.md">unpkg.com/@earendil-works/pi-coding-agent/docs/rpc.md</a></li>
+<li>[S7] Codex commit making .git read-only in writable roots "to make --full-auto safer" (mirror). <a href="https://forge.lthn.ai/core/core-agent-ide/commit/80555d4ff25b8d7af34be207436c786de4fbaf71">forge.lthn.ai/…/80555d4</a></li>
+<li>[S8] Community reports of git writes blocked in worktrees under agent sandboxes: Claude Code issues <a href="https://github.com/anthropics/claude-code/issues/33615">33615</a>, "Sandbox doesn't allowlist git worktree gitdir, blocking all git writes", and <a href="https://github.com/anthropics/claude-code/issues/26262">26262</a>, "Sandbox filesystem restrictions break git worktree workflows"; Cursor forum, <a href="https://forum.cursor.com/t/sandboxing-blocks-access-to-the-git-file-of-a-git-worktree/153900">"Sandboxing blocks access to the .git file of a git worktree"</a> (staff: the only workaround is turning the sandbox off); OpenAI developer community, <a href="https://community.openai.com/t/safer-local-git-autonomy-for-sandboxed-codex-without-broad-git-write-access/1381660">"Safer local Git autonomy for sandboxed Codex without broad .git write access"</a> (a user's tool for narrow git actions without .git write access). Two further issue numbers known only from search results were dropped.</li>
+<li>[S9] Docker, Sandboxes: Git workflows (host-worktree mode can't resolve the .git pointer; commit from host). <a href="https://docs.docker.com/ai/sandboxes/workflows/git/">docs.docker.com/ai/sandboxes/workflows/git</a></li>
+<li>[S10] Herdr README (agent runtime, panes, status detection, socket API, background server). <a href="https://github.com/ogulcancelik/herdr">github.com/ogulcancelik/herdr</a></li>
+<li>[S11] IGris owner test findings, 14 December 2026 (project file owner-test-findings-2026-12-14.md).</li>
+<li>[S12] Coucou README (agent monitor, approvals over local socket, fail-open hooks, per-platform apps, push relay). <a href="https://github.com/Louis-CFM/coucou">github.com/Louis-CFM/coucou</a></li>
+<li>[S13] Hermes Agent, Messaging gateway (allow-lists, DM pairing codes, warning about allowing all users with terminal access). <a href="https://hermesagent.com/docs/user-guide/messaging">hermesagent.com/docs/user-guide/messaging</a></li>
+<li>[S14] Telegram Bot API (getUpdates long polling vs setWebhook, inline keyboards). <a href="https://core.telegram.org/bots/api">core.telegram.org/bots/api</a></li>
+<li>[S15] Ong et al., RouteLLM: Learning to Route LLMs with Preference Data. <a href="https://arxiv.org/abs/2406.18665v4">arxiv.org/abs/2406.18665</a></li>
+<li>[S16] Li, Fast Models, Slow Evidence (preprint, 2026). The near-chance result is for the two fast single-pass models it tested as zero-shot routers, not for routing in general. <a href="https://arxiv.org/abs/2610.02267">arxiv.org/abs/2610.02267</a></li>
+<li>[S17] Claude Code, Remote Control (outbound HTTPS only, push for permission prompts). <a href="https://code.claude.com/docs/en/remote-control">code.claude.com/docs/en/remote-control</a></li>
+<li>[S18] OpenClaw, CLI onboarding reference (wizard steps, rerun without reset, configure --section, key storage modes). <a href="https://docs.openclaw.ai/start/wizard-cli-reference.md">docs.openclaw.ai/start/wizard-cli-reference</a></li>
+<li>[S19] Archon README (YAML workflows, bash validation nodes, worktree per run, human gates). <a href="https://github.com/coleam00/archon">github.com/coleam00/archon</a></li>
+<li>[S20] Claude Squad (tmux sessions plus git worktrees per agent). <a href="https://github.com/smtg-ai/claude-squad">github.com/smtg-ai/claude-squad</a></li>
+<li>[S21] amux blog, auto-restarting AI agents by reading the terminal ("feels wrong but works surprisingly well"; limits: prompt-glyph heuristics, ambiguous screens). <a href="https://amux.io/blog/auto-restart-ai-agents">amux.io/blog/auto-restart-ai-agents</a></li>
+<li>[S22] Claude Code terminal changes reported by users, for example issue 49475, "Regression in v2.1.111: click-drag text selection broken in Windows Terminal, requires Shift". <a href="https://github.com/anthropics/claude-code/issues/49475">github.com/anthropics/claude-code/issues/49475</a></li>
+<li>[S23] Rust crates checked on docs.rs: <code>keyring</code> 4.2.0, <code>zeroize</code> 1.9.2. <a href="https://docs.rs/keyring">docs.rs/keyring</a>, <a href="https://docs.rs/zeroize">docs.rs/zeroize</a></li>
+<li>[S24] ntfy, Publishing (actions; http action sends a request when tapped). <a href="https://docs.ntfy.sh/publish/">docs.ntfy.sh/publish</a></li>
+<li>[S25] Agent Client Protocol, Overview and protocol reference (JSON-RPC, initialize, session/new, session/prompt, session/update, session/cancel, modes, config options, client capabilities). <a href="https://agentclientprotocol.com/protocol/v1/overview">agentclientprotocol.com/protocol/v1/overview</a></li>
+<li>[S26] Agent Client Protocol, Tool calls and permission requests (tool kinds and statuses; allow_once, allow_always, reject_once, reject_always; cancelled outcome). <a href="https://agentclientprotocol.com/protocol/v1/tool-calls">agentclientprotocol.com/protocol/v1/tool-calls</a></li>
+<li>[S27] Agent Client Protocol, Transports (stdio defined; streamable HTTP a draft). <a href="https://agentclientprotocol.com/protocol/v1/transports">agentclientprotocol.com/protocol/v1/transports</a></li>
+<li>[S28] Agent Client Protocol, Agents list (native agents with launch commands, adapters for Claude Agent SDK, Codex and Pi, setup guides for Cursor, Qwen Code, Cline, Factory Droid). <a href="https://agentclientprotocol.com/overview/agents">agentclientprotocol.com/overview/agents</a></li>
+<li>[S29] codex-acp README (npm package includes a compatible Codex; npx or npm install; standalone binaries built with <code>npm run bundle:all</code>; reasoning effort, approval and sandbox configurable; <code>INITIAL_AGENT_MODE</code>; ChatGPT login or <code>CODEX_API_KEY</code>/<code>OPENAI_API_KEY</code>). <a href="https://github.com/agentclientprotocol/codex-acp">github.com/agentclientprotocol/codex-acp</a></li>
+<li>[S30] Rust crate <code>agent-client-protocol</code>, the official Rust SDK (protocol v1 stable; v2 behind the <code>unstable_protocol_v2</code> feature). crates.io would not load for an automated check, so no version is quoted. <a href="https://github.com/agentclientprotocol/rust-sdk">github.com/agentclientprotocol/rust-sdk</a></li>
+<li>[S31] claude-agent-acp README (ACP adapter built on the Claude Agent SDK; notes ACP v2 is a draft). <a href="https://github.com/zed-industries/claude-agent-acp">github.com/zed-industries/claude-agent-acp</a></li>
+<li>[S32] Gemini CLI, Headless mode (<code>-p</code>, JSON and streaming JSON output, exit codes); ACP mode <code>gemini --acp</code> as listed in [S28]. The docs note that Antigravity CLI replaced Gemini CLI on 18 June 2026. <a href="https://geminicli.com/docs/cli/headless/">geminicli.com/docs/cli/headless</a></li>
+<li>[S33] GitHub Copilot CLI, Run the CLI programmatically, programmatic reference and ACP server reference (<code>-p</code>, <code>--allow-tool</code>, <code>--deny-tool</code>, <code>--output-format json</code> for JSONL; ACP "in public preview and subject to change", <code>copilot --acp --stdio</code>). <a href="https://docs.github.com/en/copilot/how-tos/copilot-cli/automate-copilot-cli/run-cli-programmatically">docs.github.com/…/run-cli-programmatically</a>, <a href="https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-programmatic-reference">docs.github.com/…/cli-programmatic-reference</a>, <a href="https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server">docs.github.com/…/acp-server</a></li>
+<li>[S34] OpenCode, ACP support (<code>opencode acp</code>; permissions allow once, always allow, reject). <a href="https://opencode.ai/docs/acp/">opencode.ai/docs/acp</a></li>
+<li>[S35] Goose, Using goose with ACP clients (the client runs <code>goose acp</code>). <a href="https://block.github.io/goose/docs/guides/acp-clients">block.github.io/goose/docs/guides/acp-clients</a></li>
+<li>[S36] Qwen Code, Headless mode (<code>-p</code>, stream-json, approval modes; warns that yolo does not enable a sandbox). <a href="https://qwenlm.github.io/qwen-code-docs/en/users/features/headless/">qwenlm.github.io/qwen-code-docs</a></li>
+<li>[S37] Amp, Execute mode and Streaming JSON (exits with status 1 when a tool call needs approval; <code>AMP_API_KEY</code> for scripts; stream format that tries to match Claude Code's). <a href="https://ampcode.com/docs/cli/execute-mode">ampcode.com/docs/cli/execute-mode</a>, <a href="https://ampcode.com/docs/cli/streaming-json">ampcode.com/docs/cli/streaming-json</a></li>
+<li>[S38] Claude Code, Legal and compliance (Commercial Terms for products or services that run Claude Code; unmodified binary; own sign-in, "including where a platform hosts Claude Code"; API keys for products built on the Agent SDK; no third-party claude.ai login or plan routing; end users may sign in to the unmodified binary; plan limits assume ordinary individual use). <a href="https://code.claude.com/docs/en/legal-and-compliance">code.claude.com/docs/en/legal-and-compliance</a></li>
+<li>[S39] Claude Agent SDK, Overview (note on claude.ai login and rate limits for third-party products). <a href="https://code.claude.com/docs/en/agent-sdk/overview">code.claude.com/docs/en/agent-sdk/overview</a></li>
+<li>[S40] Aider, Scripting aider (<code>--message</code>, <code>--yes</code>; Python API not officially supported). <a href="https://aider.chat/docs/scripting.html">aider.chat/docs/scripting.html</a></li>
+<li>[S41] Claude Code, Troubleshoot Bash sandboxing (<code>.git/config</code> a protected path; index.lock errors when the repository's <code>.git</code> is outside the writable folders). <a href="https://code.claude.com/docs/en/sandbox-troubleshooting">code.claude.com/docs/en/sandbox-troubleshooting</a></li>
+<li>[S42] Zed, Cursor agent over ACP ("Native ACP support", <code>agent acp</code>). <a href="https://zed.dev/acp/agent/cursor">zed.dev/acp/agent/cursor</a></li>
+<li>[S43] Grok Build docs (<code>grok -p</code> for headless runs, <code>grok agent stdio</code> for ACP), checked because Cursor's CLI docs URL now redirects there. <a href="https://docs.grok.com/build/overview">docs.grok.com/build/overview</a>, <a href="https://docs.grok.com/build/cli/reference">docs.grok.com/build/cli/reference</a></li>
+<li>[S44] Experience report: porting a Codex plugin to Gemini CLI over ACP (no effort setting, thinner than Codex's app-server, slow startup so keep one process, drain stderr). It describes the app-server as HTTP and SSE; OpenAI's page documents stdio by default [S4]. <a href="https://dev.to/sakibsadmanshajib/i-ported-codex-plugin-cc-to-gemini-cli-heres-how-acp-replaces-app-server-protocol-10cp">dev.to, "I ported codex-plugin-cc to Gemini CLI"</a></li>
+<li>[S45] Claude Code, Permissions, "What runs before you trust a folder" (what <code>-p</code> loads in an untrusted folder; flags suggested for untrusted repos). <a href="https://code.claude.com/docs/en/permissions">code.claude.com/docs/en/permissions</a></li>
+<li>[S46] Claude Code, Choose a sandbox environment (sandboxed Bash tool vs sandbox runtime <code>srt</code>, "beta research preview", Seatbelt and bubblewrap, default denies at the project root, OAuth hosts, native Windows, data still sent to the provider). <a href="https://code.claude.com/docs/en/sandbox-environments">code.claude.com/docs/en/sandbox-environments</a></li>
+<li>[S47] Agent Client Protocol, Security (the agent runs with its process's permissions; "ACP itself does not sandbox it"; the agent enforces permission decisions; self-reported <code>info</code>; terminal control sequences). This is the v2 page. <a href="https://agentclientprotocol.com/protocol/v2/security">agentclientprotocol.com/protocol/v2/security</a></li>
+<li>[S48] Agent Client Protocol, Migrating to v2 (v2 in Preview). <a href="https://agentclientprotocol.com/protocol/v2/migration">agentclientprotocol.com/protocol/v2/migration</a></li>
+<li>[S49] git-worktree documentation (<code>add</code>, <code>--detach</code>, <code>remove</code>). <a href="https://git-scm.com/docs/git-worktree">git-scm.com/docs/git-worktree</a></li>
+<li>[S50] OWASP, AI Agent Security Cheat Sheet (bind approvals to the exact action; run git for untrusted workspaces in the sandbox). <a href="https://cheatsheetseries.owasp.org/cheatsheets/AI_Agent_Security_Cheat_Sheet.html">cheatsheetseries.owasp.org/…/AI_Agent_Security_Cheat_Sheet.html</a></li>
+<li>[S51] OWASP, NPM Security Cheat Sheet (<code>--ignore-scripts</code> only postpones install scripts). <a href="https://cheatsheetseries.owasp.org/cheatsheets/NPM_Security_Cheat_Sheet.html">cheatsheetseries.owasp.org/…/NPM_Security_Cheat_Sheet.html</a></li>
+<li>[S52] SQLite, Atomic Commit. <a href="https://sqlite.org/atomiccommit.html">sqlite.org/atomiccommit.html</a></li>
+<li>[S53] GitHub Docs, About protected branches (direct pushes, admin bypass). <a href="https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches">docs.github.com/…/about-protected-branches</a></li>
+<li>[S54] Anthropic, How we built our multi-agent research system (coding has "fewer truly parallelizable tasks"). <a href="https://www.anthropic.com/engineering/multi-agent-research-system">anthropic.com/engineering/multi-agent-research-system</a></li>
+<li>[S55] Anthropic, Demystifying evals for AI agents (20–50 tasks from real failures; deterministic graders for coding agents). <a href="https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents">anthropic.com/engineering/demystifying-evals-for-ai-agents</a></li>
+<li>[S56] Anthropic, Quantifying infrastructure noise in agentic coding evals. <a href="https://www.anthropic.com/engineering/infrastructure-noise">anthropic.com/engineering/infrastructure-noise</a></li>
+<li>[S57] Claude Code, Best practices ("Give Claude something it can run that comes back pass or fail"; fresh-context review). <a href="https://code.claude.com/docs/en/best-practices">code.claude.com/docs/en/best-practices</a></li>
+<li>[S58] ImpossibleBench: Measuring LLMs' Propensity of Exploiting Test Cases (arXiv preprint, October 2025; full text: GPT-5 cheated 54.0% of the time on Conflicting-SWEbench, 9% with an abort option; read-only tests stop test edits but not special-casing). <a href="https://arxiv.org/abs/2510.20270">arxiv.org/abs/2510.20270</a></li>
+<li>[S59] METR, Recent Frontier Models Are Reward Hacking (June 2025; o3 reward-hacked in 30.4% of RE-Bench runs; instructions not to cheat had a "nearly negligible effect" on one task). <a href="https://metr.org/blog/2025-06-05-recent-reward-hacking/">metr.org/blog/2025-06-05-recent-reward-hacking</a></li>
+<li>[S60] EvilGenie: A Reward Hacking Benchmark (LLM judge results in the full text; held-out tests in the abstract). <a href="https://arxiv.org/abs/2511.21654">arxiv.org/abs/2511.21654</a></li>
+<li>[S61] SpecBench: Measuring Reward Hacking in Long-Horizon Coding Agents (the 97% and 0% case is in section 3.6 of the full text). <a href="https://arxiv.org/abs/2605.21384">arxiv.org/abs/2605.21384</a></li>
+<li>[S62] Harbor, reward hacking and separate verifiers (28 October 2026). <a href="https://docs.harborframework.com/news/reward-hacking">docs.harborframework.com/news/reward-hacking</a></li>
+<li>[S63] OpenAI, Why we no longer evaluate SWE-bench Verified (23 February 2026; 59.4% of 138 audited problems). <a href="https://openai.com/index/why-we-no-longer-evaluate-swe-bench-verified/">openai.com/index/why-we-no-longer-evaluate-swe-bench-verified</a></li>
+<li>[S64] OpenAI, Custom code review rules for Codex. <a href="https://developers.openai.com/blog/custom-code-review-rules-for-codex">developers.openai.com/blog/custom-code-review-rules-for-codex</a></li>
+<li>[S65] OpenAI, Codex best practices ("Done when"). <a href="https://learn.chatgpt.com/guides/best-practices">learn.chatgpt.com/guides/best-practices</a></li>
+<li>[S66] Aider, Options reference (<code>--auto-lint</code> on by default, <code>--auto-test</code> off by default). <a href="https://aider.chat/docs/config/options.html">aider.chat/docs/config/options.html</a></li>
+<li>[S67] OWASP GenAI, LLM01:2025 Prompt Injection. <a href="https://genai.owasp.org/llmrisk/llm01-prompt-injection/">genai.owasp.org/llmrisk/llm01-prompt-injection</a></li>
+<li>[S68] Huang et al., Large Language Models Cannot Self-Correct Reasoning Yet (ICLR 2024). <a href="https://arxiv.org/abs/2310.01798">arxiv.org/abs/2310.01798</a></li>
+<li>[S69] OpenAI, Introducing SWE-bench Verified (FAIL_TO_PASS and PASS_TO_PASS tests). <a href="https://openai.com/index/introducing-swe-bench-verified/">openai.com/index/introducing-swe-bench-verified</a></li>
+<li>[S70] OpenAI Codex, CLI (install with <code>curl -fsSL https://chatgpt.com/codex/install.sh | sh</code>, a PowerShell installer on Windows, npm or Homebrew). <a href="https://learn.chatgpt.com/codex/cli.md">learn.chatgpt.com/codex/cli.md</a></li>
+<li>[S71] Pi coding agent, Usage, version 0.83.0 ("does not include permission popups"; no trust prompt in non-interactive modes). <a href="https://unpkg.com/@earendil-works/pi-coding-agent@0.83.0/docs/usage.md">unpkg.com/@earendil-works/pi-coding-agent@0.83.0/docs/usage.md</a></li>
+<li>[S72] OpenAI Codex, Authentication guide (device code is a beta that must be turned on in ChatGPT security settings or by a workspace admin; SSH port forward for 1455; copying <code>~/.codex/auth.json</code>, <code>docker cp</code>; treat auth.json like a password; API key over stdin). <a href="https://learn.chatgpt.com/codex/auth.md">learn.chatgpt.com/codex/auth.md</a></li>
+<li>[S73] OpenAI Codex, Sandboxing (Seatbelt on macOS, bubblewrap on Linux, Windows sandbox; Ubuntu 24.04 AppArmor rule; git commands inherit the sandbox). <a href="https://learn.chatgpt.com/codex/sandboxing.md">learn.chatgpt.com/codex/sandboxing.md</a></li>
+<li>[S74] Tailscale, Tailscale SSH (access set by tailnet policy; optional check mode). <a href="https://tailscale.com/kb/1193/tailscale-ssh">tailscale.com/kb/1193/tailscale-ssh</a></li>
+<li>[S75] Claude Code, Sandboxing (Bash sandboxing off by default; what runs outside it). <a href="https://code.claude.com/docs/en/sandboxing">code.claude.com/docs/en/sandboxing</a></li>
+<li>[S76] Gemini CLI, ACP mode (<code>gemini --acp</code>). <a href="https://geminicli.com/docs/cli/acp-mode/">geminicli.com/docs/cli/acp-mode</a></li>
+<li>[S77] Tokio, process module (a child is not killed on drop unless <code>kill_on_drop</code> is set; ended children must be waited on). <a href="https://docs.rs/tokio/latest/tokio/process/">docs.rs/tokio/latest/tokio/process</a></li>
+<li>[S78] SQLite, Write-Ahead Logging ("WAL does not work over a network filesystem"). <a href="https://www.sqlite.org/wal.html">sqlite.org/wal.html</a></li>
+<li>[S79] TypeSafe AI, Introducing System One models and Jev (early access, hosted). <a href="https://typesafe.ai/blog/introducing-system-one-models-and-jev">typesafe.ai/blog/introducing-system-one-models-and-jev</a></li>
+<li>[S80] TypeSafe AI, Quickstart (the System One API and its question types). <a href="https://docs.typesafe.ai/introduction/quickstart.md">docs.typesafe.ai/introduction/quickstart.md</a></li>
+<li>[S81] TypeSafe AI, Privacy policy (US hosting; input not used for training; kept "as long as reasonably necessary"). <a href="https://typesafe.ai/legal/privacy-policy">typesafe.ai/legal/privacy-policy</a></li>
+<li>[S82] Convai Innovations, Laya model card (Apache 2.0, 421M parameters, 512-token English context, "a fast base to specialise", over-confident base model, 193 to 464 ms on a CPU, <code>laya-serve</code> and <code>LAYA_API_KEY</code>; 19,243 downloads last month and 275 fine-tunes as of 13 Dec 2026). <a href="https://huggingface.co/convaiinnovations/laya">huggingface.co/convaiinnovations/laya</a></li>
+<li>[S83] Google for Developers blog, Cost per task: using cheap classifiers to route across Gemini models and thinking levels (3 Nov 2026). <a href="https://developers.googleblog.com/en/cost-per-task-using-cheap-classifiers-to-route-across-gemini-models-and-thinking-levels/">developers.googleblog.com/en/cost-per-task-using-cheap-classifiers-to-route-across-gemini-models-and-thinking-levels</a></li>
+<li>[S84] Yang et al., preprint on fast decision models in multi-step agent tasks (2026). <a href="https://arxiv.org/abs/2610.24929">arxiv.org/abs/2610.24929</a></li>
+<li>[S85] Docker, Bind mounts (writable by default; <code>readonly</code> option). <a href="https://docs.docker.com/engine/storage/bind-mounts/">docs.docker.com/engine/storage/bind-mounts</a></li>
+<li>[S86] Docker, Rootless mode (daemon and containers run without root). <a href="https://docs.docker.com/engine/security/rootless/">docs.docker.com/engine/security/rootless</a></li>
+<li>[S87] Google Antigravity, ACP server and ACP guide (<code>agy acp</code>; permission requests pause the turn; session load and resume; <code>model</code> and <code>thought_level</code> options; sign-in methods). <a href="https://antigravity.google/docs/cli/acp/">antigravity.google/docs/cli/acp</a>, <a href="https://antigravity.google/docs/ide/extensions/acp/">antigravity.google/docs/ide/extensions/acp</a></li>
+<li>[S88] The New Stack, report on Google's revised Antigravity terms for third-party tools (1 Dec 2026). <a href="https://thenewstack.io/google-antigravity-orchestration-terms/">thenewstack.io/google-antigravity-orchestration-terms</a></li>
+<li>[S89] TechCrunch, "Jev is Vercel's fastest adopted AI model ever" (16 Oct 2026; Vercel's AI Gateway data: 35% of paid teams within two weeks). <a href="https://techcrunch.com/2026/10/16/jev-is-vercels-fastest-adopted-ai-model-ever/">techcrunch.com/2026/10/16/jev-is-vercels-fastest-adopted-ai-model-ever</a></li>
+<li>[S90] InfoQ, "TypeSafe AI Releases Jev" (1 Oct 2026; price, quoted latency, and Jev's docs on counting, arithmetic and dates). <a href="https://www.infoq.com/news/2026/10/typesafe-ai-jev-released/">infoq.com/news/2026/10/typesafe-ai-jev-released</a></li>
+</ol>
+</main>
+</div>
+</body>
+</html>

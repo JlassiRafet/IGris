@@ -1,0 +1,780 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>IGris-tuiGuide</title>
+<style>
+:root{--ink:#202b36;--muted:#596775;--line:#dce2e8;--accent:#5942a6;--paper:#fff;--bg:#f4f5f8;--pale:#f4f1fc;--warn:#805314;--warn-bg:#fff8e8}*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:24px}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.layout{display:grid;grid-template-columns:255px minmax(0,940px);gap:40px;max-width:1300px;margin:auto;padding:42px 28px 80px}nav{position:sticky;top:30px;align-self:start;max-height:calc(100vh - 60px);overflow:auto;padding-right:12px}nav .label{font-size:.75rem;font-weight:750;letter-spacing:.1em;color:var(--muted);text-transform:uppercase}nav ol{list-style:none;padding:0;margin:12px 0}nav a{display:block;padding:4px 0;color:#515668;font-size:.86rem;line-height:1.4;text-decoration:none}nav a:hover,nav a:focus{color:var(--accent);text-decoration:underline}main{min-width:0;background:var(--paper);padding:48px 56px 75px;border:1px solid var(--line);border-radius:10px}h1,h2,h3,h4{line-height:1.25;letter-spacing:-.025em}h1{font-size:2.35rem;margin:0 0 15px}h2{font-size:1.55rem;margin:52px 0 18px;padding-top:25px;border-top:1px solid var(--line)}h3{font-size:1.12rem;margin:30px 0 10px}h4{font-size:1rem;margin:22px 0 8px}p{margin:12px 0}li{margin:6px 0}a{color:var(--accent);overflow-wrap:anywhere}strong{font-weight:700}blockquote,.note{margin:22px 0;padding:15px 20px;border-left:4px solid #8267d6;background:var(--pale)}.warning{border-color:#c88d2a;background:var(--warn-bg)}.meta{color:var(--muted)}.eyebrow{text-transform:uppercase;letter-spacing:.11em;color:var(--accent);font-size:.75rem;font-weight:750}.tag{display:inline-block;border:1px solid #d5cbed;background:#f4f1fc;color:#4c3d7c;border-radius:4px;padding:0 6px;font-size:.75rem;font-weight:700;white-space:nowrap}.table-wrap{overflow-x:auto;margin:20px 0}table{border-collapse:collapse;width:100%;font-size:.91rem;line-height:1.5}th,td{padding:10px 11px;border:1px solid var(--line);vertical-align:top;text-align:left}th{background:#f3f1f9}pre{overflow-x:auto;padding:18px;background:#f3f4f8;border:1px solid var(--line);border-radius:6px;font-size:.82rem;line-height:1.5}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.small{font-size:.9rem;color:var(--muted)}.source-list li{margin-bottom:10px}@media(max-width:850px){.layout{display:block;padding:20px 16px 50px}nav{position:static;max-height:none;margin:0 0 20px;background:white;border:1px solid var(--line);border-radius:8px;padding:18px 22px}nav ol{columns:2}main{padding:35px 25px 50px}}@media(max-width:480px){nav ol{columns:1}h1{font-size:1.8rem}}@media print{body{background:white}.layout{display:block;max-width:none;padding:0}nav{display:none}main{border:0;padding:0}h2{break-after:avoid}tr,pre{break-inside:avoid}a{color:inherit}}
+</style>
+</head>
+<body>
+<div class="layout">
+<nav aria-label="Table of contents">
+<div class="label">IGris-tuiGuide · Contents</div>
+<ol>
+<li><a href="#summary">1. Summary</a></li>
+<li><a href="#rules">2. What the TUI is for</a></li>
+<li><a href="#refs">3. References and how polished TUIs work</a></li>
+<li><a href="#home">4. Home screen</a></li>
+<li><a href="#tabs">5. Tabs and tasks</a></li>
+<li><a href="#input">6. The input box</a></li>
+<li><a href="#cards">7. Approval cards</a></li>
+<li><a href="#log">8. The live log</a></li>
+<li><a href="#report">9. The report</a></li>
+<li><a href="#status">10. Status line and key hints</a></li>
+<li><a href="#setup">11. Setup screens</a></li>
+<li><a href="#keys">12. Keyboard, focus, mouse and copy</a></li>
+<li><a href="#sizes">13. Layout and sizes</a></li>
+<li><a href="#look">14. Theme, colour and glyphs</a></li>
+<li><a href="#motion">15. Motion</a></li>
+<li><a href="#terminals">16. Terminal support and crash safety</a></li>
+<li><a href="#words">17. Words and CLI output</a></li>
+<li><a href="#arch">18. Architecture and crates</a></li>
+<li><a href="#testing">19. Testing</a></li>
+<li><a href="#build">20. Build order</a></li>
+<li><a href="#decisions">21. Decisions for Rafet</a></li>
+<li><a href="#gaps">22. Known minor gaps</a></li>
+<li><a href="#sources">23. Sources</a></li>
+</ol>
+</nav>
+<main>
+<div class="eyebrow">IGris · TUI guide</div>
+<h1>IGris TUI guide: the design and UX spec for building IGris from scratch</h1>
+<p class="meta">14 December 2026, built out on 15 December 2026 · The design and user-experience spec for the IGris TUI, written so a coding agent can build it in Ratatui from this page and IGris-Conception.html. IGris is TUI-first. Older files stay unchanged for comparison.</p>
+
+<div class="note"><strong>How to read this.</strong> Each part says what to build, why it serves the goal, and where the idea comes from: the screenshots in <code>tui-inspiration/</code> [T5] (OpenCode, Claude Code, Codex, Pi, a harness with a dotted logo, and the game-builder app), official docs, and community reports. Sources are numbered [T1] and listed in section 23. The functionality (core, adapters, checks, reports) is in IGris-Conception; this page is the look, the feel and the behaviour of the screens.</div>
+
+<h2 id="summary">1. Summary</h2>
+<p>The IGris TUI should feel like the agent harnesses Rafet already uses: one input box at the bottom that is always ready, a quiet header, a single status line, and the conversation of each task as a live log above it. What IGris adds is what a single harness lacks: tabs for several tasks, approval cards that collect every "may I?", and an honest report at the end of each task.</p>
+<ul>
+<li><strong>Input box first.</strong> Focused by default, with a mode chip (Build, Plan, Ask, Review) and a model chip.</li>
+<li><strong>Tabs.</strong> Home plus one tab per task. A tab that needs you shows it.</li>
+<li><strong>Approval cards</strong> sit just above the input under "Needs you". They show the exact command, folder and scope, and are answered only after you move focus to the card and press Enter, so a stray key while typing can never answer one.</li>
+<li><strong>Criteria on every task</strong>, shown at the top of its tab and editable.</li>
+<li><strong>Live log</strong> as quiet blocks, with terminal control sequences stripped from agent text; a plain-text mode for screen readers.</li>
+<li><strong>Report</strong> with a state for each check and criterion, flags for changed tests or config, and one overall word: Verified, Partly verified, Unverified or Failed.</li>
+<li><strong>Three lines of chrome at most</strong>: header, status line, hint line.</li>
+<li><strong>Keyboard and mouse everywhere</strong>, with a working copy action.</li>
+<li><strong>Setup</strong> in the same style: seven short steps, including isolation and the decision provider, with states that update themselves and a sample run in a real task tab. It opens by itself on the first run, <code>igris setup</code> reopens it, and its home is a skill-tree map drawn in text (section 11).</li>
+<li><strong>Polish from craft, not decoration</strong>: one preferred default palette inspired by Igris, calm for long sessions, with 256- and 16-colour fallbacks (section 14), short animations only when something changes state, with an off switch (section 15), no flicker, and a terminal that is always restored, even after a crash (section 16).</li>
+<li><strong>Built on</strong> ratatui 0.30, crossterm 0.29 and tachyonfx 0.25, in the Elm style (model, update, view), with snapshot tests at three screen sizes and a few end-to-end tests in a real pseudo-terminal (sections 18 and 19).</li>
+</ul>
+<div class="note"><strong>Where this comes from.</strong> This guide is TUI guide v3, matched to IGris-Conception: Codex is driven through its own app-server, so its events, approvals and effort come from there; Codex sign-in treats the device code as a beta with two fallbacks; remote use in version 1 is the TUI over SSH, with the phone bot after version 1. Two issue titles in the sources were corrected. TUI guide v1 to v3 stay as they were.</div>
+<div class="note"><strong>Second pass (14 Dec 2026).</strong> Matched to the updated IGris-Conception after ChatGPT's final blueprint: honest cost display (10), a repo picker (6), a card for uncommitted changes (7), and a "Retry with the strong tier" button (7, 9). The references in section 3 were rechecked on 14 Dec 2026 against all six screenshots, game-vibes.png and the ten stills from the game-vibes recording; the layout still matches them. After Rafet's answer the same day: Antigravity CLI and OpenCode join the tested agents in setup (11.5), and setup gets a decision-provider step with Jev, Laya or rules (11.8).</div>
+<div class="note"><strong>Third pass (15 Dec 2026).</strong> Rafet chose to keep IGris TUI-first, with no desktop or web app on the roadmap, and asked for this guide to cover the whole design and user experience. Added: how reference TUIs get their polish (3.3), the setup map and how setup opens (11.1 to 11.3), focus rules (12.3), layouts at 80×24, 120×40 and 160×50 (13), exact palette values with fallbacks (14), motion rules (15), terminal support and crash safety (16), architecture and crates with current versions (18) and testing (19). Setup subsections moved down by three (old 11.1 is now 11.4). The research behind it is in TUI-POLISH-RESEARCH-2026-12-15.html. From ChatGPT's TUI notes, the Elm-style loop, snapshot tests, a compatibility matrix, restoring the terminal on a panic and the crate list held up against the sources and are included; its web-first suggestion is not.</div>
+
+<h2 id="rules">2. What the TUI is for</h2>
+<p>The goal from IGris-Conception: hand tasks to agents and get back work you can trust, with little babysitting. So the TUI has four jobs, in this order:</p>
+<ol>
+<li><strong>Take a task fast.</strong> Type and press Enter, from anywhere.</li>
+<li><strong>Show what needs you.</strong> Approval cards and finished reports must be impossible to miss.</li>
+<li><strong>Show progress without noise.</strong> One line per task when you're not looking at it; the full log when you are.</li>
+<li><strong>Explain results.</strong> A short, honest report: what changed, what IGris checked itself and how it came out, what the reviewer found, what it cost.</li>
+</ol>
+<p>Rules that follow from this:</p>
+<ul>
+<li>Nothing important is shown by colour alone: every state has a word and a glyph.</li>
+<li>Every action has a key and a mouse target. No prefix key.</li>
+<li>Empty space is fine. A screen with nothing to do shows the logo and the input box, nothing else.</li>
+<li>No screen asks a question the app can answer itself (no "Check now" button: it rescans).</li>
+</ul>
+
+<h2 id="refs">3. References and how polished TUIs work</h2>
+<h3>3.1 The screenshots</h3>
+<div class="table-wrap"><table>
+<tr><th>Reference</th><th>Take</th><th>Leave</th></tr>
+<tr><td>OpenCode (kitty-1, kitty-2)</td><td>Centered logo only when empty; input with a left accent bar; mode and model under the input ("Build · model"); message blocks with a left bar; one-line meta per answer (time, tokens/s); session tab "+ New"</td><td>Nothing major; context % is less useful for IGris than cost</td></tr>
+<tr><td>Claude Code (kitty-5)</td><td>Mode line under input ("auto mode on (shift+tab to cycle)"); right-aligned compact tabs; effort shown next to model; status with cost and time</td><td>Mascot and dense header lines at small sizes</td></tr>
+<tr><td>Codex (kitty-6)</td><td>Short header with name and version; filled input with a clear placeholder ("Ask Codex to do anything"); "? for shortcuts" as the only hint</td><td>—</td></tr>
+<tr><td>Pi (kitty-4)</td><td>Hints in one line separated by dots; cost and context on one status line; input between two thin rules</td><td>Very long hint line on narrow screens</td></tr>
+<tr><td>Dotted-logo harness (kitty-3)</td><td>Model and effort shown as "model • high" right under the input</td><td>—</td></tr>
+<tr><td>Game-builder app (game-vibes, s03, s04, s07, s10)</td><td>Key badges next to actions ("Reload R"); agent and model pickers as plain dropdowns; big starter card with clear choices on an empty screen; the send hint "↵ send · Esc play"; a dark, quiet background</td><td>Pastel button grids, colour cycling titles and shifting borders: too much motion for a tool you watch for hours</td></tr>
+</table></div>
+<p><strong>Common pattern.</strong> All six put the input at the bottom, keep the top quiet, and show model and mode next to the input. That is the shape users of these tools already know, so IGris should use it rather than invent its own.</p>
+<p><strong>The game video is a GUI.</strong> Game Vibes is Omarchy's arcade for games an agent makes. It is "a single web page" with three.js, shown in a Chrome app window [T26]. So its 1-pixel borders, shadows, gradients and dropdowns can't be copied cell for cell. What carries over: a dark, quiet background, key badges, the starter card, the side-by-side agent chat, and calm motion. Its warm grey and sand colours come from the Omarchy wallpaper theme the recording used, not from IGris's identity, so IGris doesn't adopt them.</p>
+<h3>3.2 The skill-tree images</h3>
+<div class="table-wrap"><table>
+<tr><th>Image (tui-inspiration/skill-tree/)</th><th>Take</th><th>Leave</th></tr>
+<tr><td>skill-tree-green.png</td><td>Square nodes, right-angle connectors, dimmed "?" nodes, a strong mark on the active node, a framed border</td><td>The character art and the pixel icons</td></tr>
+<tr><td>skill-tree-astrologian.png</td><td>Dark navy and gold, a title bar, two kinds of "?" (grey for not started, red for a problem)</td><td>The star decoration</td></tr>
+<tr><td>skill-tree-circuits.png</td><td>A colour per branch, a bright cursor, a bar of key hints, a counter of what's done</td><td>Diamonds and diagonal lines: a cell is about twice as tall as it is wide, so they look rough in a terminal [T48]</td></tr>
+</table></div>
+<h3>3.3 How polished TUIs get their feel</h3>
+<p>Projects checked on 15 December 2026, picked from Rafet's list and the awesome-ratatui index [T33]. Star counts are from GitHub's search API the same day.</p>
+<div class="table-wrap"><table>
+<tr><th>Project</th><th>Colour and theme</th><th>Motion</th><th>Mouse, focus and layout</th><th>What IGris takes</th></tr>
+<tr><td><strong>lazygit</strong> (Go, 84k stars) [T27]</td><td>Theme as roles: the active border is green and bold, the inactive border is the terminal default. The selected-line colour is computed from the terminal's background, so it works on light and dark themes. Colours are names or hex. Borders: rounded by default, also single, double, bold or hidden. Icons only if you turn on Nerd Fonts.</td><td>One spinner, 4 frames every 180 ms. One big animation (when you discard everything), which can be turned off.</td><td>Mouse on by default; its docs say this makes text selection harder. Switches to a stacked layout by itself when the window is 84 columns or narrower and 46 rows or taller.</td><td>Focus shown by a bold accent border; roles, not raw colours; the 180 ms spinner; switching layout by size; icons opt-in.</td></tr>
+<tr><td><strong>btop</strong> (C++, 35.7k) [T28]</td><td>Full colour recommended; 256 colours by converting each colour to the 6×6×6 cube; a 16-colour mode that turns on by itself on a real text console. Rounded corners, dropped in that mode. Graphs in Braille, blocks or a 3-symbol set for weak fonts.</td><td>Data refreshes every 2,000 ms by default.</td><td>"Full mouse support: all buttons with a highlighted key are clickable", and a "game inspired menu system".</td><td>Three colour tiers chosen automatically; the highlighted key letter is also the click target; a game-like menu is the right spirit for the setup map.</td></tr>
+<tr><td><strong>bottom</strong> (Rust, 14.4k) [T29]</td><td>Custom colours in a config file.</td><td>Braille graphs by default, a dot marker as an option.</td><td>Enter enlarges a panel, Esc goes back; a basic mode drops the charts.</td><td>Enter to enlarge a log, Esc back.</td></tr>
+<tr><td><strong>Yazi</strong> (Rust, 44k) [T30]</td><td>One theme file grouped by screen part; separate theme picks for dark and light; colours as hex or 17 names including <code>reset</code> (the terminal's own). Styles: bold, italic, underline, reversed; "dim" isn't supported by every terminal.</td><td>—</td><td>—</td><td>A theme file by role, a dark and a light pick, <code>reset</code> to follow the terminal; don't rely on dim alone.</td></tr>
+<tr><td><strong>gitui</strong> (Rust, 22.7k) [T31]</td><td>A RON theme file where you override only the values you want. Named colours follow the terminal's theme; RGB "might not be supported in every terminal".</td><td>—</td><td>—</td><td>Partial overrides, so a user changes one colour without copying a whole theme.</td></tr>
+<tr><td><strong>oxker</strong> (Rust, ratatui, 2.1k) [T32]</td><td>Colour scheme and keymap in a config file.</td><td>None mentioned.</td><td>Click a panel to focus it, wheel scrolls, and a key turns mouse capture off so text can be selected.</td><td>A key to turn mouse capture off (section 12.2).</td></tr>
+<tr><td><strong>mochi.nvim</strong> (Neovim plugin with a Rust engine) [T24]</td><td>Layout like HTML and CSS (flexbox, grid).</td><td>Animations, spinners, progress bars, slides.</td><td>Mouse and keys; its demo includes an agent review screen.</td><td>The pipeline "tree, layout, paint, diff, patches"; Ratatui already draws only changed cells [T37]. Can't be used directly: it only runs inside Neovim.</td></tr>
+<tr><td><strong>Omarchy</strong> [T25]</td><td>Opens TUIs such as lazygit and btop in a styled floating terminal that follows the system theme.</td><td>—</td><td>A key opens each one.</td><td>An option to use the terminal's own 16 colours, so IGris matches a themed desktop (section 14).</td></tr>
+</table></div>
+<p><strong>What they have in common.</strong> None of them gets its polish from images or heavy animation. It comes from a small set of colour roles used the same way everywhere, one clear focus mark, consistent borders, keys shown next to what they do, quick response and no flicker, plus a plain fallback for weak terminals. The few animations they have are short, tied to an event, and can be turned off.</p>
+
+<h2 id="home">4. Home screen</h2>
+<h3>4.1 Empty (no tasks yet)</h3>
+<pre> IGris 0.x                                              Home  +
+ ─────────────────────────────────────────────────────────────
+
+
+
+                         ▗▄▄ IGris ▄▄▖
+                  hand a task to your agents
+
+
+
+ ▎ Describe a task…
+ ▎ Build · claude sonnet                          repo: ~/code/app
+ ─────────────────────────────────────────────────────────────
+ ↵ send · shift+tab mode · ctrl+p commands · ? keys    $0.00</pre>
+<h3>4.2 With tasks</h3>
+<pre> IGris 0.x            Home  fix-login !  add-csv ✓  +    1 needs you
+ ─────────────────────────────────────────────────────────────
+ Tasks
+ ! fix-login     Build   needs you · wants to run a command   2m  $0.31
+ ✓ add-csv       Build   ready to land · Verified             6m  $0.54
+ ○ docs-typos    Plan    queued
+
+ Needs you
+ ┌ fix-login wants to run a command ─────────────────────────────┐
+ │ npm install left-pad      in .igris/worktrees/fix-login       │
+ │ Allow once   Allow this command for this task   Deny   Log    │
+ └───────────────────────────────────────────────────────────────┘
+ ▎ Describe a task…
+ ▎ Build · claude sonnet                          repo: ~/code/app
+ ─────────────────────────────────────────────────────────────
+ ↵ send · ctrl+n go to card · ctrl+→ next tab · ? keys    $0.85</pre>
+<ul>
+<li><strong>Task list</strong>: one line per task: glyph, name, mode, state in words (with the overall word once checked), elapsed time, cost. Click or Enter opens its tab.</li>
+<li><strong>Needs you</strong>: approval cards, newest last, right above the input. <kbd>Ctrl+N</kbd> or a click moves focus to the first card; more cards show "and 2 more" and are reached with <kbd>↓</kbd> once a card has focus.</li>
+<li><strong>Wide screens</strong> (160 columns or more): the selected task's log shows to the right of the list.</li>
+</ul>
+
+<h2 id="tabs">5. Tabs and tasks</h2>
+<ul>
+<li>Tabs along the top: <strong>Home</strong>, then one per open task, then <strong>+</strong> (new task). Finished tasks close their tab when landed or dropped; they stay in the Home list as history.</li>
+<li>Tab label: short task name and one glyph: ● working, ! needs you, ✓ ready, ✗ failed. The tab that needs you also gets the attention colour.</li>
+<li>Keys: <kbd>Tab</kbd>/<kbd>Shift+Tab</kbd> are taken by the input's mode cycle, so tabs use <kbd>Ctrl+←</kbd>/<kbd>Ctrl+→</kbd> and <kbd>Alt+1…9</kbd>; mouse click works too.</li>
+<li>Inside a task tab: the live log fills the space, the task's cards sit above the input, and the input sends follow-up messages to that task's agent (Claude Code stream-json input, Codex <code>turn/start</code> and <code>turn/steer</code>, and <code>session/prompt</code> for ACP agents [T1][T2][T11]). Where an agent takes only one prompt at a time per session, as OpenCode does over ACP, the follow-up waits and the log says "queued" [T12].</li>
+</ul>
+
+<h2 id="input">6. The input box</h2>
+<p>The one place you type. Focused unless you moved focus to a card or a dialog is open; letters typed here never answer a card.</p>
+<ul>
+<li><strong>Multi-line</strong>: Enter sends, <kbd>Shift+Enter</kbd> or <kbd>Alt+Enter</kbd> adds a line (some terminals can't tell Shift+Enter apart, so both). Use the <code>ratatui-textarea</code> crate, a fork of <code>tui-textarea</code> that is maintained on its own [T6].</li>
+<li><strong>Mode chip</strong> under the text: Build, Plan, Ask, Review. IGris pre-selects a guess when you pause typing, from the decision provider chosen in setup (Jev, Laya or rules), with the rule guess shown if the provider is slow or unsure; once you change the chip, it stops guessing for that task. <kbd>Shift+Tab</kbd> cycles. Plan and Ask show "read-only" next to them.</li>
+<li><strong>Model chip</strong>: the builder agent, model and effort ("claude · sonnet · high"). A click, or <code>/model</code> in the command list, opens a small picker. The picker lists what the agent offers (for ACP agents, the model and other options from <code>session/set_config_option</code>); effort appears only for agents that have it: Codex takes it on each turn [T2], while ACP has no shared effort setting [T11]. Same idea as kitty-3 and kitty-5.</li>
+<li><strong>Repo</strong> on the right of that line, so you always know where the task will run. A click, or "Switch repo" in the <kbd>Ctrl+P</kbd> list, opens a small picker: recent repos first, then "Open folder…" and "New project…" (IGris-Conception section 6).</li>
+<li><strong><code>/</code> commands</strong> open a filtered list: <code>/setup</code>, <code>/doctor</code>, <code>/review &lt;branch&gt;</code>, <code>/keys</code>, <code>/quit</code>. <kbd>Ctrl+P</kbd> opens the same list.</li>
+<li><strong>History</strong>: <kbd>↑</kbd> on an empty box brings back earlier tasks.</li>
+<li><strong>Placeholder</strong> says what to do: "Describe a task…" on Home, "Message this task…" in a task tab.</li>
+</ul>
+
+<h2 id="cards">7. Approval cards</h2>
+<p>Cards are the most important thing on screen, because a waiting card is a stopped task.</p>
+<pre> ┌ ! fix-login · wants to run a command ─────────────────────────┐
+ │ npm install left-pad                                          │
+ │ in   ~/code/app/.igris/worktrees/fix-login                    │
+ │ runs inside isolation · network: registry.npmjs.org asked     │
+ │                                                               │
+ │ [a] Allow once  [t] Allow this command for this task          │
+ │ [d] Deny        [v] Log                     ↵ confirm · esc   │
+ └───────────────────────────────────────────────────────────────┘</pre>
+<ul>
+<li><strong>Answering takes two steps.</strong> Focus the card (<kbd>Ctrl+N</kbd> or a click), pick a button (arrow keys, or its letter, which only highlights it), then press <kbd>Enter</kbd>. Nothing is preselected, so Enter alone does nothing. <kbd>Esc</kbd> returns focus to the input. While the input has focus, letters always go into the input. (An earlier draft let <kbd>a</kbd>, <kbd>t</kbd>, <kbd>d</kbd> answer the first card while the input was focused; one stray key could allow a command.)</li>
+<li><strong>Exact action and scope.</strong> The body shows the exact command or file paths, the folder, and what the answer covers: "this command, in this folder, for this task only". Long commands wrap; nothing is cut silently. OWASP's agent guide says to bind each approval to the exact action [T15].</li>
+<li><strong>Isolation line.</strong> Says whether the action runs inside isolation or on the host, and names any new network host it needs.</li>
+<li><strong>Same three answers for every agent</strong>; IGris maps them to the agent's own options (ACP allow once and reject once; Codex accept, decline and cancel; "for this task" is remembered by IGris, which never sends ACP "allow always" or Codex <code>acceptForSession</code>) [T11][T2].</li>
+<li><strong>Kind of request</strong> in the title, from the tool call kind the agent sends (run a command, edit files, delete, fetch), and the diff when the agent includes one [T11][T12].</li>
+<li><strong>Criteria card</strong> before start, only for unclear, large or higher-risk tasks: the drafted criteria, with Start, Edit, Cancel.</li>
+<li><strong>Land card</strong> at the end: "Land fix-login? Verified · 3 files · 1 flag" with Land, Ask for changes, Drop, View diff. When a required check failed, Land is replaced by "Land anyway (recorded)". When a light-tier task ended Failed after its fix round, the card adds "Retry with the strong tier".</li>
+<li><strong>Uncommitted changes card</strong> before start, only when the repo has them: "~/code/app has 3 uncommitted changes" with "Start from the last commit" and "Include my changes". IGris never stashes or resets your checkout.</li>
+<li>Answered cards collapse into one log line ("✓ allowed npm install, this task only, 14:02").</li>
+<li>When a card arrives in a task you're not viewing, the tab and the status line show it, and the terminal bell rings once if the user turned that on. A card never times out into a yes.</li>
+</ul>
+
+<h2 id="log">8. The live log</h2>
+<p>What a task tab shows while the agent works. Built from the adapter's events, not from scraped screens [T1][T2][T11].</p>
+<pre> Criteria                                             e edit
+   1 Login with a valid token goes to /home
+   2 An expired token shows the sign-in page, no loop
+   3 Existing auth tests still pass
+ ── baseline ── npm test  ✗ 1 failed (auth.spec.ts)   base a1b2c3d
+ ▎ you · Fix the login redirect loop
+ ▎ claude · I'll look at the auth middleware first.
+   · read src/auth/middleware.ts
+   · edit src/auth/middleware.ts  +12 −4
+   · run  npm test -- auth         ✓ 14 passed (builder's run)
+ ▎ claude · The loop came from …
+   + 1 thought   (enter to open)
+ ── final check ── npm test  ✓ passed  38 s   commit 9f8e7d6
+ ── review ── codex (read-only): criteria 1–3 shown, no problems
+ Build · claude sonnet · 2m 10s · $0.31</pre>
+<ul>
+<li><strong>Criteria</strong> stay at the top of the tab, folded to one line once the task runs; <kbd>e</kbd> edits them while the tab has focus outside the input.</li>
+<li><strong>Blocks</strong> with a thin left bar: your messages, agent messages, IGris steps (baseline, final check, review). Bar colour tells who; the name in words tells it too.</li>
+<li><strong>The builder's own check runs are labelled as such.</strong> Only IGris's final check counts in the report.</li>
+<li><strong>Tool use</strong> as one dim line each: verb, target, result. Edits show +/− counts. Enter on a line opens the full output or diff.</li>
+<li><strong>Thinking</strong> folded as "+ 1 thought", as OpenCode does (kitty-2).</li>
+<li><strong>Streaming</strong>: text appears as it arrives (Claude <code>--include-partial-messages</code>, Codex <code>item/agentMessage/delta</code>, ACP message chunks) [T1][T2][T11]; the view sticks to the bottom unless you scrolled up, then shows "↓ new lines".</li>
+<li><strong>Clean text.</strong> Terminal control sequences in agent text and command output are removed or shown as visible escapes before drawing, as ACP's security page asks of clients that print agent text [T14]. Agent text can't move the cursor, change colours outside its block, set the window title or write to the clipboard.</li>
+<li><strong>Meta line</strong> after each turn: mode, model, time, cost.</li>
+<li><strong>Scroll</strong>: mouse wheel, <kbd>PgUp</kbd>/<kbd>PgDn</kbd>, <kbd>Home</kbd>/<kbd>End</kbd>.</li>
+</ul>
+
+<h2 id="report">9. The report</h2>
+<p>When a task ends, its tab shows the report at the top of the log and the land card above the input.</p>
+<pre> ✓ fix-login · Verified · ready to land
+   Fixed the redirect loop; expired tokens now go to sign-in.
+   Checks     npm test         passed        (failed before too: no)
+              npm run lint     passed
+   Criteria   1 shown · npm test auth.spec.ts:12
+              2 shown · npm test auth.spec.ts:30
+              3 shown · npm test (14 passed)
+   Flags      changed a test file: auth.spec.ts
+   Review     codex · read-only · no problems
+   Commits    base a1b2c3d → 9f8e7d6 on igris/fix-login
+   Cost       $0.31 · 2m 10s</pre>
+<ul>
+<li><strong>Outcome first</strong>: task name, the overall word, and what you can do next, then a one-line plain summary.</li>
+<li><strong>Check states</strong>: passed, failed, failed before too, couldn't run, not available. <strong>Criterion states</strong>: shown (with evidence), not shown, unchecked, can't be met as written.</li>
+<li><strong>The overall word</strong> follows the fixed rule in IGris-Conception section 8.10. It always has a word and a glyph: ✓ Verified, ◐ Partly verified, ○ Unverified, ✗ Failed.</li>
+<li><strong>Flags</strong> name each changed test, test config, script, CI file, lockfile or baseline; Enter opens that file's diff.</li>
+<li>A failed task says which step failed and why in one sentence ("Final check failed: 2 tests in auth.spec.ts that passed at baseline"), never just "did not pass".</li>
+</ul>
+
+<h2 id="status">10. Status line and key hints</h2>
+<ul>
+<li><strong>Header</strong> (one line): name and version on the left, tabs, "N needs you" on the right.</li>
+<li><strong>Status</strong> (under the input): mode · model · effort on the left, repo and isolation ("isolated" or a warning "host, no isolation"), then cost today on the right. Same place as Pi's "$0.000 (sub)" (kitty-4).</li>
+<li><strong>Cost is shown as the agent reports it.</strong> Claude Code's figure is its own estimate, so it shows as "≈$0.31" [T1]; a plan login shows "(sub)", as Pi does; an agent that reports nothing shows "–". IGris never invents a price.</li>
+<li><strong>Hint line</strong> (last line): three or four hints for the current screen, joined by " · ", ending with "? keys". When a card has focus, the hints show its keys.</li>
+<li><kbd>?</kbd> opens the full key list as an overlay, grouped by screen.</li>
+<li>Budget: these three lines are all the chrome. No side bars, no second header.</li>
+</ul>
+
+<h2 id="setup">11. Setup screens</h2>
+<p>Each step screen has the same look as the rest of the app: one step per screen, a step counter at the top ("Setup 3 of 7 · Builder"), the main choice in the middle, actions at the bottom with keys, and the input box hidden until Home. The seven steps are scan, isolation, builder, reviewer, decision provider, checks and the sample run (IGris-Conception section 10).</p>
+<h3>11.1 How setup opens</h3>
+<ul>
+<li><strong>First run:</strong> when IGris starts with no saved settings, it opens the setup map by itself.</li>
+<li><strong>Later:</strong> <code>igris setup</code> opens the same map; <code>igris setup &lt;step&gt;</code> (for example <code>igris setup builder</code>) opens one step; <code>/setup</code> does the same from inside the TUI. Running it again keeps everything already set and changes only what you touch, the shape OpenClaw's onboarding uses [T49].</li>
+<li><strong>After setup:</strong> IGris opens on Home with your tasks. The map is setup's home, not the app's.</li>
+<li>If something breaks later (an agent signed out, a check stopped running), the status line says so in a word, and the map shows that node with "!".</li>
+</ul>
+<h3>11.2 The setup map</h3>
+<p>A skill-tree map of the seven steps, drawn with box-drawing characters. Scan and isolation come first; builder, reviewer and checks can be done in any order; the decision provider is optional; the sample run unlocks once the builder and checks are ready. Mockup at 80 columns:</p>
+<pre> IGris setup · 3 of 7 ready                       ←→↑↓ move · ↵ open · q quit
+ ─────────────────────────────────────────────────────────────────────────────
+                           ┌────────────┐
+                           │ ✓ Scan     │
+                           └──────┬─────┘
+                                  │
+                           ┌──────┴─────┐
+                           │ ✓ Isolation│
+                           └──────┬─────┘
+                                  │
+                ┌─────────────────┼─────────────────┐
+                │                 │                 │
+         ┌──────┴─────┐    ┏━━━━━━┷━━━━━┓    ┌──────┴─────┐
+         │ ✓ Builder  │    ┃ ◐ Reviewer ┃    │ ! Checks   │
+         └──────┬─────┘    ┗━━━━━━┯━━━━━┛    └──────┬─────┘
+                │                 │                 │
+                └────────┬────────┘                 │
+                         │                          │
+                  ┌──────┴─────┐                    │
+                  │ ? Decisions│ optional           │
+                  └──────┬─────┘                    │
+                         │                          │
+                         └────────────┬─────────────┘
+                                      │
+                               ┌┄┄┄┄┄┄┴┄┄┄┄┄┐
+                               ┆ · Try it   ┆ locked
+                               └┄┄┄┄┄┄┄┄┄┄┄┄┘
+
+ ─────────────────────────────────────────────────────────────────────────────
+ ▸ Reviewer · in progress
+   Codex is installed but not signed in.             ↵ open step · c sign in
+ ✓ ready  ◐ in progress  ! needs attention  ? not set up yet  ┄ locked</pre>
+<ul>
+<li><strong>Nodes</strong> are square boxes 14 cells wide, joined by right-angle lines (from the green and Astrologian images, 3.2). The selected node has a heavy border in the accent colour, like the orange corner marks in the green image.</li>
+<li><strong>States</strong>, each with a glyph, a word in the panel and a colour, never colour alone: <strong>?</strong> not set up yet (grey) · <strong>◐</strong> in progress (accent) · <strong>✓</strong> ready (green) · <strong>!</strong> needs attention (plume red) · <strong>optional</strong> written beside the node · <strong>locked</strong> with a dotted border and dim text.</li>
+<li><strong>Branch colour</strong>, from the Circuits image: in full colour, the lines leading to a ready node take the green of that node; lines to locked nodes stay dim. Nothing else is coloured.</li>
+<li><strong>Panel</strong> under the map: the selected node's name and state, one sentence on what's needed, and its keys, like the key bar in the Circuits image.</li>
+<li><strong>Moving:</strong> arrow keys follow the lines; <kbd>Enter</kbd> or a click opens the step's screen (11.4 to 11.10); <kbd>Esc</kbd> in a step returns to the map; <kbd>n</kbd> jumps to the next step that isn't ready.</li>
+<li><strong>Motion:</strong> when a step becomes ready, its box fades to green and the line to the next step sweeps in (section 15). Nothing moves otherwise.</li>
+<li><strong>Drawing:</strong> a small custom widget that writes box characters into the Ratatui buffer. No graph crate is needed for seven fixed nodes.</li>
+</ul>
+<h3>11.3 Small windows and plain mode</h3>
+<p>The map needs about 80 columns by 30 rows. Below that, in plain mode, or when you press <kbd>m</kbd>, the same information shows as a list with the same glyphs and keys:</p>
+<pre> Setup · 3 of 7 ready                     (window too small for the map)
+   ✓ 1 Scan          3 repos found
+   ✓ 2 Isolation     sandbox on
+   ✓ 3 Builder       Claude Code
+ › ◐ 4 Reviewer      Codex · sign-in needed
+   ? 5 Decisions     optional · rules until you pick one
+   ! 6 Checks        npm test failed once · r retry
+   · 7 Try it        locked until the builder and checks are ready
+
+ ↑↓ move · ↵ open · m map (when it fits) · q quit</pre>
+<p>The step screens below open from the map.</p>
+<h3>11.4 Isolation</h3>
+<pre> Setup 2 of 7 · Isolation
+ Agents and checks run in a sandbox, away from the rest of your machine.
+
+ ✓ sandbox runtime     found
+ ✗ bubblewrap          missing     sudo apt install bubblewrap
+ ✓ socat, ripgrep      found
+
+ This list updates by itself.
+ ↵ continue · s skip (not recommended) · esc back</pre>
+<ul>
+<li>Shows only what this machine needs: nothing extra on macOS; <code>bubblewrap</code>, <code>socat</code> and <code>ripgrep</code> on Linux and WSL2; WSL2 or a container on native Windows [T16].</li>
+<li>The sandbox runtime installs with npm, so this is the step that checks for Node.js [T16].</li>
+<li>Ends with a short test that a write outside the task folder is blocked. Skipping is allowed and leaves "host, no isolation" on the status line.</li>
+</ul>
+<h3>11.5 Agent list (builder and reviewer steps)</h3>
+<pre> Setup 3 of 7 · Builder
+ Pick the agent that will write the code.
+
+ › Claude Code     ✓ signed in · Claude subscription    claude 2.1.x
+   Codex           ◐ starts · not signed in             [c] sign in
+   Antigravity CLI ✓ signed in · Google account         agy 1.x
+   OpenCode        ○ not found                          [i] install
+   More agents (ACP, experimental)                      [m] show
+   Other ACP agent: program and arguments               [o] add
+
+ This list updates by itself.
+ ↵ use · i install · c sign in · esc back</pre>
+<ul>
+<li>States with glyph and words: ○ not found, ◐ found, ◐ starts, ✓ signed in, ★ passed sample, ✗ problem. The list refreshes itself after every action and every few seconds.</li>
+<li><strong>Who pays</strong> is on the row once signed in: "Claude subscription" or "Anthropic API key"; "ChatGPT plan" or "OpenAI API key, billed at API rates"; "Google account" or "Gemini API key" for Antigravity CLI [T2b][T4][T21].</li>
+<li><strong>Install</strong> runs in the background: the row shows "installing… (last output line)", and you can pick another row meanwhile. The exact installer command is shown before it runs. Codex installs with its own installer, so its row needs no Node.js [T18].</li>
+<li>The reviewer step shows the same list with "read-only" next to each agent, and offers "same agent, fresh session" when only one agent is set up.</li>
+<li><strong>Tested agents</strong> are the four on the main list. <strong>More agents</strong> opens the agents from the ACP list that IGris hasn't tested yet, each marked "experimental, untested", with launch command and docs link. IGris doesn't install these. Pi is listed only when isolation is on, because it has no permission prompts by design [T20][T3].</li>
+<li><strong>Other ACP agent</strong> asks for a name, the program and its arguments as separate fields (never one shell line), runs the ACP handshake once, and shows what the agent reports about itself, marked as self-reported [T14].</li>
+</ul>
+<h3>11.6 Sign in</h3>
+<pre> Sign in to Codex
+ › Sign in with ChatGPT       recommended · uses your ChatGPT plan
+   Sign in with a code        for SSH or containers · must be turned on
+   Paste an API key           billed at API rates
+
+ Open this link and enter the code:
+ https://…/device      code  ABCD-1234      [y] copy link  [k] copy code
+ Waiting for sign-in…</pre>
+<ul>
+<li>Only the methods the agent supports, recommended first. The login runs inside IGris as a child process; its link and code are shown here with copy actions, so no second terminal opens [T2b][T4].</li>
+<li><strong>Claude Code</strong> shows "Sign in with your Claude account" (Claude Code's own login, completed through Anthropic's own flow) and "Paste an API key". There is no token option: IGris never stores a Claude subscription token [T13].</li>
+<li><strong>Codex</strong>: in a container or over SSH the device-code method is pre-selected, since it doesn't open a browser on that machine. It is a beta that must first be turned on in ChatGPT's security settings or by a workspace admin [T18]. If it is off, the screen says so in one line and offers the two other ways: an SSH port forward (<code>ssh -L 1455:localhost:1455</code>) or copying a login made on another machine, with a warning that the copied <code>auth.json</code> is as sensitive as a password [T18].</li>
+<li><strong>Other ACP agents</strong> show the sign-in methods the agent lists, or its own login command [T11].</li>
+</ul>
+<h3>11.7 API key box</h3>
+<pre> Paste your Anthropic API key   (API keys only, not subscription tokens)
+ ▎ ••••••••••••••••••••••••••••a1b2
+ Stored in your system keychain. Never written to logs or history.
+ ↵ save · ctrl+u clear · esc cancel</pre>
+<ul>
+<li>Masked as you paste; shows only the last four characters after saving.</li>
+<li>Bracketed paste is on, so a pasted key is never read as key presses.</li>
+<li>"Remove key" is on the agent's row once a key is saved.</li>
+</ul>
+<h3>11.8 Decision provider</h3>
+<pre> Setup 5 of 7 · Decisions
+ IGris guesses each task's mode, difficulty and risk. You always see the
+ guess and can change it; it never allows anything on its own.
+
+ › Jev        recommended · sends each task's text to TypeSafe (US)
+   Laya       runs on this machine · nothing leaves it
+   Rules only no model · simple word rules
+
+ ↵ use · d details · esc back</pre>
+<ul>
+<li>Each row says in one line what happens to your task text. <kbd>d</kbd> opens the details: for Jev, that input is not used for training and is kept "as long as reasonably necessary" [T22]; for Laya, that it downloads the model and runs it on localhost with a key [T23].</li>
+<li>Jev asks for a TypeSafe API key in the masked key box (11.7). Laya shows its download as a progress line, like an agent install.</li>
+<li>Nothing is sent until you pick Jev. Skipping the step means rules only.</li>
+</ul>
+<h3>11.9 Checks</h3>
+<pre> Setup 6 of 7 · Checks
+ IGris will run these itself after every build in ~/code/app:
+
+   required  cargo test               in ./        from Cargo.toml
+   required  cargo fmt --check        in ./        from CI
+   optional  cargo clippy             in ./        from CI
+
+ ↵ accept · e edit · r required on/off · s skip checks</pre>
+<p>Each check shows its exact command, folder, where it was found, and whether it is required. Skipping checks is allowed; those tasks can't be reported as Verified.</p>
+<h3>11.10 Sample run</h3>
+<p>Opens a real task tab named "sample", so the user sees criteria, the baseline, the live log, an approval card, the final check, the review and the report. Failure text names the step and the fix. After landing, "Go to Home" is the only action.</p>
+<h3>11.11 Phone</h3>
+<p>Not part of setup. In version 1 you reach IGris from another device over SSH: run <code>igris</code> there and the TUI attaches to the core that keeps running, and copy works through OSC 52 (section 12) [T19]. After version 1, <code>/phone</code> opens the bot-token box and the pairing code (IGris-Conception section 14).</p>
+
+<h2 id="keys">12. Keyboard, focus, mouse and copy</h2>
+<h3>12.1 Keys</h3>
+<div class="table-wrap"><table>
+<tr><th>Key</th><th>Does</th></tr>
+<tr><td><kbd>Enter</kbd></td><td>Send / choose</td></tr>
+<tr><td><kbd>Shift+Enter</kbd>, <kbd>Alt+Enter</kbd></td><td>New line in the input</td></tr>
+<tr><td><kbd>Shift+Tab</kbd></td><td>Cycle mode</td></tr>
+<tr><td><kbd>Ctrl+←/→</kbd>, <kbd>Alt+1…9</kbd></td><td>Switch tabs</td></tr>
+<tr><td><kbd>Ctrl+P</kbd> or <kbd>/</kbd></td><td>Commands</td></tr>
+<tr><td><kbd>Ctrl+N</kbd></td><td>Move focus to the first card that needs you</td></tr>
+<tr><td><kbd>←/→</kbd> or <kbd>a</kbd> <kbd>t</kbd> <kbd>d</kbd> (card focused)</td><td>Pick Allow once / Allow this command for this task / Deny; <kbd>Enter</kbd> confirms, <kbd>Esc</kbd> goes back to the input</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Close overlay; in a task tab, interrupt the agent after a second press</td></tr>
+<tr><td><kbd>Ctrl+C</kbd></td><td>Copy if something is selected; else clear the input; twice on an empty input to quit (asks if tasks are running)</td></tr>
+<tr><td><kbd>?</kbd></td><td>All keys</td></tr>
+<tr><td><kbd>F2</kbd> or <code>/mouse</code></td><td>Turn mouse capture off or on, so the terminal's own text selection works, as oxker does [T32]</td></tr>
+</table></div>
+<p>Ctrl+C never kills a running task or the core. That was a problem in the first build (it took down the Herdr server).</p>
+<h3>12.2 Mouse and copy</h3>
+<p><strong>The problem.</strong> When a TUI turns on mouse capture (needed for clicks and wheel scroll), the terminal stops doing its own text selection. Users report this as "can't select text" across many TUIs, and Claude Code itself had a regression where mouse selection broke [T7][T8]. The first IGris build had exactly this: no mouse selection, no working copy [T9].</p>
+<p><strong>The fix, in three parts.</strong></p>
+<ol>
+<li><strong>Explicit copy actions</strong> where people need them: <kbd>y</kbd> on a log line, a code block, a link, a login code, a command on a card copies it, and a small "Copied" toast confirms.</li>
+<li><strong>Clipboard through OSC 52</strong>, the terminal escape that sets the clipboard, so copy works over SSH too. Where the terminal blocks OSC 52, fall back to the system clipboard tool, and if neither works, show the text in a box with the terminal's select hint (below).</li>
+<li><strong>Modifier + drag</strong> keeps native selection while mouse capture is on: most terminals skip mouse reporting while a modifier is held, usually Shift, often configurable; macOS Terminal on a laptop uses <kbd>fn</kbd> instead [T8]. IGris shows the right key for the detected terminal once in the <kbd>?</kbd> overlay.</li>
+<li><strong>Redraws</strong> can clear a native selection, so the log redraws only the lines that changed and pauses auto-scroll while a selection is being made [T7].</li>
+</ol>
+<p>Also: an in-app selection (drag in the log to highlight lines, then Ctrl+C) is a good later addition; several Rust TUIs implement it [T8], but it is more work than the three steps above.</p>
+
+<h3>12.3 Focus</h3>
+<ul>
+<li><strong>One focus at a time</strong>, and it always shows: the focused part has the accent colour on its left bar or a heavy border; everything else uses the plain border. With colours off, the focused part gets a "›" marker and bold text.</li>
+<li><strong>Order:</strong> the input has focus by default. <kbd>Ctrl+N</kbd> goes to the first card; <kbd>↑</kbd>/<kbd>↓</kbd> move between cards; <kbd>Esc</kbd> always returns to the input. In a task tab, <kbd>Ctrl+L</kbd> moves focus to the log to scroll or copy, and <kbd>Esc</kbd> returns.</li>
+<li><strong>Overlays</strong> (command list, pickers, <kbd>?</kbd>) take focus while open and give it back to where it was when closed.</li>
+<li><strong>Nothing steals focus.</strong> A new card or a finished task never moves focus away from what you're typing; it shows in the tab, the "needs you" count and the status line.</li>
+<li><strong>Safe approvals</strong> follow from this (section 7): a card answers only when it has focus, a button is picked and Enter is pressed.</li>
+</ul>
+<h3>12.4 Terminal key features</h3>
+<ul>
+<li><strong>Bracketed paste</strong> is on, so pasted text, keys included, arrives as one paste, never as key presses.</li>
+<li><strong>Enhanced keys.</strong> crossterm can ask the terminal for its enhanced keyboard mode (<code>PushKeyboardEnhancementFlags</code>) [T41]. Where the terminal supports the Kitty keyboard protocol, IGris can tell <kbd>Shift+Enter</kbd> from <kbd>Enter</kbd> and <kbd>Esc</kbd> from <kbd>Ctrl+[</kbd>; Windows Terminal added it in Preview 1.25 [T44]. Where it doesn't, <kbd>Alt+Enter</kbd> still adds a line (section 6).</li>
+<li><strong>Mouse</strong> events are off until the program turns them on [T41]; IGris turns them on at start and off on exit (section 16).</li>
+</ul>
+<h2 id="sizes">13. Layout and sizes</h2>
+<p>Three sizes to design and test for. Layout uses Ratatui's constraint layout; the screen is laid out again on every resize event [T41].</p>
+<div class="table-wrap"><table>
+<tr><th>Size</th><th>Home</th><th>Task tab</th><th>Setup</th></tr>
+<tr><td><strong>80×24</strong> (minimum)</td><td>Task list up to about 6 rows; one card shown, then "and 2 more"; hint line trimmed from the end but keeps "? keys"; small logo only</td><td>Criteria folded to one line; log; one card</td><td>List view (11.3)</td></tr>
+<tr><td><strong>120×40</strong></td><td>Full task list; two cards fully shown; full hint line; large logo on the empty Home (30 rows or more)</td><td>Criteria open; log; cards</td><td>Map (11.2)</td></tr>
+<tr><td><strong>160×50</strong> and wider</td><td>Task list on the left (about 56 columns), the selected task's log on the right</td><td>Log on the left, the report or a diff on the right</td><td>Map on the left, the selected step's screen on the right</td></tr>
+</table></div>
+<p>Home at 160 columns (narrowed to fit this page; the real list is 56 columns and the log takes the rest):</p>
+<pre> IGris 0.x   Home  fix-login !  add-csv ✓  +                                 1 needs you
+ ────────────────────────────────────────────────────────────────────────────────────────
+ Tasks                                 │ fix-login · Build · claude sonnet · 2m 10s
+ ! fix-login   needs you      2m $0.31 │ Criteria (3)                             e edit
+ ✓ add-csv     ready·Verified 6m $0.54 │ ▎ you · Fix the login redirect loop
+ ○ docs-typos  queued                  │ ▎ claude · I&#x27;ll look at the auth middleware.
+                                       │   · edit src/auth/middleware.ts  +12 −4
+                                       │   · run  npm test -- auth   ✓ 14 passed
+ Needs you
+ ┌ ! fix-login · wants to run a command ───────────────────────────────────────────────┐
+ │ npm install left-pad      in .igris/worktrees/fix-login                            │
+ │ [a] Allow once  [t] Allow this command for this task  [d] Deny  [v] Log            │
+ └────────────────────────────────────────────────────────────────────────────────────┘
+ ▎ Describe a task…
+ ▎ Build · claude sonnet                                              repo: ~/code/app
+ ────────────────────────────────────────────────────────────────────────────────────────
+ ↵ send · ctrl+n go to card · ctrl+→ next tab · ? keys                    isolated $0.85</pre>
+<ul>
+<li><strong>Below 80×24</strong>, one line: "IGris needs 80×24. Now 72×20."</li>
+<li><strong>Chrome</strong> is three lines at every size: header, status line, hint line (section 10).</li>
+<li><strong>Cards</strong> never get narrower than 60 columns; on narrow screens they take the full width.</li>
+<li><strong>Enlarge</strong>: <kbd>Enter</kbd> on a log block or the report opens it full screen, <kbd>Esc</kbd> goes back, as in bottom [T29].</li>
+<li><strong>Phone over SSH</strong>: 80×24 in landscape is the target; portrait is untested (section 22).</li>
+</ul>
+<h2 id="look">14. Theme, colour and glyphs</h2>
+<h3>14.1 Roles</h3>
+<p>Every colour on screen comes from one of ten roles; widgets never name a colour directly. This is how lazygit, Yazi and gitui keep a theme consistent and overridable [T27][T30][T31].</p>
+<div class="table-wrap"><table>
+<tr><th>Role</th><th>Used for</th></tr>
+<tr><td>bg</td><td>Main background</td></tr>
+<tr><td>surface</td><td>Input box, cards, overlays</td></tr>
+<tr><td>border</td><td>Unfocused borders and rules (decoration only)</td></tr>
+<tr><td>text</td><td>Normal text</td></tr>
+<tr><td>dim</td><td>Tool lines, hints, meta lines, locked nodes</td></tr>
+<tr><td>accent</td><td>Focus, the input bar, the selected node, your own messages</td></tr>
+<tr><td>attention</td><td>Needs you: cards, "!" tabs, "!" nodes</td></tr>
+<tr><td>ok</td><td>Ready, passed, Verified</td></tr>
+<tr><td>fail</td><td>Failed, denied, problem</td></tr>
+<tr><td>info</td><td>Links and the reviewer's messages</td></tr>
+</table></div>
+<h3>14.2 The default palette: Igris</h3>
+<p><strong>A preferred default, not a fixed rule.</strong> This palette is where IGris starts. It can change if a better fit turns up, and themes stay swappable (14.4); no part of the design depends on these exact values, only on the roles in 14.1.</p>
+<p><strong>Where it comes from.</strong> IGris is named after Igris, the Blood-Red Commander in Solo Leveling, one of the first shadows Sung Jin-woo raises [T51]. In his shadow form he is jet-black, with a long red plume and a purple glow [T52][T50]. The values below are sampled from Rafet's reference image, <code>tui-inspiration/igris-reference.png</code> [T53]: a black helmet (#0E0E0E), glowing violet eyes (core #D4BCF8, dark halo #382864), pale lavender armour (#E6D9FE, shaded #B7A9C9) and a plume in deep red (#A00201, darkest #710505) with a brighter edge (#EB4342). The palette calms them for a tool you look at all day:</p>
+<ul>
+<li><strong>Black helmet</strong> becomes the near-black base, with surfaces only one step lighter, so most of the screen stays dark and low in contrast.</li>
+<li><strong>Violet eye glow</strong> is used for focus and selection: the accent colour, and a dark violet from the eye's halo behind selected lines.</li>
+<li><strong>Lavender armour</strong> is used for secondary text and highlights, never for large areas.</li>
+<li><strong>Red plume</strong> is used only for approvals and errors: the bright edge for their text and borders, the deep red only as the narrow title strip of an approval card.</li>
+</ul>
+<div class="table-wrap"><table>
+<tr><th>Role</th><th>Full colour</th><th>From the image</th><th>Contrast on bg / surface</th><th>256</th><th>16 colours</th></tr>
+<tr><td>bg</td><td>#0F0E13</td><td>helmet black, a touch of violet</td><td>—</td><td>233</td><td>terminal default</td></tr>
+<tr><td>surface</td><td>#18161F</td><td>one step lighter</td><td>—</td><td>234</td><td>terminal default, with a border</td></tr>
+<tr><td>border</td><td>#2A2536</td><td>eye halo, darkened</td><td>decoration only</td><td>235</td><td>dark grey (bright black)</td></tr>
+<tr><td>text</td><td>#DCD6E6</td><td>armour lavender, toned down</td><td>13.6:1 / 12.6:1</td><td>253</td><td>terminal default</td></tr>
+<tr><td>dim (secondary text)</td><td>#9C93AE</td><td>armour shade</td><td>6.6:1 / 6.1:1</td><td>246</td><td>dark grey (bright black)</td></tr>
+<tr><td>accent (focus, selection)</td><td>#B8A2F0</td><td>eye glow</td><td>8.7:1 / 8.1:1</td><td>147</td><td>magenta</td></tr>
+<tr><td>info (highlights, links)</td><td>#D4C6F4</td><td>eye core and armour light</td><td>12.1:1 / 11.2:1</td><td>189</td><td>blue</td></tr>
+<tr><td>attention (approvals)</td><td>#E8504C</td><td>plume edge</td><td>5.2:1 / 4.8:1</td><td>167</td><td>bright red</td></tr>
+<tr><td>fail (errors)</td><td>#F0706A</td><td>plume edge, lightened</td><td>6.6:1 / 6.2:1</td><td>203</td><td>red</td></tr>
+<tr><td>ok</td><td>#86B894</td><td>not in the image; a muted green</td><td>8.5:1 / 7.9:1</td><td>108</td><td>green</td></tr>
+</table></div>
+<p class="small"><strong>Two extra shades, not roles of their own.</strong> Selected lines sit on #2F2450, from the eye halo (256: 236; reversed text in 16 colours); text, dim and accent stay above 4.5:1 on it. An approval card's title strip is deep plume red #A00201 with text-coloured words on it, 5.9:1 (256: 124; in 16 colours the strip becomes the attention colour).</p>
+<p class="small">Contrast is computed with the WCAG formula; every text role is at least 4.5:1 on both bg and surface. The 256 column is the nearest xterm colour. Borders stay below 3:1 on purpose because they are decoration; focus is always shown with the accent colour, which is well above it. Attention and fail are close in colour, so they are told apart by glyph and word ("!" needs you, "✗" failed), as every state is.</p>
+<p class="small"><strong>Earlier options, kept for reference:</strong> violet on black (#141419 background, #A78BFA accent, from the first TUI guide) and warm grey with sand (#282828 background, #E8C898 accent). The sand look was sampled from the game-vibes recording and comes from Omarchy's wallpaper theme, not IGris's identity. Either can be written as a theme file (14.4).</p>
+<h3>14.3 Choosing the colour tier</h3>
+<p>These keep the first TUI guide's rules (full colour when the terminal says so, fallbacks, <code>NO_COLOR</code>, ASCII mode) [T10], now with exact steps.</p>
+<ol>
+<li><strong>No colour</strong> when <code>NO_COLOR</code> is set and not empty [T46], or with <code>--plain</code>. Focus is shown with bold and "›", selection with reversed text. Dim text becomes normal text, because "dim" isn't supported everywhere [T30].</li>
+<li><strong>Full colour</strong> when <code>COLORTERM</code> is <code>truecolor</code> or <code>24bit</code> [T45].</li>
+<li><strong>256 colours</strong> when <code>TERM</code> ends in <code>256color</code>; each role uses its 256 value above, as btop converts its colours [T28].</li>
+<li><strong>16 colours</strong> otherwise, and on a real text console, like btop's TTY mode [T28]. Rounded corners become square there.</li>
+<li><strong>Override</strong> with <code>color = "truecolor" | "256" | "16" | "none"</code> in the config. This matters over SSH, because <code>COLORTERM</code> isn't passed through SSH by default [T45], so a full-colour terminal can look like 256 colours to IGris.</li>
+</ol>
+<h3>14.4 Theme file and the terminal's own theme</h3>
+<ul>
+<li><code>~/.config/igris/theme.toml</code> overrides any role; values you leave out keep the default, as gitui's partial overrides do [T31]. Colours as hex or one of the 16 names; <code>reset</code> means the terminal's own colour [T30].</li>
+<li><code>theme = "igris"</code> (the default), <code>"terminal"</code>, or the name of a theme file in <code>~/.config/igris/themes/</code>. <strong>terminal</strong> uses the 16-colour column even in full-colour terminals and leaves the background to the terminal, so IGris follows a themed desktop the way Omarchy's TUIs do [T25].</li>
+</ul>
+<h3>14.5 Glyphs and borders</h3>
+<ul>
+<li>States: ● working · ! needs you · ✓ done or ready · ✗ failed · ○ waiting or not installed · ◐ partly ready or in progress · ? not set up yet. Always with a word next to them.</li>
+<li>Borders: rounded (╭╮╰╯) for cards and overlays in full and 256 colours, square in 16 colours and on consoles; heavy (┏━┓) only for the focused setup node; dotted (┄┆) only for locked nodes.</li>
+<li>No emoji and no Nerd Font icons by default: emoji widths differ between terminals [T47], and lazygit keeps icons opt-in for the same kind of reason [T27]. <code>icons = "nerd"</code> can turn icons on later.</li>
+<li>ASCII fallback (<code>--ascii</code>): <code>+ - |</code> for borders, <code>* ! v x o ~ ?</code> for states.</li>
+</ul>
+<h3>14.6 Plain-text mode</h3>
+<p><strong>Plain-text mode</strong> (<code>igris --plain</code> or <code>/plain</code>) for screen readers and logs: no box drawing, no spinner, no redraws of earlier lines; one line per event, each starting with a word ("card:", "check:", "report:"), and cards answered by typing the button name and pressing Enter.</p>
+<h2 id="motion">15. Motion</h2>
+<p>Motion is there to show that something changed, never to decorate. The Textual team's advice is "please use animation sparingly" [T48]; the reference projects animate only a spinner and one rare event [T27].</p>
+<h3>15.1 What moves</h3>
+<div class="table-wrap"><table>
+<tr><th>Event</th><th>Effect (tachyonfx)</th><th>Length</th></tr>
+<tr><td>A setup node becomes ready</td><td>Fade from accent to ok colour on that box</td><td>300 ms, ease-out</td></tr>
+<tr><td>A setup step unlocks the next one</td><td>Sweep in along the connecting line</td><td>300 ms</td></tr>
+<tr><td>An approval card arrives</td><td>Fade in of its border from bg to attention, once</td><td>200 ms</td></tr>
+<tr><td>A task's report arrives</td><td>Fade in of the overall word line</td><td>300 ms</td></tr>
+<tr><td>"Copied" toast</td><td>Fade in, stays, fades out</td><td>150 ms in, 1.5 s shown, 200 ms out</td></tr>
+<tr><td>A task is working</td><td>Spinner (throbber), 4 frames</td><td>180 ms per frame, as lazygit [T27]</td></tr>
+</table></div>
+<p><strong>Never:</strong> looping effects, colour cycling, moving borders, motion on text you are reading, or motion that delays input. A key press during an effect is handled at once; the effect jumps to its end.</p>
+<h3>15.2 How it runs</h3>
+<ul>
+<li>tachyonfx effects change cells that were already drawn, so they run after the widgets render, on the frame buffer [T35]. The effect state lives next to the model, not in it, so the view stays a function of the model.</li>
+<li>Timing uses tachyonfx timers in milliseconds with an easing curve [T35]; the lengths above are the only ones used.</li>
+<li><strong>Frame budget:</strong> while an effect runs, redraw every 16 ms (about 60 frames a second, the rate Textual uses as its baseline [T47]). Drawing a 160×50 frame should take under 8 ms so input stays instant; this target is to be measured (section 22). When only a spinner turns, redraw every 180 ms. When nothing moves, redraw only on an event.</li>
+<li><strong>No flicker:</strong> each frame is written in one go inside a synchronized update [T42][T47], and Ratatui sends only the changed cells [T37].</li>
+</ul>
+<h3>15.3 Turning it off</h3>
+<ul>
+<li><code>motion = "off"</code> in the config, <code>IGRIS_NO_MOTION=1</code>, <code>--plain</code>, and automatically when output is not a terminal [T46]. With motion off, every effect shows its end state at once and the spinner becomes a static "●".</li>
+<li>Snapshot tests run with motion off, so screens are the same on every run (section 19).</li>
+</ul>
+<h2 id="terminals">16. Terminal support and crash safety</h2>
+<h3>16.1 Compatibility</h3>
+<p>crossterm supports Unix terminals and Windows down to Windows 7 [T41]. Feature support differs by terminal; this table holds what the sources say, and the last column is what IGris's own tests must check.</p>
+<div class="table-wrap"><table>
+<tr><th>Terminal</th><th>Synchronized output [T43]</th><th>Other notes</th><th>Test in IGris</th></tr>
+<tr><td>kitty, WezTerm, Ghostty, iTerm2, Alacritty, foot</td><td>Supported</td><td>—</td><td>Keys, OSC 52 copy, select modifier</td></tr>
+<tr><td>Windows Terminal</td><td>Supported [T43][T44]</td><td>Kitty keyboard protocol and an ambiguous-width setting in Preview 1.25 [T44]</td><td>Same, plus WSL2</td></tr>
+<tr><td>GNOME Terminal and other VTE terminals</td><td>Not yet</td><td>Frames may tear slightly during effects</td><td>Effects look acceptable</td></tr>
+<tr><td>Konsole</td><td>Unknown</td><td>—</td><td>Same as above</td></tr>
+<tr><td>tmux</td><td>Not listed</td><td>Full colour since tmux 2.2 [T45]</td><td>Synchronized output, Ctrl+N, OSC 52 passthrough</td></tr>
+<tr><td>Zellij</td><td>Supported</td><td>—</td><td>Keys</td></tr>
+<tr><td>Any terminal over SSH</td><td>As the terminal</td><td><code>COLORTERM</code> isn't sent by default, so IGris may pick 256 colours [T45]</td><td>Colour override, copy over SSH</td></tr>
+</table></div>
+<p>IGris may ask the terminal whether it supports synchronized output (a DECRQM query) and send the begin and end codes only when the answer is yes [T43].</p>
+<h3>16.2 Start and restore</h3>
+<ul>
+<li><strong>Start:</strong> <code>ratatui::init()</code> turns on raw mode and the alternate screen and installs a panic hook that restores the terminal [T40]. IGris then turns on mouse capture, bracketed paste and, where supported, enhanced keys.</li>
+<li><strong>Restore what IGris turned on.</strong> Ratatui's hook covers raw mode and the alternate screen; IGris's own exit path and its panic hook also turn off mouse capture, bracketed paste and enhanced keys, and show the cursor again.</li>
+<li><strong>Hook order:</strong> install other hooks (such as color-eyre's) first and call <code>ratatui::init()</code> after them, so the terminal is restored before they print [T40]. While restoring, ignore errors rather than panic again, or the original reason is lost [T40].</li>
+<li><strong>Signals:</strong> on SIGTERM and SIGHUP (a closed SSH session) the TUI restores the terminal and exits. Tasks keep running, because they live in the core, not the TUI (IGris-Conception, core and clients).</li>
+<li><strong>Suspend:</strong> <kbd>Ctrl+Z</kbd> restores the terminal before stopping and sets it up again on resume.</li>
+</ul>
+<h2 id="words">17. Words and CLI output</h2>
+<ul>
+<li>States in plain words: working, needs you, ready to land, landed, failed, queued.</li>
+<li>Errors say what happened and the one next step: "Codex isn't signed in. Press c to connect."</li>
+<li>CLI commands print short sentences, not JSON. <code>--json</code> gives machine output. <code>igris doctor</code> prints one checklist with ✓/✗ and a fix per ✗, once.</li>
+<li>No internal ids in the UI unless asked for; task names come from the first words of the task.</li>
+</ul>
+
+<h2 id="arch">18. Architecture and crates</h2>
+<h3>18.1 The Elm loop</h3>
+<p>Ratatui describes this pattern: a <strong>model</strong> that holds all state, <strong>messages</strong> for everything that can happen, an <strong>update</strong> function that changes the model and may return another message, and a <strong>view</strong> function that draws the model and nothing else [T38].</p>
+<pre>        ┌──────────── input thread ─────────────┐
+        │ crossterm poll(timeout) + read        │──┐
+        └───────────────────────────────────────┘  │ Msg::Key / Mouse /
+        ┌──────────── core client (tokio) ──────┐  │     Resize / Paste
+        │ socket, JSON lines from the core      │──┤ Msg::Core(event)
+        └───────────────────────────────────────┘  │
+        ┌──────────── tick ─────────────────────┐  │ Msg::Tick, only while
+        │ 16 ms while an effect runs,           │──┤ something moves
+        │ 180 ms while only a spinner turns     │  │
+        └───────────────────────────────────────┘  ▼
+   main loop:  msg → update(&amp;mut model, msg) → more msgs? → model.dirty?
+               → begin synchronized update → terminal.draw(view) →
+                 effects after widgets → end synchronized update</pre>
+<ul>
+<li><strong>Model:</strong> tabs, tasks and their log blocks, cards, focus, input text, setup state, theme and colour tier, terminal size.</li>
+<li><strong>Messages:</strong> key, mouse, paste, resize, tick, and one message per core event (task update, card, report, setup scan result).</li>
+<li><strong>Input thread:</strong> crossterm's <code>poll</code> with a timeout, then <code>read</code>, which won't block after <code>poll</code> says an event is ready [T41].</li>
+<li><strong>Update</strong> never does input or output itself; it returns commands (send to core, copy to clipboard) that the loop runs. This keeps update testable without a terminal.</li>
+<li><strong>View</strong> is called only when the model changed, a tick is due, or the size changed. Ratatui redraws the whole view each time and sends only changed cells [T37].</li>
+</ul>
+<h3>18.2 Crates</h3>
+<p>Versions and recent downloads (last 90 days) from crates.io, 15 December 2026 [T34]. Pin exact versions when the build starts.</p>
+<div class="table-wrap"><table>
+<tr><th>Need</th><th>Crate</th><th>Version · released</th><th>Recent downloads</th></tr>
+<tr><td>Drawing and layout</td><td><code>ratatui</code></td><td>0.30.2 · 19 Jun 2026</td><td>31.8M</td></tr>
+<tr><td>Terminal, keys, mouse</td><td><code>crossterm</code></td><td>0.29.0 · 5 Apr 2025</td><td>67.3M</td></tr>
+<tr><td>Animation</td><td><code>tachyonfx</code> (ratatui team) [T35]</td><td>0.25.3 · 5 Dec 2026</td><td>286k</td></tr>
+<tr><td>Input box</td><td><code>ratatui-textarea</code> [T6]</td><td>0.9.5 · 28 Nov 2026</td><td>1.05M</td></tr>
+<tr><td>Spinner</td><td><code>throbber-widgets-tui</code></td><td>0.11.1 · 19 Jun 2026</td><td>465k</td></tr>
+<tr><td>Popups and overlays</td><td><code>tui-popup</code> (ratatui tui-widgets)</td><td>0.7.7 · 24 Sep 2026</td><td>889k</td></tr>
+<tr><td>Scrolling log and report</td><td><code>tui-scrollview</code> (ratatui tui-widgets)</td><td>0.6.8 · 24 Sep 2026</td><td>130k</td></tr>
+<tr><td>Large logo (optional)</td><td><code>tui-big-text</code> (ratatui tui-widgets)</td><td>0.8.10 · 24 Sep 2026</td><td>143k</td></tr>
+<tr><td>Agent Markdown</td><td><code>tui-markdown</code></td><td>0.3.15 · 10 Dec 2026</td><td>317k</td></tr>
+<tr><td>Text width</td><td><code>unicode-width</code></td><td>0.2.3 · 28 Oct 2026</td><td>282M</td></tr>
+<tr><td>Error reports</td><td><code>color-eyre</code></td><td>0.6.5 · 30 May 2025</td><td>16.3M</td></tr>
+<tr><td>Config and theme files</td><td><code>serde</code>, <code>toml</code>, <code>directories</code></td><td>1.0.230 · 1.2.3 · 6.0.0</td><td>530M · 387M · 20.2M</td></tr>
+<tr><td>Key storage, rescan</td><td><code>keyring</code> 4.x, <code>zeroize</code> 1.x, <code>notify</code> 9.x</td><td>from T6</td><td>—</td></tr>
+<tr><td>Tests</td><td><code>insta</code>; <code>termlens</code>, or <code>portable-pty</code> with <code>vt100</code></td><td>1.49.0; 0.11.12, or 0.9.0 with 0.18.1</td><td>49.2M; 17k, or 22.7M with 15.2M</td></tr>
+</table></div>
+<p><strong>Not in version 1:</strong> <code>ratatui-image</code> 12.0.0 (images; several common terminals can't show them [T36]); <code>tui-tree-widget</code> and <code>tui-nodes</code> (the setup map is a small custom widget); full frameworks such as tui-realm, rat-salsa and ratatui-kit [T33], which would add a second structure on top of the Elm loop; theme engines such as opaline and termprofile [T33], because ten roles and one table (section 14) are enough; shimmer and skeleton widgets, because tachyonfx covers the motion IGris needs.</p>
+<h2 id="testing">19. Testing</h2>
+<ul>
+<li><strong>Snapshot tests</strong> for every screen: render into Ratatui's <code>TestBackend</code> at a fixed size and compare with <code>insta</code>'s <code>assert_snapshot!</code>; review changes with <code>cargo insta review</code> [T39]. IGris snapshots each screen at 80×24, 120×40 and 160×50, with motion off.</li>
+<li><strong>Colour isn't in those snapshots</strong>, which hold text only [T39]. So the theme gets its own unit tests: each role in each tier maps to the value in section 14, and <code>NO_COLOR</code> gives no colour at all.</li>
+<li><strong>Update tests</strong> without a terminal: feed messages to <code>update</code> and check the model, for example that a letter typed while a card exists goes into the input, and that Enter on a card with no button picked does nothing (section 7).</li>
+<li><strong>End-to-end tests in a pseudo-terminal</strong> for what <code>TestBackend</code> can't see: the event loop, key handling, terminal setup and restore, exit codes [T39]. Ratatui's docs suggest termlens; portable-pty with vt100 to read the screen is the fallback. A few cases only: first run opens setup, Ctrl+C twice quits and restores the terminal, a panic restores the terminal, a resize to 72×20 shows the size message.</li>
+<li><strong>Manual pass</strong> in the terminals in section 16.1 before each release, with a short checklist: colours, glyph widths, Shift+Enter, Ctrl+N, mouse, copy, select modifier.</li>
+</ul>
+<h2 id="build">20. Build order</h2>
+<ol>
+<li>Terminal setup and restore, the Elm loop and the theme roles, with snapshot tests from the first screen (sections 16, 18, 19).</li>
+<li>Home with input box, mode and model chips, status and hint lines (connected to the core).</li>
+<li>Task tabs with the live log from adapter events, with control sequences stripped.</li>
+<li>Approval cards with focus-then-Enter, the criteria card and the land card.</li>
+<li>Report view with check and criterion states, flags and the diff viewer.</li>
+<li>Copy actions and OSC 52.</li>
+<li>Setup screens (isolation, agents with "More agents" and "Other ACP agent", sign-in, checks) and the sample run.</li>
+<li>Setup map and list view (11.1 to 11.3).</li>
+<li>Theme roles with the three colour tiers, then motion with tachyonfx (sections 14 and 15).</li>
+<li>Plain-text mode.</li>
+</ol>
+<h2 id="decisions">21. Decisions for Rafet</h2>
+<p>Each is set to the recommended default so the build can start; change any of them. Item 4 was set to match the conception's remote plan.</p>
+<ol>
+<li><strong>Answering cards.</strong> Default, you can change: focus the card, pick a button, Enter; nothing preselected. Other option: single keys once the card has focus, without Enter.</li>
+<li><strong>Key to reach cards.</strong> Default, you can change: <kbd>Ctrl+N</kbd> and mouse click. Other option: another key you prefer.</li>
+<li><strong>Plain-text mode.</strong> Default, you can change: in version 1, turned on with <code>--plain</code> or <code>/plain</code>. Other option: later.</li>
+<li><strong>Remote and phone.</strong> Default, you can change: in version 1, the TUI over SSH with no setup step; after version 1, the Telegram bot through <code>/phone</code>. Other option: the bot as an optional last setup step.</li>
+<li><strong>Palette.</strong> Set 15 Dec as a preferred default that can change: the Igris palette, sampled from Rafet's Igris image: near-black, violet eye glow for focus, lavender for secondary text, plume red only for approvals and errors (14.2). Themes stay swappable.</li>
+<li><strong>Layout.</strong> Default: harness layout (input bottom, tabs top). Other option: keep the first guide's rail.</li>
+<li><strong>Tab keys.</strong> Default: Ctrl+←/→ and Alt+number.</li>
+<li><strong>Logo.</strong> Default: large logo on the empty Home only. Other option: always small.</li>
+<li><strong>Bell on new cards.</strong> Default: off.</li>
+<li><strong>Untested ACP agents in setup.</strong> Default: behind "More agents", marked experimental (IGris-Conception decision 17).</li>
+<li><strong>In-app text selection.</strong> Default: later, after copy actions and modifier-select.</li>
+<li><strong>Decision provider screen.</strong> Default: Jev listed first as recommended, with its data line on the row; nothing preselected. Other option: Laya first.</li>
+<li><strong>TUI-first.</strong> Set 15 Dec: IGris is a TUI; no desktop or web app is planned.</li>
+<li><strong>Setup map.</strong> Set 15 Dec: square nodes, right-angle lines, "?" for not set up, heavy border on the selection; list view on small windows (11.2, 11.3).</li>
+<li><strong>Animation.</strong> Set 15 Dec: only when something changes state, short, with an off switch (section 15).</li>
+<li><strong>Images.</strong> Set 15 Dec: none in version 1 (section 18).</li>
+<li><strong>Follow the terminal's theme.</strong> Default: IGris's own palette in full colour, with <code>theme = "terminal"</code> as the option for themed desktops such as Omarchy. Other option: the terminal's theme by default.</li>
+</ol>
+
+<h2 id="gaps">22. Known minor gaps</h2>
+<p>Small things to settle during the rebuild. None changes the layout.</p>
+<ul>
+<li><strong>Ctrl+N</strong> may be taken by some terminals or multiplexers; try it in each supported terminal.</li>
+<li><strong>Which control sequences to keep.</strong> Colour codes in command output are useful; the cleaner should keep plain colours inside a block and drop everything else. The exact list is to settle and test.</li>
+<li><strong>Plain-text mode with real screen readers</strong> (VoiceOver, Orca, NVDA through WSL) is untested.</li>
+<li><strong>Light terminals.</strong> The Igris palette is dark and paints their own background; with <code>theme = "terminal"</code> on a light theme, the role colours need a light variant, computed from the terminal background as lazygit does [T27].</li>
+<li><strong>Select modifier per terminal.</strong> Shift is common and macOS Terminal uses fn; try iTerm2, kitty, WezTerm, Ghostty, Windows Terminal and tmux once [T8].</li>
+<li><strong>Mode names for ACP agents.</strong> Each agent names its modes differently; the mode chip and the reviewer's read-only mode need the per-agent record from testing.</li>
+<li><strong>Agents with one prompt at a time.</strong> The "queued" wording for follow-ups needs a quick test with OpenCode and others [T12].</li>
+<li><strong>Effort chip.</strong> Shown only where an agent exposes effort: Codex does on each turn [T2], and codex-acp does too [T17]; other ACP agents need checking.</li>
+<li><strong>Phone screens over SSH.</strong> The 80×24 minimum fits most phone SSH apps in landscape; portrait use is untested.</li>
+<li><strong>Telegram button wording</strong> for approval cards on the phone, after version 1.</li>
+<li><strong>Guess while typing.</strong> How long a pause should be before the provider is asked, and whether a hosted guess feels slow, is to try.</li>
+<li><strong>Cost wording per agent.</strong> Which agents report cost, and whether a plan login can be told apart from an API key in each, is to check per agent.</li>
+<li><strong>Synchronized output in tmux.</strong> The spec's support table doesn't list tmux [T43]; check whether frames still arrive whole inside tmux.</li>
+<li><strong>Width of ◐ and ✓.</strong> Some terminals and fonts draw these as two cells (Windows Terminal now has a setting for "ambiguous" widths [T44]); test in each supported terminal and fall back to ASCII where they break.</li>
+<li><strong>Frame time.</strong> The 8 ms drawing target (section 15) is a goal to measure at 160×50, not a figure from a source.</li>
+<li><strong>Ctrl+L and F2</strong> may be taken in some terminals; check them with Ctrl+N.</li>
+<li><strong>PTY test tool.</strong> termlens, which Ratatui's docs suggest, is young (0.11, about 17k downloads); portable-pty with vt100 is the fallback (section 19).</li>
+</ul>
+
+<h2 id="sources">23. Sources</h2>
+<p class="small">T1 to T17 come from TUI guide v3; T18 to T23 were added on 14 December 2026 and T24 to T53 on 15 December 2026. Every source with a web address was opened on the date it was added. Star counts and crate figures are from 15 December 2026.</p>
+<ol class="source-list">
+<li>[T1] Claude Code, headless and CLI reference (stream-json input and output, partial messages, permission prompt tool; <code>total_cost_usd</code> is a client-side estimate). <a href="https://code.claude.com/docs/en/headless">code.claude.com/docs/en/headless</a></li>
+<li>[T2] OpenAI Codex, App server protocol (turn/steer, approvals and their answers, message deltas). <a href="https://learn.chatgpt.com/docs/app-server.md">learn.chatgpt.com/docs/app-server.md</a></li>
+<li>[T2b] OpenAI Codex, Authentication and CLI reference (ChatGPT plan or API key billing; <code>codex login</code> methods; app-server marked Experimental). <a href="https://learn.chatgpt.com/docs/auth">learn.chatgpt.com/docs/auth</a>, <a href="https://learn.chatgpt.com/docs/cli/reference">learn.chatgpt.com/docs/cli/reference</a></li>
+<li>[T3] Pi coding agent, RPC mode (JSON lines over stdin and stdout). <a href="https://unpkg.com/@earendil-works/pi-coding-agent@0.80.9/docs/rpc.md">unpkg.com/@earendil-works/pi-coding-agent/docs/rpc.md</a></li>
+<li>[T4] Claude Code, Authentication (auth login, copy URL and paste code when no browser). <a href="https://code.claude.com/docs/en/authentication">code.claude.com/docs/en/authentication</a></li>
+<li>[T5] Screenshots and recording in the project folder <code>igris/tui-inspiration/</code>: OpenCode, Claude Code, Codex, Pi, a dotted-logo harness, a game-builder app.</li>
+<li>[T6] docs.rs, checked 14 December 2026: <code>ratatui-textarea</code> 0.9.5, a fork of <code>tui-textarea</code> maintained on its own (<a href="https://docs.rs/ratatui-textarea">docs.rs/ratatui-textarea</a>); <code>tui-textarea</code> 0.7.0; <code>keyring</code> 4.2.0; <code>zeroize</code> 1.9.2; <code>notify</code> 9.0.0.</li>
+<li>[T7] Mouse capture and selection reports: Claude Code "Regression in v2.1.111: click-drag text selection broken in Windows Terminal, requires Shift" (<a href="https://github.com/anthropics/claude-code/issues/49475">anthropics/claude-code#49475</a>); Ghostty discussion on erratic selection with Claude Code running (<a href="https://github.com/ghostty-org/ghostty/discussions/10974">ghostty-org/ghostty#10974</a>); gitu "Can't select text", where gitu captures the mouse and a modifier key is the workaround (<a href="https://codeberg.org/altsem/gitu/issues/409">codeberg.org/altsem/gitu/issues/409</a>).</li>
+<li>[T8] How other tools handle it: moor pager's notes on mouse mode vs selection, which say most terminals allow selecting while holding a modifier, "usually Shift", and that macOS Terminal on a laptop uses fn (<a href="https://raw.githubusercontent.com/walles/moor/v2.15.1/MOUSE.md">walles/moor MOUSE.md</a>); Rust TUIs with in-app drag-select that copies on release, such as koda-cli's <code>mouse_select</code> (<a href="https://docs.rs/koda-cli/0.2.2/koda_cli/mouse_select/index.html">docs.rs/koda-cli</a>).</li>
+<li>[T9] IGris owner test findings and concept notes, 14 December 2026 (project files).</li>
+<li>[T10] IGris TUI-UX-GUIDE.html v1 (decisions 0017, 0022 and the 9 December decisions).</li>
+<li>[T11] Agent Client Protocol, protocol reference, tool calls and agents list (session/prompt, session/update, permission options, config options, tool kinds). <a href="https://agentclientprotocol.com/protocol/v1/overview">agentclientprotocol.com/protocol/v1/overview</a>, <a href="https://agentclientprotocol.com/protocol/v1/tool-calls">…/tool-calls</a>, <a href="https://agentclientprotocol.com/overview/agents">…/overview/agents</a></li>
+<li>[T12] OpenCode, ACP support (permissions allow once, always allow, reject; one prompt at a time per session; diffs for file changes). <a href="https://opencode.ai/docs/acp/">opencode.ai/docs/acp</a></li>
+<li>[T13] Claude Code, Legal and compliance (sign-in must complete through Anthropic's own flow; third parties may not collect or store claude.ai tokens). <a href="https://code.claude.com/docs/en/legal-and-compliance">code.claude.com/docs/en/legal-and-compliance</a></li>
+<li>[T14] Agent Client Protocol, Security (clients printing agent text SHOULD neutralize terminal control sequences; <code>info</code> is self-reported). <a href="https://agentclientprotocol.com/protocol/v2/security">agentclientprotocol.com/protocol/v2/security</a></li>
+<li>[T15] OWASP, AI Agent Security Cheat Sheet (bind each approval to the exact action). <a href="https://cheatsheetseries.owasp.org/cheatsheets/AI_Agent_Security_Cheat_Sheet.html">cheatsheetseries.owasp.org/…/AI_Agent_Security_Cheat_Sheet.html</a></li>
+<li>[T16] Claude Code, Choose a sandbox environment (sandbox runtime needs bubblewrap, socat and ripgrep on Linux and WSL2; native Windows uses WSL2, a container or a VM). <a href="https://code.claude.com/docs/en/sandbox-environments">code.claude.com/docs/en/sandbox-environments</a></li>
+<li>[T17] codex-acp README (reasoning effort among the configurable options). <a href="https://github.com/agentclientprotocol/codex-acp">github.com/agentclientprotocol/codex-acp</a></li>
+<li>[T18] OpenAI Codex, Authentication guide and CLI install (device code is a beta that must be turned on; SSH port forward; copying <code>~/.codex/auth.json</code>, treated like a password; standalone installer). <a href="https://learn.chatgpt.com/codex/auth.md">learn.chatgpt.com/codex/auth.md</a>, <a href="https://learn.chatgpt.com/codex/cli.md">learn.chatgpt.com/codex/cli.md</a></li>
+<li>[T19] Tailscale, Tailscale SSH (one way to reach the machine that runs the core). <a href="https://tailscale.com/kb/1193/tailscale-ssh">tailscale.com/kb/1193/tailscale-ssh</a></li>
+<li>[T20] Pi coding agent, Usage, version 0.83.0 ("does not include permission popups"). <a href="https://unpkg.com/@earendil-works/pi-coding-agent@0.83.0/docs/usage.md">unpkg.com/@earendil-works/pi-coding-agent@0.83.0/docs/usage.md</a></li>
+<li>[T21] Google Antigravity, ACP guide (<code>agy acp</code>, sign-in methods: Google account, Gemini API key, Agent Platform, terminal login). <a href="https://antigravity.google/docs/ide/extensions/acp/">antigravity.google/docs/ide/extensions/acp</a></li>
+<li>[T22] TypeSafe AI, Privacy policy (US hosting; input not used for training; kept "as long as reasonably necessary"). <a href="https://typesafe.ai/legal/privacy-policy">typesafe.ai/legal/privacy-policy</a></li>
+<li>[T23] Convai Innovations, Laya model card (local server, <code>LAYA_API_KEY</code>). <a href="https://huggingface.co/convaiinnovations/laya">huggingface.co/convaiinnovations/laya</a></li>
+<li>[T24] kawre, mochi.nvim repository and README (Rust layout engine for Neovim UIs; pipeline; animations; agent review demo). <a href="https://github.com/kawre/mochi.nvim">github.com/kawre/mochi.nvim</a></li>
+<li>[T25] The Omarchy Manual, TUIs (lazygit, btop, herdr and others in a styled terminal window), and Greptile's Omarchy docs on launchers. <a href="https://learn.omacom.io/2/the-omarchy-manual/59/tuis">learn.omacom.io/2/the-omarchy-manual/59/tuis</a>, <a href="https://www.greptile.com/grepository/omacom/omarchy/docs/launchers-menus-and-application-lifecycle">greptile.com/grepository/omacom/omarchy/docs/launchers-menus-and-application-lifecycle</a></li>
+<li>[T26] Omarchy Manual, GUIs ("a single web page that follows your theme"), and Omarchy 4.6 release news, 2 Dec 2026. <a href="https://omarchy.org/manual/guis/">omarchy.org/manual/guis/</a>, <a href="https://omarchy.org/news/2026/12/omarchy-4-6/">omarchy.org/news/2026/12/omarchy-4-6/</a></li>
+<li>[T27] lazygit, Config.md (theme roles, colours from the terminal background, border styles, Nerd Fonts, mouse events, spinner frames and rate, portrait mode). <a href="https://github.com/jesseduffield/lazygit/blob/master/docs/Config.md">github.com/jesseduffield/lazygit/blob/master/docs/Config.md</a></li>
+<li>[T28] btop README (mouse, game-inspired menus, truecolor with 256 conversion, 16-colour TTY mode, themes, graph symbols, update interval). <a href="https://github.com/aristocratos/btop">github.com/aristocratos/btop</a></li>
+<li>[T29] bottom README (custom colours, Braille or dot markers, enlarge a widget, basic mode). <a href="https://github.com/ClementTsang/bottom">github.com/ClementTsang/bottom</a></li>
+<li>[T30] Yazi docs, theme.toml (roles, dark and light flavors, hex or named colours, reset, dim not supported everywhere). <a href="https://yazi-rs.github.io/docs/configuration/theme">yazi-rs.github.io/docs/configuration/theme</a></li>
+<li>[T31] gitui, THEMES.md (RON theme, partial overrides, named colours follow the terminal, RGB not supported everywhere). <a href="https://github.com/gitui-org/gitui/blob/master/THEMES.md">github.com/gitui-org/gitui/blob/master/THEMES.md</a></li>
+<li>[T32] oxker README (built on ratatui; click to focus; toggle mouse capture to select text; config for colours and keys). <a href="https://github.com/mrjackwills/oxker">github.com/mrjackwills/oxker</a></li>
+<li>[T33] awesome-ratatui (apps and libraries: animation, widgets, theming, frameworks). <a href="https://github.com/ratatui/awesome-ratatui">github.com/ratatui/awesome-ratatui</a></li>
+<li>[T34] crates.io pages and API for each crate in section 18.2, read 15 December 2026. <a href="https://crates.io/crates/ratatui">crates.io/crates/ratatui</a></li>
+<li>[T35] tachyonfx README (effects, timers and easing, apply after widgets render). <a href="https://github.com/ratatui/tachyonfx">github.com/ratatui/tachyonfx</a></li>
+<li>[T36] ratatui-image README (protocols, half-block fallback, terminals where it doesn't work). <a href="https://github.com/ratatui/ratatui-image">github.com/ratatui/ratatui-image</a></li>
+<li>[T37] Ratatui docs, Rendering (immediate mode; only changed cells are sent). <a href="https://ratatui.rs/concepts/rendering/">ratatui.rs/concepts/rendering/</a></li>
+<li>[T38] Ratatui docs, The Elm Architecture (model, message, update, view). <a href="https://ratatui.rs/concepts/application-patterns/the-elm-architecture/">ratatui.rs/concepts/application-patterns/the-elm-architecture/</a></li>
+<li>[T39] Ratatui docs, Snapshot testing with insta (TestBackend, text only, cargo insta review, PTY tests for the rest). <a href="https://ratatui.rs/recipes/testing/snapshots/">ratatui.rs/recipes/testing/snapshots/</a></li>
+<li>[T40] Ratatui docs, Panic hooks, and docs.rs, <code>ratatui::init</code> (raw mode, alternate screen, restoring panic hook, call after other hooks). <a href="https://ratatui.rs/recipes/apps/panic-hooks/">ratatui.rs/recipes/apps/panic-hooks/</a>, <a href="https://docs.rs/ratatui/latest/ratatui/fn.init.html">docs.rs/ratatui/latest/ratatui/fn.init.html</a></li>
+<li>[T41] crossterm docs, crate overview and event module (platforms; mouse off by default; resize events; poll and read; keyboard enhancement flags). <a href="https://docs.rs/crossterm/latest/crossterm/">docs.rs/crossterm/latest/crossterm/</a>, <a href="https://docs.rs/crossterm/latest/crossterm/event/index.html">docs.rs/crossterm/latest/crossterm/event/</a></li>
+<li>[T42] crossterm docs, BeginSynchronizedUpdate. <a href="https://docs.rs/crossterm/latest/crossterm/terminal/struct.BeginSynchronizedUpdate.html">docs.rs/crossterm/latest/crossterm/terminal/struct.BeginSynchronizedUpdate.html</a></li>
+<li>[T43] Contour terminal, VT extensions: synchronized output (mode 2026, DECRQM query, support table). <a href="https://github.com/contour-terminal/vt-extensions/blob/master/synchronized-output.md">github.com/contour-terminal/vt-extensions/blob/master/synchronized-output.md</a></li>
+<li>[T44] Microsoft, Windows Terminal Preview 1.25 release (synchronized output, Kitty keyboard protocol, ambiguous-width setting). <a href="https://devblogs.microsoft.com/commandline/windows-terminal-preview-1-25-release/">devblogs.microsoft.com/commandline/windows-terminal-preview-1-25-release/</a></li>
+<li>[T45] termstandard/colors (COLORTERM detection, not forwarded over SSH by default, 8-bit fallback, tmux 2.2). <a href="https://github.com/termstandard/colors">github.com/termstandard/colors</a></li>
+<li>[T46] Command Line Interface Guidelines (NO_COLOR, no animation when not a terminal, respond within 100 ms). <a href="https://clig.dev/">clig.dev</a></li>
+<li>[T47] Will McGugan, 7 things I've learned building a modern TUI framework, Textualize, 3 Aug 2022 (overwrite, one write per frame, synchronized output, 60 fps baseline, emoji widths). <a href="https://www.textualize.io/blog/7-things-ive-learned-building-a-modern-tui-framework/">textualize.io/blog/7-things-ive-learned-building-a-modern-tui-framework/</a></li>
+<li>[T48] Textual blog, A year of building for the terminal, 20 Dec 2022 (cells about twice as tall as wide; use animation sparingly). <a href="https://textual.textualize.io/blog/2022/12/20/a-year-of-building-for-the-terminal/">textual.textualize.io/blog/2022/12/20/a-year-of-building-for-the-terminal/</a></li>
+<li>[T49] OpenClaw, CLI onboarding reference (rerun without reset, configure one section). <a href="https://docs.openclaw.ai/start/wizard-cli-reference.md">docs.openclaw.ai/start/wizard-cli-reference.md</a></li>
+<li>[T50] Anime Corner, "Igrit from Solo Leveling Season 2 gets shadow visual and battle video" (official Season 2 shadow visual, 4 Jan 2025; credited to the Solo Leveling official X account and Aniplex). <a href="https://animecorner.me/igrit-from-solo-leveling-season-2-gets-shadow-visual-and-battle-video-following-episode-1-premiere/">animecorner.me/igrit-from-solo-leveling-season-2-gets-shadow-visual-and-battle-video-following-episode-1-premiere/</a></li>
+<li>[T51] MyAnimeList, Igris character page ("one of the first Shadows that Sung Jin-woo acquired"). <a href="https://myanimelist.net/character/174038">myanimelist.net/character/174038</a></li>
+<li>[T52] Sportskeeda, Who is Igris in Solo Leveling? (jet-black armour, long red plume, tattered black cape, light purple glow; "Blood-Red Commander Igris"). <a href="https://sportskeeda.com/anime/who-igris-solo-leveling-sung-jin-woo-s-oldest-companion-explained">sportskeeda.com/anime/who-igris-solo-leveling-sung-jin-woo-s-oldest-companion-explained</a></li>
+<li>[T53] Rafet's Igris reference image, <code>igris/tui-inspiration/igris-reference.png</code>, sent 15 December 2026; colours sampled from it the same day.</li>
+</ol>
+</main>
+</div>
+</body>
+</html>
