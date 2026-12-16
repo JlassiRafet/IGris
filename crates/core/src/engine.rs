@@ -1,0 +1,588 @@
+//! Task engine: scheduling, running a task up to Ready, and the requests that act on tasks.
+//! Every event goes to the database first, then to subscribers, under one lock, so a
+//! subscriber sees events in `seq` order and exactly what was stored.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use igris_agents::fake::Fake;
+use igris_contracts::{
+    Adapter, AgentCommand, AgentEvent, AgentKind, AgentSpec, Answer, BaseChoice, Card, CardKind,
+    ClientMsg, CoreMsg, DEFAULT_MAX_TURNS, Mode, Problem, Role, Secrets, TaskEvent, TaskId,
+    TaskState, TaskSummary, TurnOutcome,
+};
+use igris_store::{NewTask, Store, TaskRecord};
+use serde_json::json;
+use tokio::sync::{Notify, broadcast, mpsc};
+
+use crate::Config;
+use crate::util::{now, task_id};
+
+pub struct Shared {
+    pub cfg: Config,
+    store: Mutex<Store>,
+    pub tx: broadcast::Sender<CoreMsg>,
+    live: Mutex<HashMap<TaskId, Live>>,
+    pub shutdown: Notify,
+}
+
+/// A task that holds one of its agent type's slots.
+struct Live {
+    kind: AgentKind,
+    started: Instant,
+    agent: Option<mpsc::Sender<AgentCommand>>,
+    /// Open permission cards: card id → the agent's request id.
+    cards: HashMap<String, String>,
+}
+
+pub fn problem(what: impl Into<String>, why: impl Into<String>, fix: impl Into<String>) -> Problem {
+    Problem {
+        what: what.into(),
+        why: why.into(),
+        fix: fix.into(),
+    }
+}
+
+/// What a request returns besides `ok`.
+pub type Reply = Result<Vec<CoreMsg>, (String, Problem)>;
+
+impl Shared {
+    pub fn open(cfg: Config) -> Result<Arc<Shared>, igris_store::StoreError> {
+        let store = Store::open(&cfg.paths.db())?;
+        store.recover(&now())?;
+        Ok(Arc::new(Shared {
+            cfg,
+            store: Mutex::new(store),
+            tx: broadcast::channel(4096).0,
+            live: Mutex::new(HashMap::new()),
+            shutdown: Notify::new(),
+        }))
+    }
+
+    pub fn store(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn live(&self) -> MutexGuard<'_, HashMap<TaskId, Live>> {
+        self.live.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Stores the event and sends it to subscribers.
+    fn emit(&self, task: &str, event: TaskEvent) -> Result<(), String> {
+        let at = now();
+        let store = self.store();
+        let seq = store
+            .append_event(task, &at, &event)
+            .map_err(|e| e.to_string())?;
+        let _ = self.tx.send(CoreMsg::Event {
+            task: task.to_owned(),
+            seq,
+            at,
+            event,
+        });
+        Ok(())
+    }
+
+    fn set_state(&self, task: &str, state: TaskState) -> Result<(), String> {
+        self.store()
+            .set_state(task, state, &now())
+            .map_err(|e| e.to_string())?;
+        self.emit(task, TaskEvent::State(state))?;
+        if let Ok(s) = self.summary(task) {
+            let _ = self.tx.send(CoreMsg::Task(s));
+        }
+        Ok(())
+    }
+
+    pub fn summary(&self, task: &str) -> Result<TaskSummary, String> {
+        let r = self.store().task(task).map_err(|e| e.to_string())?;
+        let elapsed = self
+            .live()
+            .get(task)
+            .map(|l| l.started.elapsed().as_millis());
+        Ok(summary(
+            &r,
+            elapsed.map_or(0, |ms| u64::try_from(ms).unwrap_or(u64::MAX)),
+        ))
+    }
+}
+
+fn summary(r: &TaskRecord, elapsed_ms: u64) -> TaskSummary {
+    TaskSummary {
+        id: r.id.clone(),
+        repo: r.repo.clone(),
+        mode: r.mode_sent,
+        agent: r.agent.clone(),
+        state: r.state,
+        overall: r.overall,
+        cost_usd: r.cost_usd,
+        cost_estimate: r.cost_estimate.unwrap_or(false),
+        // shortcut: elapsed is only known while a task runs; store end times when M3 shows it.
+        elapsed_ms,
+        needs_you: r.state == TaskState::NeedsYou,
+    }
+}
+
+/// Starts queued tasks, oldest first, while their agent type has a free slot.
+pub fn schedule(sh: &Arc<Shared>) {
+    // shortcut: scans every task; a state index in the store when task counts grow.
+    let all = sh.store().tasks();
+    let queued: Vec<TaskRecord> = match all {
+        Ok(all) => all
+            .into_iter()
+            .filter(|t| t.state == TaskState::Queued)
+            .collect(),
+        Err(_) => return,
+    };
+    let mut live = sh.live();
+    for rec in queued {
+        let busy = live.values().filter(|l| l.kind == rec.agent).count();
+        if busy >= sh.cfg.per_agent_limit || live.contains_key(&rec.id) {
+            continue;
+        }
+        live.insert(
+            rec.id.clone(),
+            Live {
+                kind: rec.agent.clone(),
+                started: Instant::now(),
+                agent: None,
+                cards: HashMap::new(),
+            },
+        );
+        tokio::spawn(drive(sh.clone(), rec));
+    }
+}
+
+async fn drive(sh: Arc<Shared>, rec: TaskRecord) {
+    if let Err(why) = run_task(&sh, &rec).await {
+        let _ = sh.emit(&rec.id, TaskEvent::Note(format!("Failed: {why}")));
+        let _ = sh.set_state(&rec.id, TaskState::Failed);
+    }
+    sh.live().remove(&rec.id);
+    schedule(&sh);
+}
+
+/// Worktree, agent turn, stop the agent, commit, Ready.
+async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
+    let id = rec.id.as_str();
+    sh.set_state(id, TaskState::Preparing)?;
+    let repo = rec.repo.clone();
+    let task = rec.id.clone();
+    let wt =
+        blocking(move || igris_workspace::create(&repo, &task, BaseChoice::LastCommit)).await?;
+    sh.store()
+        .set_worktree(id, &wt, &now())
+        .map_err(|e| e.to_string())?;
+    sh.set_state(id, TaskState::Running)?;
+
+    let program = match rec.agent {
+        AgentKind::Fake => sh
+            .cfg
+            .fake_recording
+            .clone()
+            .ok_or("no fake recording is set")?,
+        ref other => return Err(format!("the {other:?} agent arrives in a later version")),
+    };
+    let spec = AgentSpec {
+        kind: rec.agent.clone(),
+        program,
+        args: vec![],
+        cwd: wt.path.clone(),
+        mode: rec.mode_sent,
+        role: Role::Builder,
+        model: rec.model.clone(),
+        effort: None,
+        resume: None,
+        max_turns: DEFAULT_MAX_TURNS,
+        env: Secrets::default(),
+    };
+    let (etx, mut erx) = mpsc::channel(256);
+    let agent = Fake::default()
+        .spawn(spec, etx)
+        .map_err(|e| e.to_string())?;
+    if let Some(l) = sh.live().get_mut(id) {
+        l.agent = Some(agent.commands.clone());
+    }
+    agent
+        .commands
+        .send(AgentCommand::Prompt(rec.text.clone()))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut outcome = None;
+    while let Some(ev) = erx.recv().await {
+        sh.emit(id, TaskEvent::Agent(ev.clone()))?;
+        match ev {
+            AgentEvent::Started {
+                session_id: Some(s),
+                ..
+            } => {
+                sh.store()
+                    .set_agent_session(id, &s, &now())
+                    .map_err(|e| e.to_string())?;
+            }
+            AgentEvent::Usage {
+                cost_usd: Some(c),
+                estimate,
+                ..
+            } => {
+                sh.store()
+                    .set_cost(id, c, estimate, &now())
+                    .map_err(|e| e.to_string())?;
+            }
+            AgentEvent::Permission(req) => {
+                let card = Card {
+                    id: format!("{id}:{}", req.id),
+                    task: id.to_owned(),
+                    kind: CardKind::Permission(req.clone()),
+                };
+                sh.store()
+                    .open_card(&card, &now())
+                    .map_err(|e| e.to_string())?;
+                if let Some(l) = sh.live().get_mut(id) {
+                    l.cards.insert(card.id.clone(), req.id);
+                }
+                let _ = sh.tx.send(CoreMsg::Card(card));
+                sh.set_state(id, TaskState::NeedsYou)?;
+            }
+            AgentEvent::TurnEnded { outcome: o } => {
+                outcome = Some(o);
+                // IGris stops the builder before it commits.
+                let _ = agent.commands.send(AgentCommand::Stop).await;
+            }
+            AgentEvent::Exited { .. } => break,
+            _ => {}
+        }
+    }
+    match outcome {
+        Some(TurnOutcome::Completed) => {
+            let path = wt.path.clone();
+            let msg = commit_message(&rec.text);
+            if let Some(c) = blocking(move || igris_workspace::commit(&path, &msg)).await? {
+                sh.store()
+                    .set_final_commit(id, &c, &now())
+                    .map_err(|e| e.to_string())?;
+                sh.emit(
+                    id,
+                    TaskEvent::Note(format!("Committed {c} on {}.", wt.branch)),
+                )?;
+            } else {
+                sh.emit(
+                    id,
+                    TaskEvent::Note("The agent changed nothing, so there is no commit.".into()),
+                )?;
+            }
+            sh.set_state(id, TaskState::Ready)
+        }
+        Some(TurnOutcome::Interrupted) => sh.set_state(id, TaskState::Stopped),
+        Some(TurnOutcome::Failed { message }) => Err(message),
+        None => Err("the agent exited before finishing its turn".into()),
+    }
+}
+
+fn commit_message(text: &str) -> String {
+    let first = text.lines().next().unwrap_or("").trim();
+    let mut subject: String = first.chars().take(72).collect();
+    if subject.is_empty() {
+        subject = "task".into();
+    }
+    format!("igris: {subject}\n\n{text}")
+}
+
+async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
+    f: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+fn not_found(task: &str) -> (String, Problem) {
+    (
+        "no_task".into(),
+        problem(
+            format!("There is no task {task}."),
+            "The id is unknown to this core.",
+            "List tasks to see their ids.",
+        ),
+    )
+}
+
+fn not_yet(what: &str) -> (String, Problem) {
+    (
+        "not_yet".into(),
+        problem(
+            format!("{what} isn't available yet."),
+            "This version of IGris doesn't have it.",
+            "Update IGris when a newer version is out.",
+        ),
+    )
+}
+
+/// Handles one request after `hello`. Subscribe is handled by the connection.
+pub async fn handle(sh: &Arc<Shared>, msg: ClientMsg) -> Reply {
+    match msg {
+        ClientMsg::Hello { .. } => Err((
+            "hello_twice".into(),
+            problem(
+                "Hello was already sent.",
+                "A connection says hello once.",
+                "Send other requests.",
+            ),
+        )),
+        ClientMsg::StartTask {
+            repo,
+            text,
+            mode,
+            agent,
+            model,
+        } => start_task(sh, repo, text, mode, agent, model),
+        ClientMsg::ListTasks => {
+            let all = sh.store().tasks().map_err(store_err)?;
+            Ok(all
+                .into_iter()
+                .map(|t| CoreMsg::Task(summary(&t, 0)))
+                .collect())
+        }
+        ClientMsg::Export { task } => export(sh, &task),
+        ClientMsg::Message { task, text } => {
+            let agent = sh
+                .live()
+                .get(&task)
+                .and_then(|l| l.agent.clone())
+                .ok_or_else(|| not_running(&task))?;
+            agent
+                .send(AgentCommand::Prompt(text))
+                .await
+                .map_err(|_| not_running(&task))?;
+            Ok(vec![])
+        }
+        ClientMsg::Answer { card, answer, from } => answer_card(sh, &card, answer, &from).await,
+        ClientMsg::Stop { task } => stop(sh, &task).await,
+        ClientMsg::Drop { task } => drop_task(sh, &task).await,
+        ClientMsg::Shutdown { keep_tasks } => {
+            if keep_tasks && !sh.live().is_empty() {
+                return Err((
+                    "tasks_running".into(),
+                    problem(
+                        "The core can't keep tasks running after it stops.",
+                        "Tasks run inside the core.",
+                        "Stop the tasks first, or shut down without keeping them.",
+                    ),
+                ));
+            }
+            let agents: Vec<_> = sh.live().values().filter_map(|l| l.agent.clone()).collect();
+            for a in agents {
+                let _ = a.send(AgentCommand::Stop).await;
+            }
+            sh.shutdown.notify_one();
+            Ok(vec![])
+        }
+        ClientMsg::Land { .. } => Err(not_yet("Landing")),
+        ClientMsg::CleanupScan | ClientMsg::CleanupRun { .. } => Err(not_yet("Cleanup")),
+        ClientMsg::Subscribe { .. } => unreachable!("handled by the connection"),
+    }
+}
+
+fn store_err(e: impl std::fmt::Display) -> (String, Problem) {
+    (
+        "store".into(),
+        problem(
+            "IGris couldn't read or write its task records.",
+            e.to_string(),
+            "Check that the data folder is on a local disk with free space.",
+        ),
+    )
+}
+
+fn not_running(task: &str) -> (String, Problem) {
+    (
+        "not_running".into(),
+        problem(
+            format!("Task {task} isn't running."),
+            "Only a running task takes messages and answers.",
+            "List tasks to see its state.",
+        ),
+    )
+}
+
+fn start_task(
+    sh: &Arc<Shared>,
+    repo: std::path::PathBuf,
+    text: String,
+    mode: Mode,
+    agent: AgentKind,
+    model: Option<String>,
+) -> Reply {
+    if !Path::new(&repo).is_dir() {
+        return Err((
+            "no_repo".into(),
+            problem(
+                format!("{} isn't a folder.", repo.display()),
+                "A task runs in a git repository.",
+                "Pass the path of a git repository.",
+            ),
+        ));
+    }
+    let repo = igris_workspace::toplevel(&repo).map_err(|e| {
+        (
+            "not_git".into(),
+            problem(
+                format!("{} isn't a git repository.", repo.display()),
+                e.to_string(),
+                "Run `git init` and make a first commit, or pick another folder.",
+            ),
+        )
+    })?;
+    let mut last = None;
+    for _ in 0..5 {
+        let id = task_id(&text).map_err(store_err)?;
+        let new = NewTask {
+            id: id.clone(),
+            repo: repo.clone(),
+            text: text.clone(),
+            mode_guessed: None,
+            mode_sent: mode,
+            agent: agent.clone(),
+            model: model.clone(),
+            tier: None,
+            created_at: now(),
+        };
+        let inserted = sh.store().insert_task(&new);
+        match inserted {
+            Ok(()) => {
+                sh.emit(&id, TaskEvent::State(TaskState::Queued))
+                    .map_err(store_err)?;
+                let s = sh.summary(&id).map_err(store_err)?;
+                let _ = sh.tx.send(CoreMsg::Task(s.clone()));
+                schedule(sh);
+                return Ok(vec![CoreMsg::Task(s)]);
+            }
+            Err(e) => last = Some(e), // an id collision: try another
+        }
+    }
+    Err(store_err(last.map(|e| e.to_string()).unwrap_or_default()))
+}
+
+fn export(sh: &Arc<Shared>, task: &str) -> Reply {
+    let store = sh.store();
+    let t = store.task(task).map_err(|_| not_found(task))?;
+    let events = store.events_since(task, 0).map_err(store_err)?;
+    let record = json!({
+        "id": t.id, "repo": t.repo, "text": t.text, "mode_guessed": t.mode_guessed,
+        "mode_sent": t.mode_sent, "agent": t.agent, "model": t.model, "tier": t.tier,
+        "state": t.state, "overall": t.overall, "base_commit": t.base_commit, "branch": t.branch,
+        "worktree": t.worktree, "final_commit": t.final_commit, "agent_session": t.agent_session,
+        "cost_usd": t.cost_usd, "cost_estimate": t.cost_estimate, "created_at": t.created_at,
+        "updated_at": t.updated_at, "ended_at": t.ended_at,
+        "events": events.iter().map(|e| json!({"seq": e.seq, "at": e.at, "event": e.event})).collect::<Vec<_>>(),
+    });
+    Ok(vec![CoreMsg::Export {
+        task: task.to_owned(),
+        record,
+    }])
+}
+
+async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -> Reply {
+    let (task, request_id, agent) = {
+        let live = sh.live();
+        live.iter()
+            .find_map(|(t, l)| {
+                l.cards
+                    .get(card)
+                    .map(|r| (t.clone(), r.clone(), l.agent.clone()))
+            })
+            .ok_or_else(|| {
+                (
+                    "no_card".into(),
+                    problem(
+                        format!("There is no open card {card}."),
+                        "It was answered already, or its task ended.",
+                        "List tasks to see what needs you.",
+                    ),
+                )
+            })?
+    };
+    // shortcut: "who" is the local user until remote clients exist.
+    if !sh
+        .store()
+        .answer_card(card, answer, "user", from, &now())
+        .map_err(store_err)?
+    {
+        return Err((
+            "answered".into(),
+            problem(
+                "That card was already answered.",
+                "Each card takes one answer.",
+                "Nothing to do.",
+            ),
+        ));
+    }
+    if let Some(l) = sh.live().get_mut(&task) {
+        l.cards.remove(card);
+    }
+    let _ = sh.tx.send(CoreMsg::CardClosed {
+        card: card.to_owned(),
+    });
+    let agent = agent.ok_or_else(|| not_running(&task))?;
+    agent
+        .send(AgentCommand::Answer { request_id, answer })
+        .await
+        .map_err(|_| not_running(&task))?;
+    if answer == Answer::DenyAndCancel {
+        let _ = agent.send(AgentCommand::Stop).await;
+    } else {
+        sh.set_state(&task, TaskState::Running).map_err(store_err)?;
+    }
+    Ok(vec![])
+}
+
+async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
+    let state = sh.store().task(task).map_err(|_| not_found(task))?.state;
+    let agent = sh.live().get(task).map(|l| l.agent.clone());
+    match agent {
+        Some(Some(a)) => {
+            let _ = a.send(AgentCommand::Stop).await;
+            Ok(vec![])
+        }
+        // Holding a slot but no agent yet (preparing): it stops when the agent starts.
+        Some(None) => Err((
+            "busy".into(),
+            problem(
+                format!("Task {task} is still preparing."),
+                "Its agent hasn't started yet.",
+                "Try again in a moment.",
+            ),
+        )),
+        None if state == TaskState::Queued => sh
+            .set_state(task, TaskState::Stopped)
+            .map(|()| vec![])
+            .map_err(store_err),
+        None => Err(not_running(task)),
+    }
+}
+
+async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
+    let rec = sh.store().task(task).map_err(|_| not_found(task))?;
+    if sh.live().contains_key(task) {
+        return Err((
+            "running".into(),
+            problem(
+                format!("Task {task} is running."),
+                "A running task can't be dropped.",
+                "Stop it first.",
+            ),
+        ));
+    }
+    if rec.worktree.is_some() {
+        let (repo, id) = (rec.repo.clone(), rec.id.clone());
+        blocking(move || igris_workspace::remove(&repo, &id))
+            .await
+            .map_err(store_err)?;
+    }
+    sh.set_state(task, TaskState::Dropped).map_err(store_err)?;
+    Ok(vec![])
+}
