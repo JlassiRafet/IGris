@@ -27,7 +27,7 @@ The sandbox policy under test is the one PLAN §2.4 describes: root-deny with ca
 | (g) Claude with the credentials file masked | **pass** | the agent reads a masked file; the turn works |
 | (h) cross-task and links | **pass** | no write to task B's `req/`; a hard link across the bind fails; a symlink in its own `req/` is rejected by lstat. A hard link *inside* the worktree is possible (D87) |
 | (i) writes outside the task | **pass** | the real `~/.bashrc`, `~/.claude/settings.json`, `startup.sh`, `~/.claude.json` unchanged; protected names in Claude's config dir can't be written or created, missing ones included. A link's own name can be replaced, so the config dir is rebuilt before each launch |
-| (j) setup-token credentials (D85) | **skipped** | needs a token; see below |
+| (j) setup-token credentials (D85) | **pass** (run by Rafet, 16 Dec, Claude Code 2.1.349) | see the section below |
 | (k) root-deny view | **pass** | `/opt /srv /mnt /var /root` empty, `/etc` only the 7 carve-outs present; `/proc` shows 5 sandbox pids and not a host canary process; `/dev` 14 standard entries, no block devices; `NoNewPrivs: 1`, `CapEff: 0`, seccomp on; `unshare -r` denied; `/run/docker.sock` and the user D-Bus unreachable. **`/sys` is the host's, read-only**: it shows host interface names (`docker0`, `wlp2s0`, …) |
 | (l) private `HOME`/XDG/`TMPDIR` | **pass** | all seven point into the task home and are writable; `/tmp` is private; no `SSH_AUTH_SOCK`, D-Bus, display or token variables inside |
 | (m) project config can't widen the policy | **pass** | with the guard flags a planted `.claude/settings.json` + `settings.local.json` (allow rules, `bypassPermissions`, hooks) and `.mcp.json` did nothing, and the Bash call still came to IGris. Control without the flags: the hook ran, the MCP server started and the Bash call skipped IGris |
@@ -55,7 +55,7 @@ PASS h  no write to another task's req/; no hard link across the bind; a symlink
 INFO h  hard links inside the worktree are possible (same mount), so D87 re-checks link counts before IGris reads or commits
 PASS i  the real home is unchanged; protected config names blocked, missing ones included
 INFO i  a link's own name in the config dir can be replaced (srt guards its target), so the config dir is rebuilt before each launch
-SKIP j  no IGRIS_SPIKE_OAUTH_TOKEN (make one with 'claude setup-token'; see RESULTS.md for how to pass it safely)
+SKIP j  no IGRIS_SPIKE_OAUTH_TOKEN (run separately with a token: see below)
 PASS k  root-deny: /opt /srv /mnt /var /root empty; no host process in /proc; no block devices; no nested userns; no_new_privs, no capabilities; 2 host sockets unreachable
 INFO k  visible: /dev 14 standard entries; /proc 5 sandbox pids; /sys is the host's, read-only (shows host interface names: br-ce809d62a804 docker0 lo veth5299957 wlp2s0 )
 PASS l  HOME, XDG_{CONFIG,DATA,STATE,CACHE,RUNTIME} and TMPDIR are task-private and writable; /tmp is private; no host session variables
@@ -79,7 +79,18 @@ spikes/0a-linux.sh j
 unset IGRIS_SPIKE_OAUTH_TOKEN
 ```
 
-What j checks: (1) the token authenticates without `--bare`, with no credentials file; (2–3) masked by srt, the agent sees only a `fake_value_…` sentinel in its variable and in every visible `/proc/*/environ`, and the turn still works; (4) a request with the masked header to another allowed host (a local echo server) carries only the sentinel; (5) with a dummy `ANTHROPIC_API_KEY` next to the token, which one Claude uses (recorded; IGris starts agents with a cleared environment anyway). Step (6) is by hand: revoke the token where Claude lists your authorized tokens (exact place UNVERIFIED), then confirm `claude -p hi` still works in a normal terminal on your own login and `spikes/0a-linux.sh j` now fails j1. D85 stays PROPOSED until all of this passes.
+Result (Rafet's run, Claude Code 2.1.349):
+
+```
+PASS j  1: the setup-token authenticates without --bare (no credentials file)
+PASS j  2-3: masked: the agent sees only a sentinel (variable and /proc), and the turn works
+PASS j  4: a request to another host carried only the sentinel (plain HTTP, not in injectHosts)
+INFO j  5: with a dummy ANTHROPIC_API_KEY next to the token, apiKeySource=ANTHROPIC_API_KEY, turn failed: IGris starts agents with a cleared environment
+```
+
+Revocation (6), by hand: after revoking the token, `claude -p hi` in a normal terminal still answered on Rafet's own login, and the same run gave `FAIL j 1` and `FAIL j 2-3` with Claude's own message `Failed to authenticate: OAuth token revoked. Set CLAUDE_CODE_OAUTH_TOKEN to a new token from `claude setup-token`…`. Check 4 still passed (it doesn't need a valid token). So the token is separate from the interactive login and can be cut off on its own. D85 is settled.
+
+What j checks: (1) the token authenticates without `--bare`, with no credentials file; (2–3) masked by srt, the agent sees only a `fake_value_…` sentinel in its variable and in every visible `/proc/*/environ`, and the turn still works; (4) a request with the masked header to another allowed host (a local echo server) carries only the sentinel; (5) with a dummy `ANTHROPIC_API_KEY` next to the token, which one Claude uses (recorded; IGris starts agents with a cleared environment anyway). Step (6) is by hand: revoke the token where Claude lists your authorized tokens (exact place UNVERIFIED), then confirm `claude -p hi` still works in a normal terminal on your own login and `spikes/0a-linux.sh j` now fails j1. D85 was settled by this run.
 
 ### Claude's own folders
 
@@ -104,7 +115,8 @@ The first version re-allowed reading and writing all of `~/.claude`, `~/.claude.
 
 ### Open
 
-- **Token refresh** under the credentials-file mask (D78): the sandbox can't write the real file and holds sentinels; a refresh inside could leave the user's own login with a rotated-out token. Check (j) is meant to make this moot (D85); until it passes, this risk stands.
+- ~~Token refresh under the credentials-file mask (D78)~~: moot since D85. The setup-token lasts a year and nothing refreshes inside the sandbox; the file mask stays a fallback only.
+- **Claude Code updated itself to 2.1.349 during the spike** (PLAN §7 pins 2.1.347; d–m ran on 2.1.348, j on 2.1.349). The version pin and the post-update check of C§7.3 matter: M4 records the tested version per run.
 - **`/sys`** shows host hardware and interface names. srt doesn't deny it with `/`; whether `/sys/class/net` and friends can be denied without breaking runtimes is for T17.
 - **Git inside the sandbox:** a worktree's `.git` file points into the main repo's `.git/worktrees/`, which the root-deny policy hides, so `git status` inside fails (checked: `fatal: gitfile does not point to a valid repository`). T17/T20 must decide what to expose (read-only) for agents that use git.
 - The D32 `--bare` question (no key here).
