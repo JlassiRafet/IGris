@@ -248,6 +248,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "igris-workspace"
+version = "0.1.0"
+dependencies = [
+ "igris-contracts",
+ "igris-sandbox",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
