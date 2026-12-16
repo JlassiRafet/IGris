@@ -1,0 +1,5 @@
+{"event": {"type": "started", "session_id": null, "version": "fake", "capabilities": {}}}
+{"event": {"type": "text", "delta": "This is the fake agent. It writes one file and finishes.\n"}}
+{"event": {"type": "tool_use", "kind": "edit", "title": "Write", "detail": "IGRIS_FAKE.md"}}
+{"write": {"path": "IGRIS_FAKE.md", "content": "Written by the IGris fake agent.\n"}}
+{"event": {"type": "turn_ended", "outcome": {"type": "completed"}}}
