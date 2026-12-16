@@ -1,0 +1,18 @@
+# Task 0B: throwaway. Delete this file after the run (PLAN §6).
+name: spike-macos
+on:
+  workflow_dispatch:
+  push:
+    branches: [task/0b-macos-spike]
+permissions:
+  contents: read
+jobs:
+  spike:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install fswatch coreutils jq
+      - run: spikes/0b-macos.sh 2>&1 | tee spikes-0b.txt
+      - uses: actions/upload-artifact@v7
+        with: { name: spike-0b, path: spikes-0b.txt }
