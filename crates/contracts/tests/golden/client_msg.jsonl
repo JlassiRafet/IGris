@@ -1,0 +1,20 @@
+{"id":1,"type":"hello","proto":1,"client":"tui"}
+{"id":2,"type":"subscribe","task":null,"since_seq":0}
+{"id":3,"type":"subscribe","task":"fix-login-bug-1a2b","since_seq":42}
+{"id":4,"type":"message","task":"fix-login-bug-1a2b","text":"also add a test"}
+{"id":5,"type":"answer","card":"c5","answer":"allow_once","from":"tui"}
+{"id":6,"type":"answer","card":"c5","answer":"allow_for_task","from":"tui"}
+{"id":7,"type":"answer","card":"c5","answer":"deny","from":"cli"}
+{"id":8,"type":"answer","card":"c5","answer":"deny_and_cancel","from":"cli"}
+{"id":9,"type":"land","task":"fix-login-bug-1a2b","commit":"def456","anyway":false}
+{"id":10,"type":"drop","task":"fix-login-bug-1a2b"}
+{"id":11,"type":"stop","task":"fix-login-bug-1a2b"}
+{"id":12,"type":"list_tasks"}
+{"id":13,"type":"export","task":"fix-login-bug-1a2b"}
+{"id":14,"type":"cleanup_scan"}
+{"id":15,"type":"cleanup_run","items":["/d/worktrees/old"]}
+{"id":16,"type":"shutdown","keep_tasks":true}
+{"id":17,"type":"start_task","repo":"/r","text":"Fix the login bug","mode":"build","agent":{"type":"fake"},"model":"haiku"}
+{"id":18,"type":"start_task","repo":"/r","text":"Fix the login bug","mode":"plan","agent":{"type":"claude"},"model":"haiku"}
+{"id":19,"type":"start_task","repo":"/r","text":"Fix the login bug","mode":"ask","agent":{"type":"codex"},"model":"haiku"}
+{"id":20,"type":"start_task","repo":"/r","text":"Fix the login bug","mode":"review","agent":{"type":"acp","name":"opencode"},"model":"haiku"}
