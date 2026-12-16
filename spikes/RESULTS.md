@@ -22,7 +22,7 @@ The sandbox policy under test is the one PLAN §2.4 describes: root-deny with ca
 | (b) `ans/` is read-only inside | **pass** | create, overwrite, delete, symlink, move-in all fail |
 | (c) inotify inside sees a host-written answer | **pass** | |
 | (d) `claude -p` with the C§7.3 flags runs inside srt on the plan login | **pass** | under root-deny; the Bash call went through the mailbox; `{"behavior":"allow"}` ran it, a deny with `message` stopped it |
-| (e) `--bare` with an API key loads the repo CLAUDE.md? | **skipped** | no key |
+| (e) `--bare` with an API key loads the repo CLAUDE.md? | **partial** (run by Rafet, 16 Dec, 2.1.349) | with `ANTHROPIC_API_KEY` masked, the agent saw only a sentinel (variable and `/proc`) and `apiKeySource: ANTHROPIC_API_KEY`; the API answered `Credit balance is too low`, which it gives only to an accepted key (a dummy key gets `Invalid API key`, j5). So masking and injection work, but no turn ran: the CLAUDE.md question (D32) and the approval path under `--bare` are still open |
 | (f) reads | **pass** | all 8 canaries unreadable and unchanged under both the task and Claude settings; 9 and 17 real paths blocked (incl. `~/.claude/projects`, `history.jsonl`, `settings.json`, `~/.claude.json`, other Claude versions). Untested here: `~/.ssh` (empty), `~/.aws`, `~/.netrc`. Reference: `~` alone leaves the runtime dir and `/tmp` readable |
 | (g) Claude with the credentials file masked | **pass** | the agent reads a masked file; the turn works |
 | (h) cross-task and links | **pass** | no write to task B's `req/`; a hard link across the bind fails; a symlink in its own `req/` is rejected by lstat. A hard link *inside* the worktree is possible (D87) |

@@ -503,7 +503,12 @@ check_e() { # D32 and D85's API-key path: --bare with ANTHROPIC_API_KEY masked b
   log "e inside: $seen"
   CREDS_LINK=0 run_claude e "$W/e.json" 1 --bare
   SB_ENV=()
-  if ! claude_ok e; then res e FAIL "the --bare turn with the masked API key failed (log: claude run e)"
+  local why; why=$(jq -r 'select(.type=="result") | .result' "$W/e.jsonl" 2>/dev/null | head -1)
+  if [ "$why" = "Credit balance is too low" ]; then
+    # The API answers this only after accepting the key (a bad key gets "Invalid API key", as in j5).
+    [ "$seen" = "var=masked proc=none" ] && res e INFO "the masked key reached the API and was accepted, but the account has no credits: no turn ran, D32 still open"
+    [ "$seen" != "var=masked proc=none" ] && res e FAIL "the agent saw the key: $seen"
+  elif ! claude_ok e; then res e FAIL "the --bare turn with the masked API key failed: ${why:-no result} (log: claude run e)"
   elif [ "$seen" != "var=masked proc=none" ]; then res e FAIL "the agent saw the key: $seen"
   else res e PASS "--bare with ANTHROPIC_API_KEY masked: the agent sees only a sentinel, the turn and its approval work"; fi
   if jq -e 'select(.type=="result") | .result | test("PINEAPPLE")' "$W/e.jsonl" >/dev/null 2>&1; then res e PASS "D32: --bare loaded the repo CLAUDE.md"
