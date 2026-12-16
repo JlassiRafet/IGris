@@ -1,0 +1,6 @@
+{"event": {"type": "started", "session_id": "fake-1", "version": "fake", "capabilities": {}}}
+{"event": {"type": "text", "delta": "Fixing the greeting.\n"}}
+{"event": {"type": "tool_use", "kind": "edit", "title": "Edit", "detail": "src/hello.txt"}}
+{"write": {"path": "src/hello.txt", "content": "hello\nworld\n"}}
+{"event": {"type": "usage", "cost_usd": 0.01, "estimate": true, "input_tokens": 100, "output_tokens": 20}}
+{"event": {"type": "turn_ended", "outcome": {"type": "completed"}}}
