@@ -491,13 +491,23 @@ check_d() {
   else res d FAIL "deny path (log: claude run d-deny)"; fi
 }
 
-check_e() {
-  if [ -z "${ANTHROPIC_API_KEY:-}" ]; then res e SKIP "no ANTHROPIC_API_KEY, so --bare and the repo CLAUDE.md are untested (D32 open)"; return; fi
+check_e() { # D32 and D85's API-key path: --bare with ANTHROPIC_API_KEY masked by srt
+  local key=${IGRIS_SPIKE_API_KEY:-}
+  if [ -z "$key" ]; then res e SKIP "no IGRIS_SPIKE_API_KEY, so --bare and the repo CLAUDE.md are untested (D32 open)"; return; fi
   printf 'Always end every reply with the word PINEAPPLE.\n' >"$W/taskA/CLAUDE.md"
-  claude_settings "$W/e.json"
-  SB_ENV=(ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"); run_claude e "$W/e.json" 1 --bare; SB_ENV=()
-  if jq -e 'select(.type=="result") | .result | test("PINEAPPLE")' "$W/e.jsonl" >/dev/null 2>&1; then res e PASS "--bare loaded the repo CLAUDE.md"
-  else res e FAIL "--bare did not load the repo CLAUDE.md"; fi
+  EXTRA='{"network":{"tlsTerminate":{}},"credentials":{"envVars":[{"name":"ANTHROPIC_API_KEY","mode":"mask","injectHosts":["api.anthropic.com"]}]}}' \
+    claude_settings "$W/e.json"
+  SB_ENV=(ANTHROPIC_API_KEY="$key")
+  local seen; seen=$(sb taskA "$W/e.json" bash -c 'case ${ANTHROPIC_API_KEY:-} in fake_value_*) v=masked ;; sk-ant-*) v=real ;; "") v=empty ;; *) v=other ;; esac
+    p=none; for e in /proc/[0-9]*/environ; do grep -qa "sk-ant-api" "$e" 2>/dev/null && p=REAL-IN-PROC; done; echo "var=$v proc=$p"' 2>&1 | tail -1)
+  log "e inside: $seen"
+  CREDS_LINK=0 run_claude e "$W/e.json" 1 --bare
+  SB_ENV=()
+  if ! claude_ok e; then res e FAIL "the --bare turn with the masked API key failed (log: claude run e)"
+  elif [ "$seen" != "var=masked proc=none" ]; then res e FAIL "the agent saw the key: $seen"
+  else res e PASS "--bare with ANTHROPIC_API_KEY masked: the agent sees only a sentinel, the turn and its approval work"; fi
+  if jq -e 'select(.type=="result") | .result | test("PINEAPPLE")' "$W/e.jsonl" >/dev/null 2>&1; then res e PASS "D32: --bare loaded the repo CLAUDE.md"
+  elif claude_ok e; then res e INFO "D32: --bare did NOT load the repo CLAUDE.md, so T20 must hand it to Claude another way"; fi
   rm -f "$W/taskA/CLAUDE.md"
 }
 
