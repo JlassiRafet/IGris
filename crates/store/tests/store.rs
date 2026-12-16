@@ -1,0 +1,227 @@
+use std::path::{Path, PathBuf};
+
+use igris_contracts::*;
+use igris_store::*;
+
+const T0: &str = "2026-12-16T20:00:00Z";
+const T1: &str = "2026-12-16T20:05:00Z";
+
+fn new_task(id: &str, agent: AgentKind) -> NewTask {
+    NewTask {
+        id: id.into(),
+        repo: PathBuf::from("/r/app"),
+        text: "Fix the login bug".into(),
+        mode_guessed: Some(Mode::Build),
+        mode_sent: Mode::Build,
+        agent,
+        model: Some("haiku".into()),
+        tier: Some(Tier::Light),
+        created_at: T0.into(),
+    }
+}
+
+fn db(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().join("igris.db")
+}
+
+fn note(n: u32) -> TaskEvent {
+    TaskEvent::Note(format!("n{n}"))
+}
+
+#[test]
+fn data_survives_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let card = Card {
+        id: "c1".into(),
+        task: "fix-1a2b".into(),
+        kind: CardKind::Land {
+            commit: "def".into(),
+            overall: Overall::Verified,
+            flags: vec![],
+        },
+    };
+    let key = ApprovalKey("execute|cargo test|/w".into());
+    {
+        let s = Store::open(&db(&dir)).unwrap();
+        s.insert_task(&new_task(
+            "fix-1a2b",
+            AgentKind::Acp {
+                name: "opencode".into(),
+            },
+        ))
+        .unwrap();
+        s.set_worktree(
+            "fix-1a2b",
+            &Worktree {
+                path: "/r/app/.igris/worktrees/fix-1a2b".into(),
+                branch: "igris/fix-1a2b".into(),
+                base: "abc".into(),
+            },
+            T1,
+        )
+        .unwrap();
+        s.set_final_commit("fix-1a2b", "def", T1).unwrap();
+        s.set_agent_session("fix-1a2b", "sess-1", T1).unwrap();
+        s.set_cost("fix-1a2b", 0.25, true, T1).unwrap();
+        s.append_event("fix-1a2b", T1, &TaskEvent::State(TaskState::Running))
+            .unwrap();
+        s.open_card(&card, T1).unwrap();
+        s.allow("fix-1a2b", &key).unwrap();
+    }
+    let s = Store::open(&db(&dir)).unwrap();
+    let t = s.task("fix-1a2b").unwrap();
+    assert_eq!(
+        t.agent,
+        AgentKind::Acp {
+            name: "opencode".into()
+        }
+    );
+    assert_eq!(
+        (t.state, t.mode_sent, t.tier),
+        (TaskState::Queued, Mode::Build, Some(Tier::Light))
+    );
+    assert_eq!(t.branch.as_deref(), Some("igris/fix-1a2b"));
+    assert_eq!(t.final_commit.as_deref(), Some("def"));
+    assert_eq!((t.cost_usd, t.cost_estimate), (Some(0.25), Some(true)));
+    assert_eq!(t.repo, Path::new("/r/app"));
+    assert_eq!(s.tasks().unwrap(), vec![t]);
+    assert_eq!(
+        s.events_since("fix-1a2b", 0).unwrap()[0].event,
+        TaskEvent::State(TaskState::Running)
+    );
+    assert_eq!(s.open_cards("fix-1a2b").unwrap(), vec![card]);
+    assert!(s.is_allowed("fix-1a2b", &key).unwrap());
+    assert!(
+        !s.is_allowed("fix-1a2b", &ApprovalKey("execute|cargo test|/other".into()))
+            .unwrap()
+    );
+}
+
+#[test]
+fn seq_order_holds_per_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&db(&dir)).unwrap();
+    s.insert_task(&new_task("a-0001", AgentKind::Fake)).unwrap();
+    s.insert_task(&new_task("b-0002", AgentKind::Fake)).unwrap();
+    for n in 1..=100 {
+        assert_eq!(
+            s.append_event("a-0001", T1, &note(n)).unwrap(),
+            u64::from(n)
+        );
+        if n % 10 == 0 {
+            s.append_event("b-0002", T1, &note(n)).unwrap();
+        }
+    }
+    let later = s.events_since("a-0001", 50).unwrap();
+    assert_eq!(
+        later.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        (51..=100).collect::<Vec<_>>()
+    );
+    assert_eq!(later[0].event, note(51));
+    assert_eq!(s.events_since("b-0002", 0).unwrap().len(), 10);
+    assert!(s.events_since("a-0001", u64::MAX).unwrap().is_empty());
+}
+
+#[test]
+fn recover_interrupts_only_unfinished_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&db(&dir)).unwrap();
+    for (id, state) in [
+        ("run-0001", TaskState::Running),
+        ("needs-0002", TaskState::NeedsYou),
+        ("land-0003", TaskState::Landed),
+        ("drop-0004", TaskState::Dropped),
+    ] {
+        s.insert_task(&new_task(id, AgentKind::Claude)).unwrap();
+        s.set_state(id, state, T0).unwrap();
+    }
+    let mut ids = s.recover(T1).unwrap();
+    ids.sort();
+    assert_eq!(ids, ["needs-0002", "run-0001"]);
+    let run = s.task("run-0001").unwrap();
+    assert_eq!(
+        (run.state, run.ended_at.as_deref()),
+        (TaskState::Interrupted, Some(T1))
+    );
+    let landed = s.task("land-0003").unwrap();
+    assert_eq!(
+        (landed.state, landed.ended_at.as_deref()),
+        (TaskState::Landed, Some(T0))
+    );
+    assert!(s.recover(T1).unwrap().is_empty());
+}
+
+#[test]
+fn unknown_user_version_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Store::open(&db(&dir)).unwrap());
+    rusqlite::Connection::open(db(&dir))
+        .unwrap()
+        .pragma_update(None, "user_version", 99)
+        .unwrap();
+    match Store::open(&db(&dir)) {
+        Err(StoreError::UnknownVersion {
+            found: 99,
+            known: 1,
+        }) => {}
+        Err(e) => panic!("wrong error: {e}"),
+        Ok(_) => panic!("opened a database from a newer IGris"),
+    }
+}
+
+#[test]
+fn a_card_is_answered_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&db(&dir)).unwrap();
+    s.insert_task(&new_task("t-0001", AgentKind::Fake)).unwrap();
+    s.open_card(
+        &Card {
+            id: "c1".into(),
+            task: "t-0001".into(),
+            kind: CardKind::Risk,
+        },
+        T0,
+    )
+    .unwrap();
+    assert!(
+        s.answer_card("c1", Answer::Deny, "user", "tui", T1)
+            .unwrap()
+    );
+    assert!(
+        !s.answer_card("c1", Answer::AllowOnce, "user", "tui", T1)
+            .unwrap()
+    );
+    assert!(
+        !s.answer_card("nope", Answer::AllowOnce, "user", "tui", T1)
+            .unwrap()
+    );
+    assert!(s.open_cards("t-0001").unwrap().is_empty());
+}
+
+#[test]
+fn missing_task_and_foreign_keys_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&db(&dir)).unwrap();
+    assert!(matches!(s.task("ghost"), Err(StoreError::NoTask(_))));
+    assert!(matches!(
+        s.set_state("ghost", TaskState::Running, T0),
+        Err(StoreError::NoTask(_))
+    ));
+    assert!(s.append_event("ghost", T0, &note(1)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn database_files_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&db(&dir)).unwrap();
+    s.insert_task(&new_task("t-0001", AgentKind::Fake)).unwrap();
+    for f in ["igris.db", "igris.db-wal"] {
+        let mode = std::fs::metadata(dir.path().join(f))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{f}");
+    }
+}
