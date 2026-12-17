@@ -1,11 +1,18 @@
 mod client;
 mod out;
 
+use std::collections::VecDeque;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use igris_contracts::{AgentKind, ClientMsg, CoreMsg, Mode, Problem, TaskEvent, TaskState};
+use igris_contracts::{
+    AgentKind, Answer, Card, CardKind, ClientMsg, CoreMsg, Mode, PermissionRequest, Problem,
+    TaskEvent, TaskState, ToolKind,
+};
+use igris_core::text::clean;
+use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 
 use crate::client::{Client, connect, gone};
 use crate::out::{Steps, Word, finish, problem, problem_of};
@@ -22,7 +29,7 @@ struct Cli {
 enum Command {
     /// Print the version
     Version,
-    /// Run one task up to Ready (temporary until the TUI)
+    /// Run one task, answer its cards, then land, keep or drop it (temporary until the TUI)
     Run {
         /// What the agent should do
         task: String,
@@ -73,7 +80,12 @@ fn block_on(f: impl Future<Output = ExitCode>) -> ExitCode {
         .enable_all()
         .build()
     {
-        Ok(rt) => rt.block_on(f),
+        Ok(rt) => {
+            let code = rt.block_on(f);
+            // A stdin read can't be cancelled (tokio docs); don't wait for one at exit.
+            rt.shutdown_background();
+            code
+        }
         Err(e) => {
             problem(&problem_of(
                 "IGris couldn't start.",
@@ -115,10 +127,6 @@ fn step(s: TaskState) -> Option<(u8, &'static str)> {
         TaskState::Queued => Some((1, "Waiting for a free agent slot")),
         TaskState::Preparing => Some((2, "Making the worktree")),
         TaskState::Running => Some((3, "Agent working")),
-        TaskState::NeedsYou => Some((
-            3,
-            "Agent waiting for an answer (answering arrives with the TUI)",
-        )),
         _ => None,
     }
 }
@@ -155,34 +163,61 @@ async fn run(text: String, agent: Agent, repo: PathBuf) -> ExitCode {
     {
         return failed(&p);
     }
+    let mut input = BufReader::new(tokio::io::stdin()).lines();
+    // Messages that arrived while waiting for a reply; handled before reading more.
+    let mut pending = VecDeque::new();
     let mut steps = Steps::new(3);
     let mut shown = None;
     let mut last_note = None;
+    let mut land = None;
     loop {
-        let msg = tokio::select! {
-            m = c.recv() => m,
-            _ = tokio::signal::ctrl_c() => {
-                steps.cut();
-                let _ = c.send(ClientMsg::Stop { task: id.clone() }).await;
-                println!("Stopping task {id}.");
-                return finish(Word::Interrupted);
+        let msg = match pending.pop_front() {
+            Some(m) => m,
+            None => {
+                let m = tokio::select! {
+                    m = c.recv() => m,
+                    _ = tokio::signal::ctrl_c() => {
+                        steps.cut();
+                        return stop(&mut c, &id, "").await;
+                    }
+                };
+                match m {
+                    Ok(Some(m)) => m,
+                    Ok(None) | Err(_) => {
+                        steps.cut();
+                        problem(&problem_of(
+                            "The IGris core stopped while the task was running.",
+                            "It crashed or was killed; the task is marked interrupted.",
+                            format!("Run the task again; `igris export {id}` shows what it did."),
+                        ));
+                        return finish(Word::Interrupted);
+                    }
+                }
             }
         };
         let event = match msg {
-            Ok(Some(CoreMsg::Event { event, .. })) => event,
-            Ok(Some(_)) => continue,
-            Ok(None) | Err(_) => {
-                steps.cut();
-                problem(&problem_of(
-                    "The IGris core stopped while the task was running.",
-                    "It crashed or was killed; the task is marked interrupted.",
-                    format!("Run the task again; `igris export {id}` shows what it did."),
-                ));
-                return finish(Word::Interrupted);
+            CoreMsg::Card(card) if card.task == id => {
+                match &card.kind {
+                    CardKind::Permission(req) => {
+                        steps.cut();
+                        shown = None;
+                        if let Some(code) =
+                            permission(&mut c, &id, &card, req, &mut input, &mut pending).await
+                        {
+                            return code;
+                        }
+                    }
+                    CardKind::Land { .. } => land = Some(card),
+                    _ => {}
+                }
+                continue;
             }
+            CoreMsg::Event { event, .. } => event,
+            _ => continue,
         };
         match event {
             TaskEvent::Note(n) => last_note = Some(n),
+            TaskEvent::State(TaskState::NeedsYou) => {}
             TaskEvent::State(s) => {
                 if let Some((n, label)) = step(s) {
                     if shown != Some(n) {
@@ -193,10 +228,12 @@ async fn run(text: String, agent: Agent, repo: PathBuf) -> ExitCode {
                 }
                 steps.end();
                 return match s {
-                    TaskState::Ready => ready(&mut c, &id, last_note).await,
+                    TaskState::Ready => {
+                        ready(&mut c, &id, land, last_note, &mut input, &mut pending).await
+                    }
                     TaskState::Failed => failed(&problem_of(
                         format!("Task {id} failed."),
-                        last_note.unwrap_or_else(|| "The core didn't say why.".into()),
+                        last_note.map_or_else(|| "The core didn't say why.".into(), |n| clean(&n)),
                         format!("`igris export {id}` shows every step."),
                     )),
                     _ => {
@@ -215,14 +252,235 @@ fn failed(p: &Problem) -> ExitCode {
     finish(Word::Failed)
 }
 
-async fn ready(c: &mut Client, id: &str, note: Option<String>) -> ExitCode {
-    // The subscription keeps streaming, so the export sits among other messages.
-    let got = c
-        .call(ClientMsg::Export {
+/// Asks the core to stop the task and ends the run as interrupted.
+async fn stop(c: &mut Client, id: &str, why: &str) -> ExitCode {
+    let _ = c
+        .send(ClientMsg::Stop {
             task: id.to_owned(),
         })
-        .await
-        .unwrap_or_default();
+        .await;
+    println!("{why}Stopping task {id}.");
+    finish(Word::Interrupted)
+}
+
+enum Asked {
+    Word(&'static str),
+    /// stdin closed: no answer will ever come.
+    Closed,
+    CtrlC,
+}
+
+/// Reads one of `words` as a whole line. An empty line or another word asks again: there is
+/// no default, so a stray Enter or a closed pipe never answers.
+async fn ask(input: &mut Lines<BufReader<Stdin>>, words: &[&'static str]) -> Asked {
+    let piped = !std::io::stdin().is_terminal();
+    loop {
+        print!("Type {}, then Enter: ", words.join(", "));
+        let _ = std::io::stdout().flush();
+        let line = tokio::select! {
+            l = input.next_line() => l,
+            _ = tokio::signal::ctrl_c() => {
+                println!();
+                return Asked::CtrlC;
+            }
+        };
+        if piped {
+            println!();
+        }
+        let Ok(Some(line)) = line else {
+            return Asked::Closed;
+        };
+        let w = line.trim();
+        if let Some(word) = words.iter().find(|x| **x == w) {
+            return Asked::Word(word);
+        }
+        if w.is_empty() {
+            println!("Nothing was typed, and there is no default.");
+        } else {
+            println!("\"{}\" isn't one of the answers.", clean(w));
+        }
+    }
+}
+
+fn what(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Read => "read files",
+        ToolKind::Edit => "edit files",
+        ToolKind::Delete => "delete files",
+        ToolKind::Move => "move files",
+        ToolKind::Search => "search",
+        ToolKind::Execute => "run a command",
+        ToolKind::Fetch => "fetch from the network",
+        ToolKind::Other => "do something",
+    }
+}
+
+/// Shows a permission card whole and sends the typed answer. `Some` ends the run.
+async fn permission(
+    c: &mut Client,
+    id: &str,
+    card: &Card,
+    req: &PermissionRequest,
+    input: &mut Lines<BufReader<Stdin>>,
+    pending: &mut VecDeque<CoreMsg>,
+) -> Option<ExitCode> {
+    println!("Task {id} wants to {}:", what(req.kind));
+    if let Some(cmd) = &req.command {
+        println!("  command  {}", clean(cmd));
+    }
+    for p in &req.paths {
+        println!("  path     {}", clean(&p.to_string_lossy()));
+    }
+    println!("  in       {}", clean(&req.cwd.to_string_lossy()));
+    for h in &req.network_hosts {
+        println!("  network  {}", clean(h));
+    }
+    if !(req.raw.is_null() || req.raw.as_object().is_some_and(|o| o.is_empty())) {
+        println!("  details  {}", clean(&req.raw.to_string()));
+    }
+    println!(
+        "  once = allow this time · task = allow this exact request for the rest of this task\n  \
+         deny = refuse it · cancel = refuse it and stop the task"
+    );
+    let answer = match ask(input, &["once", "task", "deny", "cancel"]).await {
+        Asked::Word("once") => Answer::AllowOnce,
+        Asked::Word("task") => Answer::AllowForTask,
+        Asked::Word("deny") => Answer::Deny,
+        Asked::Word(_) => Answer::DenyAndCancel,
+        Asked::Closed => {
+            return Some(
+                stop(
+                    c,
+                    id,
+                    "No answer: input is closed, and the card stays unanswered. ",
+                )
+                .await,
+            );
+        }
+        Asked::CtrlC => return Some(stop(c, id, "").await),
+    };
+    let msg = ClientMsg::Answer {
+        card: card.id.clone(),
+        answer,
+        from: "cli".into(),
+    };
+    if let Err(p) = c.call_into(msg, pending).await {
+        return Some(failed(&p));
+    }
+    let said = match answer {
+        Answer::AllowOnce => "allowed once",
+        Answer::AllowForTask => "allowed for this task",
+        Answer::Deny => "denied",
+        Answer::DenyAndCancel => "denied; the task stops",
+    };
+    println!("Answered: {said}.");
+    None
+}
+
+/// At Ready: shows the land card and lands, keeps or drops the task.
+async fn ready(
+    c: &mut Client,
+    id: &str,
+    land: Option<Card>,
+    note: Option<String>,
+    input: &mut Lines<BufReader<Stdin>>,
+    pending: &mut VecDeque<CoreMsg>,
+) -> ExitCode {
+    let Some(mut card) = land else {
+        return ready_without_card(c, id, note).await;
+    };
+    loop {
+        let CardKind::Land {
+            commit,
+            task_branch,
+            task_commit,
+            target_branch,
+            target_commit,
+            flags,
+            ..
+        } = &card.kind
+        else {
+            unreachable!("only land cards are kept");
+        };
+        let target = clean(target_branch);
+        println!("Ready: branch {task_branch} at {task_commit}.");
+        println!("Land card:");
+        println!("  merge    {commit}");
+        println!("  of       {task_branch} at {task_commit}");
+        println!("  into     {target} at {target_commit}");
+        for f in flags {
+            println!("  flag     {}", clean(f));
+        }
+        println!("See exactly what lands: git diff {target_commit} {commit}");
+        println!(
+            "  land = move {target} to the merge · keep = decide later · drop = drop the task"
+        );
+        let word = match ask(input, &["land", "keep", "drop"]).await {
+            Asked::Word(w) => w,
+            Asked::Closed => {
+                println!("No answer: input is closed. Task {id} stays Ready; nothing landed.");
+                return finish(Word::Worked);
+            }
+            Asked::CtrlC => {
+                println!("Task {id} stays Ready; nothing landed.");
+                return finish(Word::Interrupted);
+            }
+        };
+        let task = id.to_owned();
+        let res = match word {
+            "keep" => {
+                println!("Kept: task {id} stays Ready on branch {task_branch} at {task_commit}.");
+                return finish(Word::Worked);
+            }
+            "drop" => c.call_into(ClientMsg::Drop { task }, pending).await,
+            _ => {
+                let msg = ClientMsg::Land {
+                    task,
+                    commit: commit.clone(),
+                    anyway: false,
+                };
+                c.call_into(msg, pending).await
+            }
+        };
+        match (word, res) {
+            ("drop", Ok(())) => {
+                println!("Dropped task {id}; branch {task_branch} stays.");
+                return finish(Word::Worked);
+            }
+            (_, Ok(())) => {
+                println!("Landed: {target} is now at {commit}.");
+                return finish(Word::Worked);
+            }
+            (_, Err(p)) => {
+                problem(&clean_problem(&p));
+                // A refused land may have replaced the card; show the newest one.
+                if let Some(newer) = pending.iter().rev().find_map(|m| match m {
+                    CoreMsg::Card(c) if c.task == id && matches!(c.kind, CardKind::Land { .. }) => {
+                        Some(c.clone())
+                    }
+                    _ => None,
+                }) {
+                    card = newer;
+                }
+            }
+        }
+    }
+}
+
+fn clean_problem(p: &Problem) -> Problem {
+    problem_of(clean(&p.what), clean(&p.why), clean(&p.fix))
+}
+
+async fn ready_without_card(c: &mut Client, id: &str, note: Option<String>) -> ExitCode {
+    let mut got = VecDeque::new();
+    let _ = c
+        .call_into(
+            ClientMsg::Export {
+                task: id.to_owned(),
+            },
+            &mut got,
+        )
+        .await;
     let record = got
         .into_iter()
         .find_map(|m| {
@@ -236,11 +494,9 @@ async fn ready(c: &mut Client, id: &str, note: Option<String>) -> ExitCode {
     let branch = record["branch"].as_str().unwrap_or("?");
     match record["final_commit"].as_str() {
         Some(commit) => println!("Ready: branch {branch} at {commit}."),
-        None => println!(
-            "Ready: branch {branch}; {}",
-            note.unwrap_or_else(|| "no commit.".into())
-        ),
+        None => println!("Ready: branch {branch}; no commit."),
     }
-    println!("Nothing was merged; landing arrives in a later version.");
+    let why = note.map_or_else(|| "nothing to land.".into(), |n| clean(&n));
+    println!("No land card: {why}");
     finish(Word::Worked)
 }

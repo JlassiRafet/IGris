@@ -76,6 +76,34 @@ impl Env {
             .unwrap()
     }
 
+    /// `igris run` with `input` on stdin, then stdin closed.
+    pub fn run_with(&self, text: &str, input: &str) -> Output {
+        let mut child = self
+            .igris()
+            .args(["run", text, "--repo"])
+            .arg(&self.repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    /// The task's state, from `igris export`.
+    pub fn state(&self, stdout: &str) -> String {
+        let id = task_id(stdout);
+        let out = self.igris().args(["export", &id]).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["state"].as_str().unwrap().to_owned()
+    }
+
     pub fn socket(&self) -> PathBuf {
         self.dir.path().join("run/igris/core.sock")
     }
@@ -119,6 +147,17 @@ impl Drop for Env {
 
 pub fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
+}
+
+/// The id from the `Task <id> started.` line.
+pub fn task_id(stdout: &str) -> String {
+    stdout
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("Task ")
+        .trim_end_matches(" started.")
+        .to_owned()
 }
 
 /// `(branch, commit)` from the `Ready: branch <b> at <c>.` line.

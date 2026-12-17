@@ -15,6 +15,8 @@ fn two_parallel_runs_reach_ready_with_a_commit_each_and_the_base_unchanged() {
             .args(["run", t, "--repo"])
             .arg(&e.repo)
             .env("NO_COLOR", "1")
+            // Closed stdin: the land card gets no answer and the task stays Ready.
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()

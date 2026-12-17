@@ -167,8 +167,7 @@ pub(crate) async fn open_card(sh: &Arc<Shared>, task: &str) -> Result<Card, Refu
         task: task.to_owned(),
         kind,
     };
-    sh.store().open_card(&card, &now()).map_err(store_err)?;
-    let _ = sh.tx.send(CoreMsg::Card(card.clone()));
+    sh.open_card(card.clone()).map_err(store_err)?;
     Ok(card)
 }
 

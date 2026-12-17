@@ -115,6 +115,15 @@ impl Shared {
         Ok(seq)
     }
 
+    /// Stores a new card and sends it to subscribers under the store lock, as `emit` does, so
+    /// a subscriber's backlog of open cards and its live feed never miss or repeat one.
+    pub(crate) fn open_card(&self, card: Card) -> Result<(), String> {
+        let store = self.store();
+        store.open_card(&card, &now()).map_err(|e| e.to_string())?;
+        let _ = self.tx.send(CoreMsg::Card(card));
+        Ok(())
+    }
+
     pub(crate) fn set_state(&self, task: &str, state: TaskState) -> Result<(), String> {
         self.store()
             .set_state(task, state, &now())
@@ -272,9 +281,6 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                     task: id.to_owned(),
                     kind: CardKind::Permission(req.clone()),
                 };
-                sh.store()
-                    .open_card(&card, &now())
-                    .map_err(|e| e.to_string())?;
                 let allowed = sh.store().is_allowed(id, &key).map_err(|e| e.to_string())?;
                 if allowed {
                     let from = sh
@@ -282,9 +288,14 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                         .get(id)
                         .and_then(|l| l.remembered.get(&key).cloned())
                         .unwrap_or_else(|| "allowed".into());
-                    sh.store()
-                        .answer_card(&card.id, Answer::AllowOnce, "remembered", &from, &now())
-                        .map_err(|e| e.to_string())?;
+                    // Opened and answered under one lock: no subscriber ever sees it open.
+                    {
+                        let store = sh.store();
+                        store.open_card(&card, &now()).map_err(|e| e.to_string())?;
+                        store
+                            .answer_card(&card.id, Answer::AllowOnce, "remembered", &from, &now())
+                            .map_err(|e| e.to_string())?;
+                    }
                     sh.emit(
                         id,
                         TaskEvent::Note(format!(
@@ -310,7 +321,7 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                         },
                     );
                 }
-                let _ = sh.tx.send(CoreMsg::Card(card));
+                sh.open_card(card)?;
                 sh.set_state(id, TaskState::NeedsYou)?;
             }
             AgentEvent::TurnEnded { outcome: o } => {

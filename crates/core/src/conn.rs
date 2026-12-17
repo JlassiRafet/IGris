@@ -1,7 +1,7 @@
 //! One client connection: `hello` first, then requests, each answered with its results and
 //! `ok`, or an `error`. Subscriptions stream stored events, then live ones.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use igris_contracts::{ClientMsg, CoreMsg, PROTO, Request, TaskId};
@@ -148,9 +148,9 @@ async fn next_line<R: AsyncBufRead + Unpin>(read: &mut R) -> Option<Result<Vec<u
     }
 }
 
-/// Sends the stored events after `since_seq` (of one task, or all), then live messages.
-/// Subscribing to live messages first and skipping what the backlog already sent means
-/// nothing is missed or sent twice.
+/// Sends the open cards and the stored events after `since_seq` (of one task, or all), then
+/// live messages. Subscribing to live messages first and skipping what the backlog already
+/// sent means nothing is missed or sent twice.
 fn subscribe(
     sh: &Arc<Shared>,
     task: Option<TaskId>,
@@ -160,6 +160,7 @@ fn subscribe(
     let mut live = sh.tx.subscribe();
     let mut backlog = Vec::new();
     let mut sent: HashMap<TaskId, u64> = HashMap::new();
+    let mut cards_sent: HashSet<String> = HashSet::new();
     {
         let store = sh.store();
         let tasks = match &task {
@@ -206,6 +207,22 @@ fn subscribe(
                 )
             })?;
             sent.insert(t.clone(), events.last().map_or(since_seq, |e| e.seq));
+            // Open cards first: they are what is waiting now, and a client that meets Ready in
+            // the history already holds the land card.
+            let cards = store.open_cards(&t).map_err(|e| {
+                (
+                    "store".to_string(),
+                    problem(
+                        "IGris couldn't read its task records.",
+                        e.to_string(),
+                        "Check the data folder.",
+                    ),
+                )
+            })?;
+            for c in cards {
+                cards_sent.insert(c.id.clone());
+                backlog.push(CoreMsg::Card(c));
+            }
             backlog.extend(events.into_iter().map(|e| CoreMsg::Event {
                 task: t.clone(),
                 seq: e.seq,
@@ -252,7 +269,9 @@ fn subscribe(
                     first && new
                 }
                 CoreMsg::Task(s) => task.as_ref().is_none_or(|x| *x == s.id),
-                CoreMsg::Card(c) => task.as_ref().is_none_or(|x| *x == c.task),
+                CoreMsg::Card(c) => {
+                    task.as_ref().is_none_or(|x| *x == c.task) && cards_sent.insert(c.id.clone())
+                }
                 CoreMsg::CardClosed { card } => task
                     .as_ref()
                     .is_none_or(|x| card.starts_with(&format!("{x}:"))),
