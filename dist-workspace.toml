@@ -17,3 +17,6 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+# release.yml's "Create GitHub Release" step is edited by hand (title and date); keep the
+# edit: `dist plan` accepts it and `dist generate` refuses to overwrite it.
+allow-dirty = ["ci"]
