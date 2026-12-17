@@ -317,7 +317,13 @@ async fn streamed_events_equal_stored_events() {
         since_seq: 3,
     })
     .await;
-    let first = late.recv().await.unwrap();
+    // Open cards come first (the land card here), then the events.
+    let first = loop {
+        match late.recv().await.unwrap() {
+            CoreMsg::Card(_) => {}
+            m => break m,
+        }
+    };
     assert!(matches!(first, CoreMsg::Event { seq: 4, .. }), "{first:?}");
 }
 
@@ -1047,4 +1053,47 @@ async fn a_task_without_a_commit_gets_no_land_card() {
         "nothing_to_land"
     );
     assert!(cards_in_db(&e.cfg, &id, "land").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_opened_before_the_subscribe_is_sent_exactly_once() {
+    let e = env(&a("p1"));
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "early card")).await).id;
+    // Wait until the card is open, with nobody subscribed.
+    while cards_in_db(&e.cfg, &id, "permission").is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: Some(id.clone()),
+        since_seq: 0,
+    })
+    .await;
+    // The backlog opens with the open cards, then the stored events.
+    let next = timeout(Duration::from_secs(2), sub.recv()).await;
+    let cards: Vec<Card> = match next {
+        Ok(Some(CoreMsg::Card(card))) => vec![card],
+        m => panic!("the open card wasn't in the backlog: {m:?}"),
+    };
+    c.call(ClientMsg::Answer {
+        card: cards[0].id.clone(),
+        answer: Answer::AllowOnce,
+        from: "test".into(),
+    })
+    .await;
+    loop {
+        match sub.recv().await.expect("closed") {
+            CoreMsg::Card(card) => assert!(
+                matches!(card.kind, CardKind::Land { .. }),
+                "a permission card came again: {card:?}"
+            ),
+            CoreMsg::Event {
+                event: TaskEvent::State(TaskState::Ready),
+                ..
+            } => break,
+            _ => {}
+        }
+    }
 }

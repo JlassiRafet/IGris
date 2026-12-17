@@ -1,5 +1,6 @@
 //! A connection to the core, starting the core in the background when none is running.
 
+use std::collections::VecDeque;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -123,22 +124,33 @@ impl Client {
 
     /// Sends a request; returns what came before its `ok`, or the core's problem.
     pub async fn call(&mut self, msg: ClientMsg) -> Result<Vec<CoreMsg>, Problem> {
+        let mut got = VecDeque::new();
+        self.call_into(msg, &mut got).await?;
+        Ok(got.into())
+    }
+
+    /// Like `call`, but keeps every other message in `pending`, on success and on error, so
+    /// events that arrive before the reply aren't lost.
+    pub async fn call_into(
+        &mut self,
+        msg: ClientMsg,
+        pending: &mut VecDeque<CoreMsg>,
+    ) -> Result<(), Problem> {
         let id = self.send(msg).await?;
-        let mut got = vec![];
         loop {
             match self
                 .recv()
                 .await?
                 .ok_or_else(|| gone("the connection closed".into()))?
             {
-                CoreMsg::Ok { id: i } if i == id => return Ok(got),
+                CoreMsg::Ok { id: i } if i == id => return Ok(()),
                 CoreMsg::Error {
                     id: Some(i),
                     problem,
                     ..
                 } if i == id => return Err(problem),
                 CoreMsg::Welcome { .. } => {}
-                m => got.push(m),
+                m => pending.push_back(m),
             }
         }
     }

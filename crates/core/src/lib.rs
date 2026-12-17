@@ -8,6 +8,7 @@ mod conn;
 mod engine;
 mod land;
 pub mod paths;
+pub mod text;
 mod util;
 
 use std::io;
