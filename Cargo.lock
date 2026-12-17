@@ -252,6 +252,7 @@ dependencies = [
  "igris-store",
  "igris-workspace",
  "nix",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",

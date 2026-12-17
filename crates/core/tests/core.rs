@@ -409,3 +409,215 @@ async fn cores_started_together_leave_exactly_one_running() {
     tokio::spawn(won.pop().unwrap().run());
     Client::connect(&e.cfg).await;
 }
+
+/// One `permission` line for a fake recording.
+fn perm(
+    id: &str,
+    kind: &str,
+    command: &str,
+    path: &str,
+    cwd: &str,
+    host: &str,
+    raw: &str,
+) -> String {
+    let hosts: Vec<&str> = if host.is_empty() { vec![] } else { vec![host] };
+    serde_json::json!({"event": {"type": "permission", "id": id, "kind": kind, "command": command,
+        "paths": [path], "cwd": cwd, "network_hosts": hosts, "raw": {"arg": raw}}})
+    .to_string()
+        + "\n"
+}
+
+fn a(id: &str) -> String {
+    perm(id, "execute", "cargo test", "src", ".", "", "x")
+}
+
+/// (id, answer, answered_by, answered_from) of every card of a task, in order.
+type CardRow = (String, Option<String>, Option<String>, Option<String>);
+
+fn cards_in_db(cfg: &Config, task: &str) -> Vec<CardRow> {
+    let db = rusqlite::Connection::open_with_flags(
+        cfg.paths.db(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut st = db
+        .prepare("SELECT id, answer, answered_by, answered_from FROM cards WHERE task_id = ?1 ORDER BY rowid")
+        .unwrap();
+    st.query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn allowed_in_db(cfg: &Config, task: &str) -> i64 {
+    let db = rusqlite::Connection::open_with_flags(
+        cfg.paths.db(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT COUNT(*) FROM allowed WHERE task_id = ?1",
+        [task],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Runs one task, answering its cards in order, until it ends. Returns the cards shown and
+/// the end state.
+async fn answer_in_order(
+    e: &Env,
+    text: &str,
+    answers: &[Answer],
+) -> (TaskId, Vec<Card>, TaskState) {
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, text)).await).id;
+    let mut shown = vec![];
+    loop {
+        match sub.recv().await.expect("closed") {
+            CoreMsg::Card(card) if card.task == id => {
+                let answer = *answers
+                    .get(shown.len())
+                    .unwrap_or_else(|| panic!("unexpected card {card:?}"));
+                shown.push(card.clone());
+                c.call(ClientMsg::Answer {
+                    card: card.id,
+                    answer,
+                    from: "test".into(),
+                })
+                .await;
+            }
+            CoreMsg::Event {
+                task,
+                event: TaskEvent::State(s),
+                ..
+            } if task == id
+                && matches!(s, TaskState::Ready | TaskState::Stopped | TaskState::Failed) =>
+            {
+                return (id, shown, s);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn allow_for_task_is_remembered_for_that_task_only() {
+    let rec = format!(
+        "{}{{\"write\": {{\"path\": \"a.txt\", \"content\": \"a\\n\"}}}}\n{}",
+        a("p1"),
+        a("p1")
+    );
+    let e = env(&rec);
+    start_core(&e.cfg).await;
+
+    let (t1, shown, end) = answer_in_order(&e, "first task", &[Answer::AllowForTask]).await;
+    assert_eq!(end, TaskState::Ready);
+    assert_eq!(shown.len(), 1, "the identical second request got a card");
+    let rows = cards_in_db(&e.cfg, &t1);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_ne!(
+        rows[0].0, rows[1].0,
+        "a repeated request id reused the card id"
+    );
+    assert_eq!(rows[0].2.as_deref(), Some("user"));
+    assert_eq!(
+        (
+            rows[1].1.as_deref(),
+            rows[1].2.as_deref(),
+            rows[1].3.as_deref()
+        ),
+        (
+            Some("allow_once"),
+            Some("remembered"),
+            Some(rows[0].0.as_str())
+        )
+    );
+    assert_eq!(allowed_in_db(&e.cfg, &t1), 1);
+
+    // Another task asks again, and allow-once isn't remembered.
+    let (t2, shown, end) =
+        answer_in_order(&e, "second task", &[Answer::AllowOnce, Answer::AllowOnce]).await;
+    assert_eq!((end, shown.len()), (TaskState::Ready, 2));
+    assert_eq!(allowed_in_db(&e.cfg, &t2), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn any_change_asks_again_and_denials_are_never_remembered() {
+    let text = "{\"event\": {\"type\": \"text\", \"delta\": \"step\\n\"}}\n";
+    let rec = [
+        a("p1"),
+        perm("p2", "execute", "cargo test --release", "src", ".", "", "x"),
+        perm("p3", "execute", "cargo test", "tests", ".", "", "x"),
+        perm("p4", "execute", "cargo test", "src", "sub", "", "x"),
+        perm("p5", "execute", "cargo test", "src", ".", "crates.io", "x"),
+        perm("p6", "execute", "cargo test", "src", ".", "", "y"),
+        perm("p7", "edit", "cargo test", "src", ".", "", "x"),
+        a("p1"), // remembered: no card
+        perm("p8", "delete", "rm x", "x", ".", "", "x"),
+        text.into(),
+        perm("p8", "delete", "rm x", "x", ".", "", "x"),
+        text.into(),
+        perm("p9", "fetch", "curl", "", ".", "example.com", "x"),
+    ]
+    .concat();
+    let e = env(&rec);
+    start_core(&e.cfg).await;
+    let answers = [
+        Answer::AllowForTask,
+        Answer::AllowOnce,
+        Answer::AllowOnce,
+        Answer::AllowOnce,
+        Answer::AllowOnce,
+        Answer::AllowOnce,
+        Answer::AllowOnce,
+        Answer::Deny,
+        Answer::Deny,
+        Answer::DenyAndCancel,
+    ];
+    let (id, shown, end) = answer_in_order(&e, "variants", &answers).await;
+    assert_eq!(shown.len(), answers.len(), "{shown:?}");
+    assert_eq!(end, TaskState::Stopped);
+    assert_eq!(
+        allowed_in_db(&e.cfg, &id),
+        1,
+        "only allow-for-task is remembered"
+    );
+    let rows = cards_in_db(&e.cfg, &id);
+    let remembered = rows
+        .iter()
+        .filter(|r| r.2.as_deref() == Some("remembered"))
+        .count();
+    assert_eq!((rows.len(), remembered), (answers.len() + 1, 1), "{rows:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_card_stays_open() {
+    let e = env(&a("p1"));
+    start_core(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "waits")).await).id;
+    while !matches!(sub.recv().await, Some(CoreMsg::Card(_))) {}
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let state = match &c.call(ClientMsg::ListTasks).await[..] {
+        [CoreMsg::Task(s)] => s.state,
+        m => panic!("{m:?}"),
+    };
+    assert_eq!(state, TaskState::NeedsYou);
+    let rows = cards_in_db(&e.cfg, &id);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, None, "the card was answered without anyone");
+    c.call(ClientMsg::Stop { task: id }).await;
+}
