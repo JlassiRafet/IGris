@@ -8,12 +8,25 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 
 use igris_contracts::{BaseChoice, Worktree};
 use igris_sandbox::paths::Root;
 
 const WORKTREES: &str = ".igris/worktrees";
 const EXCLUDE_LINE: &str = ".igris/";
+
+/// Serializes changes to git's worktree records and `info/exclude`: two `worktree add`s (or
+/// `prune`s) at once can read each other's half-written files and fail, and two exclude
+/// updates can drop the user's lines.
+// shortcut: one lock for every repo in this process; one core runs per user (`core.lock`), so
+// that covers IGris's own calls. Make it per repo if worktree setup ever becomes a bottleneck.
+static WORKTREE_LOCK: Mutex<()> = Mutex::new(());
+
+fn worktree_lock() -> MutexGuard<'static, ()> {
+    // The lock guards no data, so a panic while it was held leaves nothing to repair.
+    WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceError {
@@ -81,11 +94,14 @@ pub fn create(repo: &Path, task: &str, choice: BaseChoice) -> Result<Worktree> {
     check_task_id(task)?;
     let top = toplevel(repo)?;
     let base = git(&top, &["rev-parse", "HEAD"])?;
-    exclude_igris(&top)?;
-    Root::open(&top)?.create_dir_all(Path::new(WORKTREES))?;
     let rel = format!("{WORKTREES}/{task}");
     let branch = format!("igris/{task}");
-    git(&top, &["worktree", "add", "-q", "-b", &branch, &rel, &base])?;
+    {
+        let _lock = worktree_lock();
+        exclude_igris(&top)?;
+        Root::open(&top)?.create_dir_all(Path::new(WORKTREES))?;
+        git(&top, &["worktree", "add", "-q", "-b", &branch, &rel, &base])?;
+    }
     let path = top.join(&rel);
     if choice == BaseChoice::IncludeChanges {
         import_changes(&top, &path)?;
@@ -248,6 +264,7 @@ pub fn remove(repo: &Path, task: &str) -> Result<()> {
     check_task_id(task)?;
     let top = toplevel(repo)?;
     Root::open(&top.join(WORKTREES))?.remove_dir_all(Path::new(task))?;
+    let _lock = worktree_lock();
     git(&top, &["worktree", "prune"])?;
     Ok(())
 }
