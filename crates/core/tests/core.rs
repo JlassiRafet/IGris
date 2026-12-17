@@ -434,19 +434,24 @@ fn a(id: &str) -> String {
 /// (id, answer, answered_by, answered_from) of every card of a task, in order.
 type CardRow = (String, Option<String>, Option<String>, Option<String>);
 
-fn cards_in_db(cfg: &Config, task: &str) -> Vec<CardRow> {
+fn cards_in_db(cfg: &Config, task: &str, kind: &str) -> Vec<CardRow> {
     let db = rusqlite::Connection::open_with_flags(
         cfg.paths.db(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
     let mut st = db
-        .prepare("SELECT id, answer, answered_by, answered_from FROM cards WHERE task_id = ?1 ORDER BY rowid")
+        .prepare(
+            "SELECT id, answer, answered_by, answered_from FROM cards
+             WHERE task_id = ?1 AND kind = ?2 ORDER BY rowid",
+        )
         .unwrap();
-    st.query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
+    st.query_map([task, kind], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
 }
 
 fn allowed_in_db(cfg: &Config, task: &str) -> i64 {
@@ -481,7 +486,9 @@ async fn answer_in_order(
     let mut shown = vec![];
     loop {
         match sub.recv().await.expect("closed") {
-            CoreMsg::Card(card) if card.task == id => {
+            CoreMsg::Card(card)
+                if card.task == id && matches!(card.kind, CardKind::Permission(_)) =>
+            {
                 let answer = *answers
                     .get(shown.len())
                     .unwrap_or_else(|| panic!("unexpected card {card:?}"));
@@ -520,7 +527,7 @@ async fn allow_for_task_is_remembered_for_that_task_only() {
     let (t1, shown, end) = answer_in_order(&e, "first task", &[Answer::AllowForTask]).await;
     assert_eq!(end, TaskState::Ready);
     assert_eq!(shown.len(), 1, "the identical second request got a card");
-    let rows = cards_in_db(&e.cfg, &t1);
+    let rows = cards_in_db(&e.cfg, &t1, "permission");
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_ne!(
         rows[0].0, rows[1].0,
@@ -589,7 +596,7 @@ async fn any_change_asks_again_and_denials_are_never_remembered() {
         1,
         "only allow-for-task is remembered"
     );
-    let rows = cards_in_db(&e.cfg, &id);
+    let rows = cards_in_db(&e.cfg, &id, "permission");
     let remembered = rows
         .iter()
         .filter(|r| r.2.as_deref() == Some("remembered"))
@@ -616,8 +623,428 @@ async fn an_unanswered_card_stays_open() {
         m => panic!("{m:?}"),
     };
     assert_eq!(state, TaskState::NeedsYou);
-    let rows = cards_in_db(&e.cfg, &id);
+    let rows = cards_in_db(&e.cfg, &id, "permission");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1, None, "the card was answered without anyone");
     c.call(ClientMsg::Stop { task: id }).await;
+}
+
+impl Client {
+    /// Like `call`, but returns the error's code instead of panicking.
+    async fn try_call(&mut self, msg: ClientMsg) -> Result<Vec<CoreMsg>, String> {
+        let id = self.send(msg).await;
+        let mut got = vec![];
+        loop {
+            match self.recv().await.expect("closed") {
+                CoreMsg::Ok { id: i } if i == id => return Ok(got),
+                CoreMsg::Error {
+                    id: Some(i), code, ..
+                } if i == id => return Err(code),
+                m => got.push(m),
+            }
+        }
+    }
+}
+
+/// The parts of a land card the tests check.
+#[derive(Clone, Debug)]
+struct LandCard {
+    commit: String,
+    task_branch: String,
+    task_commit: String,
+    target_branch: String,
+    target_commit: String,
+    flags: Vec<String>,
+}
+
+fn land_card(m: &CoreMsg, task: &str) -> Option<LandCard> {
+    match m {
+        CoreMsg::Card(Card {
+            task: t,
+            kind:
+                CardKind::Land {
+                    commit,
+                    task_branch,
+                    task_commit,
+                    target_branch,
+                    target_commit,
+                    flags,
+                    ..
+                },
+            ..
+        }) if t == task => Some(LandCard {
+            commit: commit.clone(),
+            task_branch: task_branch.clone(),
+            task_commit: task_commit.clone(),
+            target_branch: target_branch.clone(),
+            target_commit: target_commit.clone(),
+            flags: flags.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// Starts a task and waits for Ready. Returns the subscriber, a client, the id and the land
+/// card that was open by then.
+async fn ready_task(e: &Env, text: &str) -> (Client, Client, TaskId, LandCard) {
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, text)).await).id;
+    let mut card = None;
+    loop {
+        let m = sub.recv().await.expect("closed");
+        if let Some(l) = land_card(&m, &id) {
+            card = Some(l);
+        }
+        if let CoreMsg::Event {
+            task,
+            event: TaskEvent::State(s),
+            ..
+        } = &m
+            && *task == id
+        {
+            assert_ne!(*s, TaskState::Failed);
+            if *s == TaskState::Ready {
+                return (sub, c, id, card.expect("Ready without a land card"));
+            }
+        }
+    }
+}
+
+async fn next_card(sub: &mut Client, task: &str) -> LandCard {
+    loop {
+        if let Some(l) = land_card(&sub.recv().await.expect("closed"), task) {
+            return l;
+        }
+    }
+}
+
+fn land(task: &str, commit: &str) -> ClientMsg {
+    ClientMsg::Land {
+        task: task.into(),
+        commit: commit.into(),
+        anyway: false,
+    }
+}
+
+fn hooks_write(repo: &Path, marker: &Path) {
+    for hook in [
+        "pre-merge-commit",
+        "post-merge",
+        "post-checkout",
+        "pre-commit",
+    ] {
+        let p = repo.join(".git/hooks").join(hook);
+        std::fs::write(
+            &p,
+            format!("#!/bin/sh\necho {hook} >> '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_land_card_binds_both_sides_and_land_moves_the_target_to_that_merge() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (_sub, mut c, id, card) = ready_task(&e, "land me").await;
+    let task_commit = git(&e.repo, &["rev-parse", &format!("igris/{id}")]);
+    assert_eq!(card.task_branch, format!("igris/{id}"));
+    assert_eq!(card.task_commit, task_commit);
+    assert_eq!(
+        (card.target_branch.as_str(), card.target_commit.as_str()),
+        ("main", e.base.as_str())
+    );
+    assert!(card.flags.is_empty(), "{:?}", card.flags);
+    assert_eq!(
+        git(&e.repo, &["rev-list", "--parents", "-n1", &card.commit]),
+        format!("{} {} {}", card.commit, e.base, task_commit)
+    );
+    assert_eq!(
+        git(&e.repo, &["rev-parse", "main"]),
+        e.base,
+        "Ready moved the target"
+    );
+
+    assert_eq!(
+        c.try_call(land(&id, &task_commit)).await.unwrap_err(),
+        "stale"
+    );
+    let marker = e.repo.parent().unwrap().join("hook-ran");
+    hooks_write(&e.repo, &marker);
+    c.call(land(&id, &card.commit)).await;
+    assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), card.commit);
+    assert_eq!(
+        git(
+            &e.repo,
+            &["rev-parse", &format!("{}^{{tree}}", card.commit)]
+        ),
+        git(&e.repo, &["rev-parse", &format!("{task_commit}^{{tree}}")])
+    );
+    assert_eq!(
+        std::fs::read_to_string(e.repo.join("out.txt")).unwrap(),
+        "done\n"
+    );
+    assert!(!marker.exists(), "a hook ran");
+    assert!(
+        !e.repo.join(".igris/worktrees").join(&id).exists(),
+        "worktree left"
+    );
+    assert_eq!(
+        git(&e.repo, &["rev-parse", &format!("igris/{id}")]),
+        task_commit,
+        "branch gone"
+    );
+    let rows = cards_in_db(&e.cfg, &id, "land");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].1.as_deref(), rows[0].2.as_deref()),
+        (Some("allow_once"), Some("user"))
+    );
+
+    assert_eq!(
+        c.try_call(land(&id, &card.commit)).await.unwrap_err(),
+        "landed"
+    );
+    assert_eq!(
+        c.try_call(ClientMsg::Drop { task: id.clone() })
+            .await
+            .unwrap_err(),
+        "ended"
+    );
+    assert_eq!(
+        git(&e.repo, &["rev-parse", "HEAD"]),
+        card.commit,
+        "landed twice"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_on_either_side_makes_the_card_stale_and_replaces_it() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (mut sub, mut c, id, card) = ready_task(&e, "moving sides").await;
+
+    // The target moves.
+    std::fs::write(e.repo.join("main.txt"), "m\n").unwrap();
+    git(&e.repo, &["add", "main.txt"]);
+    git(
+        &e.repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "main moves",
+        ],
+    );
+    let main2 = git(&e.repo, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        c.try_call(land(&id, &card.commit)).await.unwrap_err(),
+        "stale"
+    );
+    assert_eq!(
+        git(&e.repo, &["rev-parse", "HEAD"]),
+        main2,
+        "a stale land moved main"
+    );
+    let card2 = next_card(&mut sub, &id).await;
+    assert_eq!(card2.target_commit, main2);
+    assert_ne!(card2.commit, card.commit);
+
+    // The task branch moves.
+    let wt = e.repo.join(".igris/worktrees").join(&id);
+    std::fs::write(wt.join("more.txt"), "x\n").unwrap();
+    git(&wt, &["add", "more.txt"]);
+    git(
+        &wt,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "task moves",
+        ],
+    );
+    assert_eq!(
+        c.try_call(land(&id, &card2.commit)).await.unwrap_err(),
+        "stale"
+    );
+    let card3 = next_card(&mut sub, &id).await;
+    assert_eq!(card3.task_commit, git(&wt, &["rev-parse", "HEAD"]));
+
+    // A switched checkout is a moved target too.
+    git(
+        &e.repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "checkout",
+            "-q",
+            "-b",
+            "other",
+        ],
+    );
+    assert_eq!(
+        c.try_call(land(&id, &card3.commit)).await.unwrap_err(),
+        "stale"
+    );
+    let card4 = next_card(&mut sub, &id).await;
+    assert_eq!(card4.target_branch, "other");
+
+    c.call(land(&id, &card4.commit)).await;
+    for f in ["main.txt", "out.txt", "more.txt"] {
+        assert!(e.repo.join(f).exists(), "{f} missing after the land");
+    }
+    let replaced = cards_in_db(&e.cfg, &id, "land")
+        .iter()
+        .filter(|r| r.2.as_deref() == Some("igris"))
+        .count();
+    assert_eq!(replaced, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unlandable_repos_refuse_with_a_reason_and_change_nothing() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (_sub, mut c, id, card) = ready_task(&e, "refusals").await;
+    let co = |args: &[&str]| {
+        let mut a = vec!["-c", "core.hooksPath=/dev/null"];
+        a.extend_from_slice(args);
+        git(&e.repo, &a)
+    };
+
+    co(&["checkout", "-q", "--detach"]);
+    assert_eq!(
+        c.try_call(land(&id, &card.commit)).await.unwrap_err(),
+        "detached"
+    );
+    co(&["checkout", "-q", "main"]);
+
+    // An untracked file the land would overwrite: git refuses, the user's file stays.
+    std::fs::write(e.repo.join("out.txt"), "mine\n").unwrap();
+    assert_eq!(
+        c.try_call(land(&id, &card.commit)).await.unwrap_err(),
+        "merge_refused"
+    );
+    assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), e.base);
+    assert_eq!(
+        std::fs::read_to_string(e.repo.join("out.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(
+        cards_in_db(&e.cfg, &id, "land")[0].1,
+        None,
+        "the card closed"
+    );
+
+    // A committed conflict.
+    co(&["add", "out.txt"]);
+    co(&["commit", "-q", "-m", "conflict"]);
+    assert_eq!(
+        c.try_call(land(&id, &card.commit)).await.unwrap_err(),
+        "conflict"
+    );
+    assert_eq!(git(&e.repo, &["status", "--porcelain"]), "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn automation_changes_are_flagged_and_cant_land() {
+    let rec = r#"{"write": {"path": ".github/workflows/ci.yml", "content": "on: push\n"}}
+{"write": {"path": "src.txt", "content": "ok\n"}}
+"#;
+    let e = env(rec);
+    start_core(&e.cfg).await;
+    let (_sub, mut c, id, card) = ready_task(&e, "touches ci").await;
+    assert_eq!(card.flags, ["automation changed: .github/workflows/ci.yml"]);
+    assert_eq!(
+        c.try_call(land(&id, &card.commit)).await.unwrap_err(),
+        "automation"
+    );
+    assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), e.base);
+    c.call(ClientMsg::Drop { task: id.clone() }).await;
+    let rows = cards_in_db(&e.cfg, &id, "land");
+    assert_eq!(
+        (
+            rows[0].1.as_deref(),
+            rows[0].2.as_deref(),
+            rows[0].3.as_deref()
+        ),
+        (Some("deny"), Some("user"), Some("dropped"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ready_task_and_its_card_survive_a_restart_then_land() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (_sub, mut c, id, card) = ready_task(&e, "survives").await;
+    c.call(ClientMsg::Shutdown { keep_tasks: false }).await;
+    // The old core releases its lock and socket as it stops.
+    let mut core = None;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(k) = Core::bind(e.cfg.clone()).await {
+            core = Some(k);
+            break;
+        }
+    }
+    tokio::spawn(core.expect("the core didn't restart").run());
+
+    let mut old = Client::raw(&e.cfg).await;
+    old.send(ClientMsg::Hello {
+        proto: 1,
+        client: "0.1".into(),
+    })
+    .await;
+    assert!(matches!(old.recv().await, Some(CoreMsg::Error { code, .. }) if code == "proto"));
+
+    let mut c = Client::connect(&e.cfg).await;
+    let state = match &c.call(ClientMsg::ListTasks).await[..] {
+        [CoreMsg::Task(s)] => s.state,
+        m => panic!("{m:?}"),
+    };
+    assert_eq!(state, TaskState::Ready);
+    c.call(land(&id, &card.commit)).await;
+    assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), card.commit);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_without_a_commit_gets_no_land_card() {
+    let e = env("{\"event\": {\"type\": \"text\", \"delta\": \"nothing to do\\n\"}}\n");
+    start_core(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "no changes")).await).id;
+    loop {
+        let m = sub.recv().await.expect("closed");
+        assert!(land_card(&m, &id).is_none(), "a land card for nothing");
+        if matches!(
+            &m,
+            CoreMsg::Event {
+                event: TaskEvent::State(TaskState::Ready),
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    assert_eq!(
+        c.try_call(land(&id, "abc")).await.unwrap_err(),
+        "nothing_to_land"
+    );
+    assert!(cards_in_db(&e.cfg, &id, "land").is_empty());
 }

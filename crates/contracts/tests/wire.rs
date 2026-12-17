@@ -173,8 +173,12 @@ fn cards() -> Vec<Card> {
         CardKind::Permission(perm()),
         CardKind::Land {
             commit: "def456".into(),
+            task_branch: "igris/fix-login-bug-1a2b".into(),
+            task_commit: "abc123".into(),
+            target_branch: "main".into(),
+            target_commit: "fed789".into(),
             overall: Overall::Verified,
-            flags: vec![],
+            flags: vec!["automation changed: .github/workflows/ci.yml".into()],
         },
     ]
     .into_iter()

@@ -310,12 +310,13 @@ impl Store {
         )?)
     }
 
-    /// At core start: every task not in an end state becomes `Interrupted`. Returns their ids.
+    /// At core start: every task not in an end state becomes `Interrupted`, except Ready,
+    /// which runs nothing and keeps its land card. Returns their ids.
     pub fn recover(&self, at: &str) -> Result<Vec<TaskId>> {
         let ends = END_STATES.iter().map(text).collect::<Result<Vec<_>>>()?;
         let mut st = self.conn.prepare(
             "UPDATE tasks SET state = ?1, updated_at = ?2, ended_at = ?2
-             WHERE state NOT IN (?3, ?4, ?5, ?6, ?7) RETURNING id",
+             WHERE state NOT IN (?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
         )?;
         let ids = st.query_map(
             params![
@@ -325,7 +326,8 @@ impl Store {
                 ends[1],
                 ends[2],
                 ends[3],
-                ends[4]
+                ends[4],
+                text(&TaskState::Ready)?
             ],
             |r| r.get(0),
         )?;

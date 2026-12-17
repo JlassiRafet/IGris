@@ -1,4 +1,4 @@
-{"type":"welcome","proto":1,"core_version":"0.1.0"}
+{"type":"welcome","proto":2,"core_version":"0.1.0"}
 {"type":"ok","id":7}
 {"type":"error","id":null,"code":"proto","problem":{"what":"w","why":"y","fix":"f"}}
 {"type":"card_closed","card":"c1"}
@@ -40,4 +40,4 @@
 {"type":"card","id":"c3","task":"fix-login-bug-1a2b","kind":{"type":"risk"}}
 {"type":"card","id":"c4","task":"fix-login-bug-1a2b","kind":{"type":"commit_config"}}
 {"type":"card","id":"c5","task":"fix-login-bug-1a2b","kind":{"type":"permission","id":"r-7f3a","kind":"execute","command":"cargo test","paths":["/w/src/lib.rs"],"cwd":"/w","network_hosts":["crates.io"],"raw":{"input":{"command":"cargo test"},"tool":"Bash"}}}
-{"type":"card","id":"c6","task":"fix-login-bug-1a2b","kind":{"type":"land","commit":"def456","overall":"verified","flags":[]}}
+{"type":"card","id":"c6","task":"fix-login-bug-1a2b","kind":{"type":"land","commit":"def456","task_branch":"igris/fix-login-bug-1a2b","task_commit":"abc123","target_branch":"main","target_commit":"fed789","overall":"verified","flags":["automation changed: .github/workflows/ci.yml"]}}
