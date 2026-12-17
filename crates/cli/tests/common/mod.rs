@@ -85,7 +85,15 @@ impl Env {
         let Ok(mut s) = UnixStream::connect(self.socket()) else {
             return;
         };
-        s.write_all(b"{\"id\":1,\"type\":\"hello\",\"proto\":1,\"client\":\"test\"}\n{\"id\":2,\"type\":\"shutdown\",\"keep_tasks\":false}\n").unwrap();
+        let proto = igris_contracts::PROTO;
+        s.write_all(
+            format!(
+                "{{\"id\":1,\"type\":\"hello\",\"proto\":{proto},\"client\":\"test\"}}\n\
+                 {{\"id\":2,\"type\":\"shutdown\",\"keep_tasks\":false}}\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         for line in BufReader::new(s).lines() {
             if line.map_or(true, |l| l.contains("\"id\":2")) {
@@ -95,6 +103,10 @@ impl Env {
         let t = Instant::now();
         while self.socket().exists() && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));
+        }
+        // A core left running outlives the test and its temp folder.
+        if !std::thread::panicking() {
+            assert!(!self.socket().exists(), "the core didn't stop");
         }
     }
 }

@@ -45,7 +45,34 @@ pub type Result<T> = std::result::Result<T, WorkspaceError>;
 /// Runs git in `dir` with the repo's hooks off. Hooks are code a task may have changed, and
 /// `worktree add`, `commit` and `merge` all run some.
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let out = raw(dir, args)?;
+    if !out.status.success() {
+        return Err(git_error(args, &out));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+}
+
+fn git_error(args: &[&str], out: &std::process::Output) -> WorkspaceError {
+    WorkspaceError::Git {
+        args: args.join(" "),
+        stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+    }
+}
+
+/// Like `git`, for commands whose exit code is an answer (0, 1) rather than only success.
+fn git_code(dir: &Path, args: &[&str]) -> Result<(Option<i32>, String)> {
+    let out = raw(dir, args)?;
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(git_error(args, &out));
+    }
+    Ok((
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
+    ))
+}
+
+fn raw(dir: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+    Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.hooksPath=/dev/null"])
@@ -54,14 +81,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
-        .output()?;
-    if !out.status.success() {
-        return Err(WorkspaceError::Git {
-            args: args.join(" "),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+        .output()
 }
 
 /// NUL-separated path list from git (`-z`).
@@ -242,20 +262,106 @@ pub fn commit_only(repo: &Path, path: &str, message: &str) -> Result<String> {
     git(&top, &["rev-parse", "HEAD"])
 }
 
-/// Merges `branch` into the checked-out branch of the main checkout. If git refuses or the
-/// merge conflicts, the merge is aborted so the checkout is left as it was.
-pub fn merge(repo: &Path, branch: &str) -> Result<String> {
+/// The main checkout's branch and its commit, or `None` when `HEAD` is detached.
+pub fn current_branch(repo: &Path) -> Result<Option<(String, String)>> {
     let top = toplevel(repo)?;
-    if let Err(e) = git(
-        &top,
-        &["merge", "-q", "--no-ff", "--no-edit", "--no-verify", branch],
-    ) {
-        if git(&top, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
-            git(&top, &["merge", "--abort"])?;
-        }
-        return Err(e);
+    let (code, name) = git_code(&top, &["symbolic-ref", "-q", "--short", "HEAD"])?;
+    if code != Some(0) {
+        return Ok(None);
     }
+    Ok(Some((
+        name,
+        git(&top, &["rev-parse", "--verify", "HEAD^{commit}"])?,
+    )))
+}
+
+/// The commit at the tip of local branch `branch`.
+pub fn tip(repo: &Path, branch: &str) -> Result<String> {
+    git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ],
+    )
+}
+
+/// Whether commit `a` is an ancestor of (or equal to) commit `b`.
+pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> Result<bool> {
+    Ok(git_code(repo, &["merge-base", "--is-ancestor", a, b])?.0 == Some(0))
+}
+
+/// Builds the merge of `task` into `target` as a commit with parents `target` then `task`,
+/// without touching any branch, index or working tree. `None` when the two conflict.
+pub fn merge_commit(
+    repo: &Path,
+    target: &str,
+    task: &str,
+    message: &str,
+) -> Result<Option<String>> {
+    let (code, out) = git_code(repo, &["merge-tree", "--write-tree", target, task])?;
+    if code != Some(0) {
+        return Ok(None);
+    }
+    let tree = out.lines().next().unwrap_or_default().to_owned();
+    Ok(Some(git(
+        repo,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            target,
+            "-p",
+            task,
+            "-m",
+            message,
+        ],
+    )?))
+}
+
+/// Moves the main checkout's branch to `commit`, only as a fast-forward. If git refuses (not
+/// a fast-forward, local changes in the way), nothing changes.
+pub fn fast_forward(repo: &Path, commit: &str) -> Result<String> {
+    let top = toplevel(repo)?;
+    git(&top, &["merge", "-q", "--ff-only", "--no-verify", commit])?;
     git(&top, &["rev-parse", "HEAD"])
+}
+
+/// One file `from..to` touches. A rename shows as a delete and an add.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    /// The file stayed but its mode changed (the executable bit, or a file became a link).
+    pub mode_changed: bool,
+}
+
+pub fn changes(repo: &Path, from: &str, to: &str) -> Result<Vec<Change>> {
+    let out = git(
+        repo,
+        &[
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            from,
+            to,
+        ],
+    )?;
+    // Each entry is ":<old mode> <new mode> <old id> <new id> <status>" then the path.
+    let mut fields = out.split('\0');
+    let mut list = vec![];
+    while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+        let m: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let (old, new) = (m.first().copied(), m.get(1).copied());
+        list.push(Change {
+            path: path.to_owned(),
+            mode_changed: old != new && old != Some("000000") && new != Some("000000"),
+        });
+    }
+    Ok(list)
 }
 
 /// Deletes the task's worktree folder (only beneath `.igris/worktrees/`) and git's record of

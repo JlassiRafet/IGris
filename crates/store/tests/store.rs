@@ -36,6 +36,10 @@ fn data_survives_a_reopen() {
         task: "fix-1a2b".into(),
         kind: CardKind::Land {
             commit: "def".into(),
+            task_branch: "igris/fix-1a2b".into(),
+            task_commit: "abc".into(),
+            target_branch: "main".into(),
+            target_commit: "fed".into(),
             overall: Overall::Verified,
             flags: vec![],
         },
@@ -131,6 +135,7 @@ fn recover_interrupts_only_unfinished_tasks() {
         ("needs-0002", TaskState::NeedsYou),
         ("land-0003", TaskState::Landed),
         ("drop-0004", TaskState::Dropped),
+        ("ready-0005", TaskState::Ready),
     ] {
         s.insert_task(&new_task(id, AgentKind::Claude)).unwrap();
         s.set_state(id, state, T0).unwrap();
@@ -147,6 +152,12 @@ fn recover_interrupts_only_unfinished_tasks() {
     assert_eq!(
         (landed.state, landed.ended_at.as_deref()),
         (TaskState::Landed, Some(T0))
+    );
+    let ready = s.task("ready-0005").unwrap();
+    assert_eq!(
+        (ready.state, ready.ended_at.as_deref()),
+        (TaskState::Ready, None),
+        "a Ready task runs nothing and must survive a restart"
     );
     assert!(s.recover(T1).unwrap().is_empty());
 }

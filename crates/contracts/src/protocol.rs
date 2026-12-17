@@ -10,7 +10,8 @@ use crate::{
     TaskState,
 };
 
-pub const PROTO: u32 = 1;
+/// 2 since 0.2.0: the `Land` card names both sides of the merge.
+pub const PROTO: u32 = 2;
 
 /// On the wire the `id` sits beside the message's own fields: `{"id":1,"type":"hello",...}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

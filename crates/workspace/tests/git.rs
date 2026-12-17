@@ -45,6 +45,7 @@ fn repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
         "pre-merge-commit",
         "commit-msg",
         "post-commit",
+        "post-merge",
     ] {
         let p = r.join(".git/hooks").join(hook);
         fs::write(
@@ -70,7 +71,10 @@ fn hooks_never_run_and_commits_succeed() {
         "base branch moved"
     );
     assert_eq!(commit(&wt.path, "nothing").unwrap(), None);
-    merge(&r, &wt.branch).unwrap();
+    let m = merge_commit(&r, &wt.base, &c, "merge")
+        .unwrap()
+        .expect("no conflict");
+    assert_eq!(fast_forward(&r, &m).unwrap(), m);
     assert_eq!(fs::read_to_string(r.join("a.txt")).unwrap(), "changed\n");
     assert!(
         !marker.exists(),
@@ -188,28 +192,111 @@ fn a_symlink_in_the_changes_stops_the_import() {
     ));
 }
 
+/// Commits on the main checkout's branch, hooks off.
+fn commit_main(r: &Path, file: &str, content: &str) -> String {
+    fs::write(r.join(file), content).unwrap();
+    sh_git(r, &["add", "-A"]);
+    sh_git(
+        r,
+        &["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", file],
+    );
+    sh_git(r, &["rev-parse", "HEAD"])
+}
+
 #[test]
-fn a_conflicting_merge_changes_nothing() {
+fn the_merge_is_built_off_to_the_side_with_both_parents() {
     let (_t, r, _) = repo();
     let wt = create(&r, "mrg-0001", BaseChoice::LastCommit).unwrap();
+    fs::write(wt.path.join("b.txt"), "task\n").unwrap();
+    let c = commit(&wt.path, "task").unwrap().unwrap();
+    let target = commit_main(&r, "c.txt", "main\n");
+    let m = merge_commit(&r, &target, &c, "merge").unwrap().unwrap();
+    // Nothing moved yet: no branch, index or file.
+    assert_eq!(
+        current_branch(&r).unwrap(),
+        Some(("main".into(), target.clone()))
+    );
+    assert_eq!(sh_git(&r, &["status", "--porcelain"]), "");
+    assert_eq!(
+        sh_git(&r, &["rev-list", "--parents", "-n1", &m]),
+        format!("{m} {target} {c}")
+    );
+    assert!(is_ancestor(&r, &target, &m).unwrap());
+    assert!(!is_ancestor(&r, &m, &target).unwrap());
+    assert_eq!(tip(&r, &wt.branch).unwrap(), c);
+    fast_forward(&r, &m).unwrap();
+    assert_eq!(fs::read_to_string(r.join("b.txt")).unwrap(), "task\n");
+}
+
+#[test]
+fn a_conflict_builds_no_merge_and_a_refused_fast_forward_changes_nothing() {
+    let (_t, r, _) = repo();
+    let wt = create(&r, "mrg-0002", BaseChoice::LastCommit).unwrap();
     fs::write(wt.path.join("a.txt"), "task\n").unwrap();
-    commit(&wt.path, "task").unwrap();
-    fs::write(r.join("a.txt"), "main\n").unwrap();
+    let c = commit(&wt.path, "task").unwrap().unwrap();
+    let head = commit_main(&r, "a.txt", "main\n");
+    assert_eq!(merge_commit(&r, &head, &c, "merge").unwrap(), None);
+
+    // Not a fast-forward from here: refused, checkout untouched.
+    assert!(fast_forward(&r, &c).is_err());
+    assert_eq!(sh_git(&r, &["rev-parse", "HEAD"]), head);
+    assert_eq!(sh_git(&r, &["status", "--porcelain"]), "");
+
+    // Local changes in the way: refused, the user's edit stays.
+    let wt = create(&r, "mrg-0003", BaseChoice::LastCommit).unwrap();
+    fs::write(wt.path.join("a.txt"), "other\n").unwrap();
+    let c = commit(&wt.path, "task").unwrap().unwrap();
+    let m = merge_commit(&r, &head, &c, "merge").unwrap().unwrap();
+    fs::write(r.join("a.txt"), "mine\n").unwrap();
+    assert!(fast_forward(&r, &m).is_err());
+    assert_eq!(sh_git(&r, &["rev-parse", "HEAD"]), head);
+    assert_eq!(fs::read_to_string(r.join("a.txt")).unwrap(), "mine\n");
+}
+
+#[test]
+fn a_detached_head_has_no_branch() {
+    let (_t, r, _) = repo();
+    let head = sh_git(&r, &["rev-parse", "HEAD"]);
     sh_git(
         &r,
         &[
             "-c",
             "core.hooksPath=/dev/null",
-            "commit",
+            "checkout",
             "-q",
-            "-am",
-            "main",
+            "--detach",
         ],
     );
-    let head = sh_git(&r, &["rev-parse", "HEAD"]);
-    assert!(merge(&r, &wt.branch).is_err());
-    assert_eq!(sh_git(&r, &["rev-parse", "HEAD"]), head);
-    assert_eq!(sh_git(&r, &["status", "--porcelain"]), "");
+    assert_eq!(current_branch(&r).unwrap(), None);
+    sh_git(
+        &r,
+        &["-c", "core.hooksPath=/dev/null", "checkout", "-q", "main"],
+    );
+    assert_eq!(current_branch(&r).unwrap(), Some(("main".into(), head)));
+}
+
+#[test]
+fn changes_list_every_path_and_mode_changes() {
+    let (_t, r, _) = repo();
+    let base = sh_git(&r, &["rev-parse", "HEAD"]);
+    fs::write(r.join("new file.txt"), "n\n").unwrap();
+    fs::rename(r.join("a.txt"), r.join("moved.txt")).unwrap();
+    fs::set_permissions(r.join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+    let head = commit_main(&r, ".gitignore", "*.tmp\n");
+    let mut got = changes(&r, &base, &head).unwrap();
+    got.sort_by(|a, b| a.path.cmp(&b.path));
+    let want = [
+        (".gitignore", false),
+        ("a.txt", false),
+        ("moved.txt", false),
+        ("new file.txt", false),
+        ("run.sh", true),
+    ];
+    let got: Vec<(&str, bool)> = got
+        .iter()
+        .map(|c| (c.path.as_str(), c.mode_changed))
+        .collect();
+    assert_eq!(got, want);
 }
 
 #[test]

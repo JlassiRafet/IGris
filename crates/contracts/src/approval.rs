@@ -38,9 +38,15 @@ pub enum CardKind {
     Risk,
     CommitConfig,
     Permission(PermissionRequest),
-    /// Bound to `commit`: if the branch moves, the card is replaced.
+    /// Bound to both sides of the merge. `commit` is the merge commit IGris built from
+    /// `target_commit` (first parent) and `task_commit`; `Land` must name it. If the task
+    /// branch or the target branch moves, the card is replaced.
     Land {
         commit: String,
+        task_branch: String,
+        task_commit: String,
+        target_branch: String,
+        target_commit: String,
         overall: Overall,
         flags: Vec<String>,
     },

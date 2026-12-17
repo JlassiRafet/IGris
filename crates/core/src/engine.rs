@@ -26,6 +26,8 @@ pub struct Shared {
     pub tx: broadcast::Sender<CoreMsg>,
     live: Mutex<HashMap<TaskId, Live>>,
     pub shutdown: Notify,
+    /// Held for the whole of one `Land`, so two lands never interleave their checks.
+    pub landing: tokio::sync::Mutex<()>,
 }
 
 /// A task that holds one of its agent type's slots.
@@ -85,6 +87,7 @@ impl Shared {
             tx: broadcast::channel(4096).0,
             live: Mutex::new(HashMap::new()),
             shutdown: Notify::new(),
+            landing: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -97,7 +100,7 @@ impl Shared {
     }
 
     /// Stores the event and sends it to subscribers. Returns its seq.
-    fn emit(&self, task: &str, event: TaskEvent) -> Result<u64, String> {
+    pub(crate) fn emit(&self, task: &str, event: TaskEvent) -> Result<u64, String> {
         let at = now();
         let store = self.store();
         let seq = store
@@ -112,7 +115,7 @@ impl Shared {
         Ok(seq)
     }
 
-    fn set_state(&self, task: &str, state: TaskState) -> Result<(), String> {
+    pub(crate) fn set_state(&self, task: &str, state: TaskState) -> Result<(), String> {
         self.store()
             .set_state(task, state, &now())
             .map_err(|e| e.to_string())?;
@@ -335,6 +338,13 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                     id,
                     TaskEvent::Note(format!("Committed {c} on {}.", wt.branch)),
                 )?;
+                // Opened before Ready, so a client that sees Ready finds the card.
+                if let Err((_, p)) = crate::land::open_card(sh, id).await {
+                    sh.emit(
+                        id,
+                        TaskEvent::Note(format!("No land card yet: {} {}", p.what, p.why)),
+                    )?;
+                }
             } else {
                 sh.emit(
                     id,
@@ -358,7 +368,7 @@ fn commit_message(text: &str) -> String {
     format!("igris: {subject}\n\n{text}")
 }
 
-async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
     f: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<T, String> {
     tokio::task::spawn_blocking(f)
@@ -367,7 +377,7 @@ async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
         .map_err(|e| e.to_string())
 }
 
-fn not_found(task: &str) -> (String, Problem) {
+pub(crate) fn not_found(task: &str) -> (String, Problem) {
     (
         "no_task".into(),
         problem(
@@ -448,13 +458,17 @@ pub async fn handle(sh: &Arc<Shared>, msg: ClientMsg) -> Reply {
             sh.shutdown.notify_one();
             Ok(vec![])
         }
-        ClientMsg::Land { .. } => Err(not_yet("Landing")),
+        ClientMsg::Land {
+            task,
+            commit,
+            anyway,
+        } => crate::land::land(sh, &task, &commit, anyway).await,
         ClientMsg::CleanupScan | ClientMsg::CleanupRun { .. } => Err(not_yet("Cleanup")),
         ClientMsg::Subscribe { .. } => unreachable!("handled by the connection"),
     }
 }
 
-fn store_err(e: impl std::fmt::Display) -> (String, Problem) {
+pub(crate) fn store_err(e: impl std::fmt::Display) -> (String, Problem) {
     (
         "store".into(),
         problem(
@@ -647,6 +661,8 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
 }
 
 async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
+    // Never in the middle of a land of the same task.
+    let _guard = sh.landing.lock().await;
     let rec = sh.store().task(task).map_err(|_| not_found(task))?;
     if sh.live().contains_key(task) {
         return Err((
@@ -658,6 +674,17 @@ async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
             ),
         ));
     }
+    if igris_store::is_end_state(rec.state) {
+        return Err((
+            "ended".into(),
+            problem(
+                format!("Task {task} already ended ({:?}).", rec.state),
+                "An ended task's record stays as it is.",
+                "Nothing to do.",
+            ),
+        ));
+    }
+    crate::land::close_card(sh, task, "user", "dropped")?;
     if rec.worktree.is_some() {
         let (repo, id) = (rec.repo.clone(), rec.id.clone());
         blocking(move || igris_workspace::remove(&repo, &id))
