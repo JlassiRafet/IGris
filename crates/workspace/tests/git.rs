@@ -211,3 +211,30 @@ fn a_conflicting_merge_changes_nothing() {
     assert_eq!(sh_git(&r, &["rev-parse", "HEAD"]), head);
     assert_eq!(sh_git(&r, &["status", "--porcelain"]), "");
 }
+
+#[test]
+fn parallel_creates_and_removes_in_one_repo_all_succeed() {
+    // Two `git worktree add`s at once can read each other's half-written metadata and fail
+    // ("failed to read .git/worktrees/<other>/commondir"); seen on CI with two parallel tasks.
+    for round in 0..5 {
+        let (_t, r, _) = repo();
+        fs::write(r.join(".git/info/exclude"), "user-line\n").unwrap();
+        let tasks: Vec<String> = (0..16).map(|i| format!("task-{round}-{i:02}")).collect();
+        std::thread::scope(|s| {
+            for t in &tasks {
+                let r = &r;
+                s.spawn(move || create(r, t, BaseChoice::LastCommit).unwrap());
+            }
+        });
+        let exclude = fs::read_to_string(r.join(".git/info/exclude")).unwrap();
+        assert_eq!(exclude, "user-line\n.igris/\n");
+        assert_eq!(sh_git(&r, &["worktree", "list"]).lines().count(), 17);
+        std::thread::scope(|s| {
+            for t in &tasks {
+                let r = &r;
+                s.spawn(move || remove(r, t).unwrap());
+            }
+        });
+        assert_eq!(sh_git(&r, &["worktree", "list"]).lines().count(), 1);
+    }
+}
