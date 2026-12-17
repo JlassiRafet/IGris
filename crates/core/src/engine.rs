@@ -9,9 +9,9 @@ use std::time::Instant;
 
 use igris_agents::fake::Fake;
 use igris_contracts::{
-    Adapter, AgentCommand, AgentEvent, AgentKind, AgentSpec, Answer, BaseChoice, Card, CardKind,
-    ClientMsg, CoreMsg, DEFAULT_MAX_TURNS, Mode, Problem, Role, Secrets, TaskEvent, TaskId,
-    TaskState, TaskSummary, TurnOutcome,
+    Adapter, AgentCommand, AgentEvent, AgentKind, AgentSpec, Answer, ApprovalKey, BaseChoice, Card,
+    CardKind, ClientMsg, CoreMsg, DEFAULT_MAX_TURNS, Mode, PermissionRequest, Problem, Role,
+    Secrets, TaskEvent, TaskId, TaskState, TaskSummary, TurnOutcome,
 };
 use igris_store::{NewTask, Store, TaskRecord};
 use serde_json::json;
@@ -33,8 +33,35 @@ struct Live {
     kind: AgentKind,
     started: Instant,
     agent: Option<mpsc::Sender<AgentCommand>>,
-    /// Open permission cards: card id → the agent's request id.
-    cards: HashMap<String, String>,
+    /// Open permission cards by card id.
+    cards: HashMap<String, Pending>,
+    /// "Allow for this task" answers: key → the card that gave it.
+    remembered: HashMap<ApprovalKey, String>,
+    /// The user stopped or cancelled the task. It ends Stopped even if the agent finishes
+    /// its turn before it reads the stop.
+    cancelled: bool,
+}
+
+#[derive(Clone)]
+struct Pending {
+    /// The agent's own id, used only to route the answer back (it may repeat).
+    request: String,
+    key: ApprovalKey,
+}
+
+/// The exact operation as the agent sent it. A JSON array, so no separator inside a field
+/// can make two different requests share a key.
+fn approval_key(r: &PermissionRequest) -> Result<ApprovalKey, String> {
+    serde_json::to_string(&(
+        &r.kind,
+        &r.command,
+        &r.paths,
+        &r.cwd,
+        &r.network_hosts,
+        &r.raw,
+    ))
+    .map(ApprovalKey)
+    .map_err(|e| e.to_string())
 }
 
 pub fn problem(what: impl Into<String>, why: impl Into<String>, fix: impl Into<String>) -> Problem {
@@ -69,8 +96,8 @@ impl Shared {
         self.live.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Stores the event and sends it to subscribers.
-    fn emit(&self, task: &str, event: TaskEvent) -> Result<(), String> {
+    /// Stores the event and sends it to subscribers. Returns its seq.
+    fn emit(&self, task: &str, event: TaskEvent) -> Result<u64, String> {
         let at = now();
         let store = self.store();
         let seq = store
@@ -82,7 +109,7 @@ impl Shared {
             at,
             event,
         });
-        Ok(())
+        Ok(seq)
     }
 
     fn set_state(&self, task: &str, state: TaskState) -> Result<(), String> {
@@ -149,6 +176,8 @@ pub fn schedule(sh: &Arc<Shared>) {
                 started: Instant::now(),
                 agent: None,
                 cards: HashMap::new(),
+                remembered: HashMap::new(),
+                cancelled: false,
             },
         );
         tokio::spawn(drive(sh.clone(), rec));
@@ -213,7 +242,7 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
 
     let mut outcome = None;
     while let Some(ev) = erx.recv().await {
-        sh.emit(id, TaskEvent::Agent(ev.clone()))?;
+        let seq = sh.emit(id, TaskEvent::Agent(ev.clone()))?;
         match ev {
             AgentEvent::Started {
                 session_id: Some(s),
@@ -233,16 +262,50 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
             }
             AgentEvent::Permission(req) => {
+                let key = approval_key(&req)?;
+                // IGris's own id: the agent's request id need not be unique.
                 let card = Card {
-                    id: format!("{id}:{}", req.id),
+                    id: format!("{id}:{seq}"),
                     task: id.to_owned(),
                     kind: CardKind::Permission(req.clone()),
                 };
                 sh.store()
                     .open_card(&card, &now())
                     .map_err(|e| e.to_string())?;
+                let allowed = sh.store().is_allowed(id, &key).map_err(|e| e.to_string())?;
+                if allowed {
+                    let from = sh
+                        .live()
+                        .get(id)
+                        .and_then(|l| l.remembered.get(&key).cloned())
+                        .unwrap_or_else(|| "allowed".into());
+                    sh.store()
+                        .answer_card(&card.id, Answer::AllowOnce, "remembered", &from, &now())
+                        .map_err(|e| e.to_string())?;
+                    sh.emit(
+                        id,
+                        TaskEvent::Note(format!(
+                            "Allowed again by your earlier \"allow for this task\" on card {from}."
+                        )),
+                    )?;
+                    agent
+                        .commands
+                        .send(AgentCommand::Answer {
+                            request_id: req.id,
+                            answer: Answer::AllowOnce,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                }
                 if let Some(l) = sh.live().get_mut(id) {
-                    l.cards.insert(card.id.clone(), req.id);
+                    l.cards.insert(
+                        card.id.clone(),
+                        Pending {
+                            request: req.id,
+                            key,
+                        },
+                    );
                 }
                 let _ = sh.tx.send(CoreMsg::Card(card));
                 sh.set_state(id, TaskState::NeedsYou)?;
@@ -256,7 +319,11 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
             _ => {}
         }
     }
+    let cancelled = sh.live().get(id).is_some_and(|l| l.cancelled);
     match outcome {
+        Some(TurnOutcome::Completed | TurnOutcome::Interrupted) if cancelled => {
+            sh.set_state(id, TaskState::Stopped)
+        }
         Some(TurnOutcome::Completed) => {
             let path = wt.path.clone();
             let msg = commit_message(&rec.text);
@@ -487,7 +554,7 @@ fn export(sh: &Arc<Shared>, task: &str) -> Reply {
 }
 
 async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -> Reply {
-    let (task, request_id, agent) = {
+    let (task, pending, agent) = {
         let live = sh.live();
         live.iter()
             .find_map(|(t, l)| {
@@ -521,15 +588,26 @@ async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -
             ),
         ));
     }
+    if answer == Answer::AllowForTask {
+        // Stored before the agent hears the answer, so its next identical request finds it.
+        sh.store().allow(&task, &pending.key).map_err(store_err)?;
+    }
     if let Some(l) = sh.live().get_mut(&task) {
         l.cards.remove(card);
+        l.cancelled |= answer == Answer::DenyAndCancel;
+        if answer == Answer::AllowForTask {
+            l.remembered.insert(pending.key.clone(), card.to_owned());
+        }
     }
     let _ = sh.tx.send(CoreMsg::CardClosed {
         card: card.to_owned(),
     });
     let agent = agent.ok_or_else(|| not_running(&task))?;
     agent
-        .send(AgentCommand::Answer { request_id, answer })
+        .send(AgentCommand::Answer {
+            request_id: pending.request,
+            answer,
+        })
         .await
         .map_err(|_| not_running(&task))?;
     if answer == Answer::DenyAndCancel {
@@ -545,6 +623,9 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
     let agent = sh.live().get(task).map(|l| l.agent.clone());
     match agent {
         Some(Some(a)) => {
+            if let Some(l) = sh.live().get_mut(task) {
+                l.cancelled = true;
+            }
             let _ = a.send(AgentCommand::Stop).await;
             Ok(vec![])
         }
@@ -585,4 +666,39 @@ async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
     }
     sh.set_state(task, TaskState::Dropped).map_err(store_err)?;
     Ok(vec![])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use igris_contracts::ToolKind;
+
+    fn req(command: Option<&str>, paths: &[&str], raw: serde_json::Value) -> PermissionRequest {
+        PermissionRequest {
+            id: "p1".into(),
+            kind: ToolKind::Execute,
+            command: command.map(Into::into),
+            paths: paths.iter().map(Into::into).collect(),
+            cwd: ".".into(),
+            network_hosts: vec![],
+            raw,
+        }
+    }
+
+    #[test]
+    fn a_separator_inside_a_field_never_joins_two_requests() {
+        let key = |r| approval_key(&r).unwrap();
+        assert_ne!(
+            key(req(Some("a|b"), &[], json!({}))),
+            key(req(Some("a"), &["b"], json!({})))
+        );
+        assert_ne!(
+            key(req(None, &[], json!({"argv": ["a b"]}))),
+            key(req(None, &[], json!({"argv": ["a", "b"]})))
+        );
+        // The agent's request id is routing, not part of the operation.
+        let mut other_id = req(Some("ls"), &[], json!({}));
+        other_id.id = "p2".into();
+        assert_eq!(key(req(Some("ls"), &[], json!({}))), key(other_id));
+    }
 }
