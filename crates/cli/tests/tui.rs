@@ -275,3 +275,55 @@ fn resizing_while_the_log_streams_loses_and_doubles_no_line() {
     assert!(lines.len() > 5, "{}", p.screen());
     assert_eq!(lines, want, "after the last resize:\n{}", p.screen());
 }
+
+/// Cards in the real screen: a permission answered with Ctrl+N, a letter and Enter; then the
+/// land card lands the very merge commit it showed.
+#[test]
+fn a_permission_and_the_land_are_answered_from_their_cards() {
+    let rec = r#"{"event": {"type": "permission", "id": "p1", "kind": "edit", "command": null, "paths": ["notes.txt"], "cwd": ".", "network_hosts": [], "raw": {}}}
+{"write": {"path": "notes.txt", "content": "approved\n"}}
+"#;
+    let mut p = Pty::start(rec, &[], (40, 120), false);
+    p.wait_for("ctrl+c twice to quit");
+    p.keys(b"note please\r");
+    p.wait_for("wants to edit files");
+    // A letter typed in the input never answers: it stays text.
+    p.keys(b"a");
+    p.wait_for("\u{258e} a");
+    p.keys(b"\x7f\x0e");
+    p.wait_for("esc back to the input");
+    p.keys(b"a");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        p.screen().contains("wants to edit files"),
+        "a letter only picks"
+    );
+    p.keys(b"\r");
+    p.wait_for("ready to land");
+    let screen = p.screen();
+    let merge = screen
+        .lines()
+        .find_map(|l| l.split("Proposed merge, not landed yet: ").nth(1))
+        .and_then(|r| r.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no merge id:\n{screen}"))
+        .to_owned();
+    p.keys(b"\x0e");
+    p.wait_for("[l] Land");
+    p.keys(b"l\r");
+    // The card closes once the land is done ("not landed yet" is on the card itself).
+    let t = Instant::now();
+    while p.screen().contains("ready to land") || !p.screen().contains("landed") {
+        assert!(t.elapsed() < Duration::from_secs(10), "{}", p.screen());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let repo = &p.env.repo;
+    assert_eq!(
+        common::git(repo, &["rev-parse", &merge]),
+        common::git(repo, &["rev-parse", "HEAD"]),
+        "the land card's merge is what landed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("notes.txt")).unwrap(),
+        "approved\n"
+    );
+}

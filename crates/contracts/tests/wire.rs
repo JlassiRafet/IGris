@@ -201,7 +201,15 @@ fn cards() -> Vec<Card> {
                     deleted: 0,
                     mode_changed: 1,
                 },
+                diff: "diff --git a/src/a.rs b/src/a.rs\n+x\n".into(),
             }),
+        },
+        CardKind::Automation {
+            task_commit: "abc123".into(),
+            base_commit: "fed789".into(),
+            files: vec![".github/workflows/ci.yml".into()],
+            diff: "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n+on: push\n"
+                .into(),
         },
     ]
     .into_iter()
@@ -383,6 +391,7 @@ fn core_msgs() -> Vec<CoreMsg> {
             cost_estimate: false,
             elapsed_ms: 60_000,
             needs_you: state == TaskState::NeedsYou,
+            final_commit: (state == TaskState::Ready).then(|| "abc123".into()),
         }));
     }
     v.extend(
@@ -570,6 +579,17 @@ fn round_trip_types_outside_the_wire_files() {
             rt(&spec(kind.clone(), role, Secrets::default()));
         }
     }
+}
+
+#[test]
+fn a_land_card_stored_by_0_2_loads_without_its_diff() {
+    let mut v = serde_json::to_value(&cards()[6].kind).unwrap();
+    v["view"].as_object_mut().unwrap().remove("diff");
+    let kind: CardKind = serde_json::from_value(v).unwrap();
+    let CardKind::Land { view, .. } = kind else {
+        panic!("a land card")
+    };
+    assert_eq!(view.diff, "");
 }
 
 #[test]

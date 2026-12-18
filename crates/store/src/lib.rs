@@ -293,6 +293,32 @@ impl Store {
         .collect()
     }
 
+    /// Answered cards of one task, oldest first, with the answer and who gave it.
+    pub fn answered_cards(&self, task: &str) -> Result<Vec<(Card, Answer, String)>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, body, answer, answered_by FROM cards
+             WHERE task_id = ?1 AND answer IS NOT NULL ORDER BY opened_at, rowid",
+        )?;
+        let rows = st.query_map([task], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        rows.map(|r| {
+            let (id, body, answer, by) = r?;
+            let card = Card {
+                id,
+                task: task.to_owned(),
+                kind: serde_json::from_str(&body)?,
+            };
+            Ok((card, parse(&answer)?, by.unwrap_or_default()))
+        })
+        .collect()
+    }
+
     /// Remembers an "allow for this task" answer for this exact key.
     pub fn allow(&self, task: &str, key: &ApprovalKey) -> Result<()> {
         self.conn.execute(

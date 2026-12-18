@@ -31,7 +31,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .args(args)
         .output()
         .unwrap();
-    assert!(out.status.success(), "git {args:?}");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
@@ -182,6 +186,25 @@ async fn a_wrong_proto_gets_an_error_with_a_problem_and_the_connection_closes() 
         m => panic!("{m:?}"),
     }
     assert!(c.recv().await.is_none(), "connection stayed open");
+
+    // A 0.2 client (protocol 2) is refused, and the fix names only what exists.
+    let mut c = Client::raw(&e.cfg).await;
+    c.send(ClientMsg::Hello {
+        proto: 2,
+        client: "0.2".into(),
+    })
+    .await;
+    match c.recv().await {
+        Some(CoreMsg::Error { code, problem, .. }) => {
+            assert_eq!(code, "proto");
+            assert!(problem.what.contains("protocol 2"), "{problem:?}");
+            assert!(
+                problem.fix.contains("`pkill -f \"igris core\"`"),
+                "{problem:?}"
+            );
+        }
+        m => panic!("{m:?}"),
+    }
 
     let mut c = Client::raw(&e.cfg).await;
     c.send(ClientMsg::ListTasks).await;
@@ -693,9 +716,89 @@ fn land_card(m: &CoreMsg, task: &str) -> Option<LandCard> {
     }
 }
 
+/// An automation card's parts.
+#[derive(Clone, Debug)]
+struct AutoCard {
+    id: String,
+    task_commit: String,
+    files: Vec<String>,
+    diff: String,
+}
+
+fn auto_card(m: &CoreMsg, task: &str) -> Option<AutoCard> {
+    match m {
+        CoreMsg::Card(Card {
+            id,
+            task: t,
+            kind:
+                CardKind::Automation {
+                    task_commit,
+                    files,
+                    diff,
+                    ..
+                },
+        }) if t == task => Some(AutoCard {
+            id: id.clone(),
+            task_commit: task_commit.clone(),
+            files: files.clone(),
+            diff: diff.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// The next land card, and the automation card that came before it, if any.
+async fn next_cards(sub: &mut Client, task: &str) -> (LandCard, Option<AutoCard>) {
+    let mut auto = None;
+    loop {
+        let m = sub.recv().await.expect("closed");
+        if let Some(a) = auto_card(&m, task) {
+            auto = Some(a);
+        }
+        if let Some(l) = land_card(&m, task) {
+            return (l, auto);
+        }
+    }
+}
+
+fn answer(card: &str, answer: Answer) -> ClientMsg {
+    ClientMsg::Answer {
+        card: card.into(),
+        answer,
+        from: "test".into(),
+    }
+}
+
+/// Commits straight in the task's worktree, as an agent's late change would.
+fn commit_in_worktree(e: &Env, task: &str, args: &[&str]) -> String {
+    let wt = e.repo.join(".igris/worktrees").join(task);
+    git(&wt, args);
+    git(
+        &wt,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "late change",
+        ],
+    );
+    git(&wt, &["rev-parse", "HEAD"])
+}
+
 /// Starts a task and waits for Ready. Returns the subscriber, a client, the id and the land
 /// card that was open by then.
 async fn ready_task(e: &Env, text: &str) -> (Client, Client, TaskId, LandCard) {
+    let (sub, c, id, card, _) = ready_task_auto(e, text).await;
+    (sub, c, id, card)
+}
+
+/// `ready_task`, plus the automation card opened with the land card, if any.
+async fn ready_task_auto(
+    e: &Env,
+    text: &str,
+) -> (Client, Client, TaskId, LandCard, Option<AutoCard>) {
     let mut sub = Client::connect(&e.cfg).await;
     sub.call(ClientMsg::Subscribe {
         task: None,
@@ -705,10 +808,14 @@ async fn ready_task(e: &Env, text: &str) -> (Client, Client, TaskId, LandCard) {
     let mut c = Client::connect(&e.cfg).await;
     let id = task_of(&c.call(start(&e.repo, text)).await).id;
     let mut card = None;
+    let mut auto = None;
     loop {
         let m = sub.recv().await.expect("closed");
         if let Some(l) = land_card(&m, &id) {
             card = Some(l);
+        }
+        if let Some(a) = auto_card(&m, &id) {
+            auto = Some(a);
         }
         if let CoreMsg::Event {
             task,
@@ -719,7 +826,7 @@ async fn ready_task(e: &Env, text: &str) -> (Client, Client, TaskId, LandCard) {
         {
             assert_ne!(*s, TaskState::Failed);
             if *s == TaskState::Ready {
-                return (sub, c, id, card.expect("Ready without a land card"));
+                return (sub, c, id, card.expect("Ready without a land card"), auto);
             }
         }
     }
@@ -1106,6 +1213,12 @@ async fn a_task_without_a_commit_gets_no_land_card() {
         "nothing_to_land"
     );
     assert!(cards_in_db(&e.cfg, &id, "land").is_empty());
+    let s = task_of(&c.call(ClientMsg::ListTasks).await);
+    assert_eq!(
+        (s.state, s.final_commit),
+        (TaskState::Ready, None),
+        "nothing to land"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1148,5 +1261,126 @@ async fn a_card_opened_before_the_subscribe_is_sent_exactly_once() {
             } => break,
             _ => {}
         }
+    }
+}
+
+const CI: &str = r#"{"write": {"path": ".github/workflows/ci.yml", "content": "on: push\n"}}
+{"write": {"path": "src.txt", "content": "ok\n"}}
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn automation_changes_land_only_after_their_own_approval_of_that_exact_commit() {
+    let e = env(CI);
+    start_core(&e.cfg).await;
+    let (mut sub, mut c, id, card, auto) = ready_task_auto(&e, "touches ci").await;
+    let auto = auto.expect("an automation card with the land card");
+    assert_eq!(auto.task_commit, card.task_commit);
+    let s = task_of(&c.call(ClientMsg::ListTasks).await);
+    assert_eq!(s.final_commit.as_deref(), Some(card.task_commit.as_str()));
+    assert_eq!(auto.files, [".github/workflows/ci.yml"]);
+    assert!(
+        auto.diff.contains("+on: push") && !auto.diff.contains("src.txt"),
+        "{}",
+        auto.diff
+    );
+    assert_eq!(
+        c.try_call(land(&id, &card.commit)).await.unwrap_err(),
+        "automation"
+    );
+    // Only approval answers it; approving lands nothing.
+    assert_eq!(
+        c.try_call(answer(&auto.id, Answer::Deny))
+            .await
+            .unwrap_err(),
+        "bad_answer"
+    );
+    c.call(answer(&auto.id, Answer::AllowOnce)).await;
+    assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), e.base);
+    assert_eq!(
+        cards_in_db(&e.cfg, &id, "automation")[0].1.as_deref(),
+        Some("allow_once")
+    );
+
+    // The task branch moves after the approval: it doesn't carry over to the new commit.
+    let moved = commit_in_worktree(&e, &id, &["rm", "-q", "src.txt"]);
+    assert_eq!(
+        c.try_call(land(&id, &card.commit)).await.unwrap_err(),
+        "stale"
+    );
+    let (card2, auto2) = next_cards(&mut sub, &id).await;
+    let auto2 = auto2.expect("a new automation card for the new commit");
+    assert_eq!(
+        (card2.task_commit.as_str(), auto2.task_commit.as_str()),
+        (moved.as_str(), moved.as_str())
+    );
+    assert_eq!(
+        c.try_call(land(&id, &card2.commit)).await.unwrap_err(),
+        "automation"
+    );
+    c.call(answer(&auto2.id, Answer::AllowOnce)).await;
+    c.call(land(&id, &card2.commit)).await;
+    assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), card2.commit);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renamed_deleted_and_mode_only_changes_are_flagged_and_wait_for_approval() {
+    for (late, flag) in [
+        (
+            &["mv", ".github/workflows/old.yml", "docs.yml"][..],
+            "automation changed: .github/workflows/old.yml",
+        ),
+        (
+            &["rm", "-q", ".husky/pre-commit"][..],
+            "automation changed: .husky/pre-commit",
+        ),
+        (
+            &["update-index", "--chmod=+x", "run.sh"][..],
+            "mode changed: run.sh",
+        ),
+    ] {
+        let e = env("{\"write\": {\"path\": \"x.txt\", \"content\": \"x\\n\"}}\n");
+        for (path, body) in [
+            (".github/workflows/old.yml", "on: push\n"),
+            (".husky/pre-commit", "npm test\n"),
+            ("run.sh", "echo hi\n"),
+        ] {
+            let p = e.repo.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        git(&e.repo, &["add", "-A"]);
+        git(
+            &e.repo,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-q",
+                "-m",
+                "files",
+            ],
+        );
+        start_core(&e.cfg).await;
+        let (mut sub, mut c, id, card) = ready_task(&e, "late change").await;
+        assert!(card.flags.is_empty(), "{:?}", card.flags);
+        commit_in_worktree(&e, &id, late);
+        assert_eq!(
+            c.try_call(land(&id, &card.commit)).await.unwrap_err(),
+            "stale"
+        );
+        let (card2, auto) = next_cards(&mut sub, &id).await;
+        assert_eq!(card2.flags, [flag], "{late:?}");
+        assert_eq!(
+            c.try_call(land(&id, &card2.commit)).await.unwrap_err(),
+            "automation",
+            "{late:?}"
+        );
+        c.call(answer(
+            &auto.expect("an automation card").id,
+            Answer::AllowOnce,
+        ))
+        .await;
+        c.call(land(&id, &card2.commit)).await;
+        assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), card2.commit);
     }
 }

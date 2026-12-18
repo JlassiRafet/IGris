@@ -6,11 +6,12 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table};
+use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table};
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{Hint, Model, Task, agent};
+use crate::app::{Focus, Hint, Model, Task, agent};
+use crate::cards::{self, Shown};
 use crate::log::{Log, Who};
 use crate::wordmark;
 
@@ -33,18 +34,18 @@ pub fn view(m: &Model, f: &mut Frame) {
         f.render_widget(Paragraph::new(text).alignment(Alignment::Center), mid);
         return;
     }
-    let input_rows = m.input.lines().len().clamp(1, 5) as u16;
-    let [head, rule1, body, notice, input, status, rule2, hints] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-        Constraint::Length(u16::from(m.notice.is_some())),
-        Constraint::Length(input_rows),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(area);
+    let card = card_box(m, area.width);
+    let [
+        head,
+        rule1,
+        body,
+        card_area,
+        notice,
+        input,
+        status,
+        rule2,
+        hints,
+    ] = rows(m, area, card.as_ref());
     let rule = "─".repeat(area.width as usize);
     header(m, f, head);
     f.render_widget(Line::from(rule.as_str()), rule1);
@@ -64,6 +65,9 @@ pub fn view(m: &Model, f: &mut Frame) {
             }
         }
     }
+    if let Some(c) = card {
+        draw_card(f, card_area, c);
+    }
     if let Some(n) = &m.notice {
         f.render_widget(
             Line::styled(format!(" {n}"), Style::new().fg(ATTENTION)),
@@ -72,13 +76,22 @@ pub fn view(m: &Model, f: &mut Frame) {
     }
     let [bar, text] = Layout::horizontal([Constraint::Length(3), Constraint::Fill(1)]).areas(input);
     f.render_widget(
-        Paragraph::new(vec![Line::from(" ▎"); input_rows as usize]),
+        Paragraph::new(vec![Line::from(" ▎"); usize::from(input.height)]),
         bar,
     );
     f.render_widget(&m.input, text);
     status_line(m, f, status);
     f.render_widget(Line::from(rule.as_str()), rule2);
+    let has_cards = !cards::visible(m).is_empty();
     let hint = match m.hint {
+        _ if m.overlay.is_some() => " ↑/↓ pgup/pgdn scroll · home/end · esc close",
+        _ if matches!(m.focus, Focus::Card(_)) => {
+            " ←/→ or a letter picks · ↵ confirm · ↑/↓ other cards · esc back to the input"
+        }
+        None if has_cards && m.active.is_some() => {
+            " ↵ message · ctrl+n go to card · esc twice: stop task · ctrl+c twice to quit"
+        }
+        None if has_cards => " ↵ send · ctrl+n go to card · ctrl+←/→ tabs · ctrl+c twice to quit",
         None if m.active.is_some() => {
             " ↵ message · esc twice: stop task · pgup/pgdn scroll · ctrl+c twice to quit"
         }
@@ -88,6 +101,141 @@ pub fn view(m: &Model, f: &mut Frame) {
         Some(Hint::NoSuspend) => " Ctrl+Z does nothing yet; suspend comes in a later version.",
     };
     f.render_widget(Line::from(hint), hints);
+    if let Some(o) = &m.overlay {
+        // The whole screen above the hint line, so nothing beneath shows through.
+        let box_area = Rect {
+            height: area.height.saturating_sub(1),
+            ..area
+        };
+        f.render_widget(Clear, box_area);
+        let inner_rows = usize::from(box_area.height.saturating_sub(2));
+        let shown: Vec<Line> = o
+            .lines
+            .iter()
+            .skip(o.top)
+            .take(inner_rows)
+            .map(|l| Line::from(l.as_str()))
+            .collect();
+        let end = (o.top + inner_rows).min(o.lines.len());
+        let block = Block::bordered()
+            .title(format!(" {} · esc closes ", o.title))
+            .title_bottom(format!(
+                " lines {}–{end} of {} ",
+                (o.top + 1).min(end),
+                o.lines.len()
+            ));
+        f.render_widget(Paragraph::new(shown).block(block), box_area);
+    }
+}
+
+/// The screen's rows, top to bottom; the card's height comes from its box.
+fn rows(m: &Model, area: Rect, card: Option<&CardBox>) -> [Rect; 9] {
+    let input_rows = m.input.lines().len().clamp(1, 5) as u16;
+    Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(card.map_or(0, |c| c.height)),
+        Constraint::Length(u16::from(m.notice.is_some())),
+        Constraint::Length(input_rows),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area)
+}
+
+/// The card drawn at this screen row, if any: what a click focuses.
+pub fn card_at(m: &Model, row: u16) -> Option<String> {
+    let area = Rect::new(0, 0, m.size.0, m.size.1);
+    if area.width < MIN.0 || area.height < MIN.1 || m.overlay.is_some() {
+        return None;
+    }
+    let card = card_box(m, area.width)?;
+    let at = rows(m, area, Some(&card))[3];
+    (at.y..at.bottom()).contains(&row).then_some(card.id)
+}
+
+struct CardBox {
+    id: String,
+    title: String,
+    lines: Vec<Line<'static>>,
+    focused: bool,
+    more: usize,
+    height: u16,
+}
+
+/// The card above the input: the focused one, else the newest; and how many more there are.
+fn card_box(m: &Model, width: u16) -> Option<CardBox> {
+    let shown = cards::visible(m);
+    let focused_id = match &m.focus {
+        Focus::Card(id) => Some(id.clone()),
+        Focus::Input => None,
+    };
+    let s: Shown = match &focused_id {
+        Some(id) => *shown.iter().find(|s| s.id() == *id)?,
+        None => *shown.last()?,
+    };
+    let inner = usize::from(width.saturating_sub(4)).max(1);
+    let (title, body) = cards::content(m, &s);
+    let mut lines: Vec<Line> = body
+        .iter()
+        .flat_map(|l| wrap(l, inner))
+        .map(Line::from)
+        .collect();
+    lines.push(Line::from(""));
+    // Buttons, packed into rows; the picked one stands out.
+    let mut row: Vec<Span> = vec![];
+    let mut used = 0;
+    for b in cards::buttons(m, &s) {
+        let text = format!("[{}] {}", b.key(), b.label());
+        let w = text.chars().count() + 2;
+        if used + w > inner && !row.is_empty() {
+            lines.push(Line::from(std::mem::take(&mut row)));
+            used = 0;
+        }
+        let style = if focused_id.is_some() && m.pick == Some(b) {
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+        };
+        row.push(Span::styled(text, style));
+        row.push(Span::raw("  "));
+        used += w;
+    }
+    if !row.is_empty() {
+        lines.push(Line::from(row));
+    }
+    let more = shown.len() - 1;
+    let height = lines.len() as u16 + 2 + u16::from(more > 0);
+    Some(CardBox {
+        id: s.id(),
+        title,
+        lines,
+        focused: focused_id.is_some(),
+        more,
+        height,
+    })
+}
+
+fn draw_card(f: &mut Frame, area: Rect, c: CardBox) {
+    let [card, more] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(u16::from(c.more > 0)),
+    ])
+    .areas(area);
+    let block = Block::bordered().title(c.title).border_type(if c.focused {
+        BorderType::Thick
+    } else {
+        BorderType::Plain
+    });
+    f.render_widget(Paragraph::new(c.lines).block(block), card);
+    if c.more > 0 {
+        f.render_widget(
+            Line::from(format!(" and {} more · ctrl+n, then ↑/↓", c.more)),
+            more,
+        );
+    }
 }
 
 fn header(m: &Model, f: &mut Frame, area: Rect) {
@@ -552,5 +700,103 @@ mod tests {
         let s = text(&m, 80, 24);
         assert!(!s.contains("line 80"));
         assert!(s.contains("↓ more below"), "{s}");
+    }
+
+    use crate::app::tests::{auto_card, land_card, perm_card, with_cards};
+
+    fn pressed(m: &mut Model, keys: &[KeyCode]) {
+        for k in keys {
+            update(
+                m,
+                Msg::Term(crossterm::event::Event::Key(
+                    crossterm::event::KeyEvent::new(*k, KeyModifiers::NONE),
+                )),
+            );
+        }
+    }
+
+    fn ctrl_n(m: &mut Model) {
+        update(
+            m,
+            Msg::Term(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            )),
+        );
+    }
+
+    #[test]
+    fn a_permission_card_80x24_and_120x40() {
+        let mut m = with_cards(vec![perm_card("fix-login-9f3c", 1)]);
+        let s = text(&m, 80, 24);
+        assert!(s.contains("[a] Allow once"), "{s}");
+        assert!(s.contains("runs on the host (no isolation yet)"), "{s}");
+        assert!(!s.contains('\x1b'));
+        assert!(s.contains("ctrl+n go to card"), "{s}");
+        insta::assert_snapshot!("permission_card_80x24", s);
+        ctrl_n(&mut m);
+        pressed(&mut m, &[KeyCode::Char('t')]);
+        let s = text(&m, 120, 40);
+        assert!(s.contains("↵ confirm"), "{s}");
+        // Only the picked button is drawn reversed.
+        let t = screen(&m, 120, 40);
+        let buf = t.backend().buffer();
+        let reversed = |x: u16, y: u16| buf[(x, y)].modifier.contains(Modifier::REVERSED);
+        let (x, y) = (0..40)
+            .flat_map(|y| (0..110).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                buf[(x, y)].symbol() == "["
+                    && buf[(x + 1, y)].symbol() == "t"
+                    && buf[(x + 2, y)].symbol() == "]"
+            })
+            .expect("the [t] button");
+        assert!(reversed(x, y), "the picked button stands out");
+        assert!(!reversed(x - 16, y), "[a] isn't picked");
+        insta::assert_snapshot!("permission_card_focused_120x40", s);
+    }
+
+    #[test]
+    fn a_land_card_80x24_and_120x40() {
+        let m = with_cards(vec![land_card("add-csv-export-1a2b", &[], 3)]);
+        let s = text(&m, 80, 24);
+        assert!(s.contains("[l] Land"), "{s}");
+        assert!(s.contains("git diff ta49000 m3rge00"), "{s}");
+        insta::assert_snapshot!("land_card_80x24", s);
+        insta::assert_snapshot!("land_card_120x40", text(&m, 120, 40));
+    }
+
+    #[test]
+    fn a_flagged_land_card_offers_review_and_no_land() {
+        let mut m = with_cards(vec![
+            auto_card("add-csv-export-1a2b"),
+            land_card(
+                "add-csv-export-1a2b",
+                &["automation changed: .github/workflows/ci.yml"],
+                3,
+            ),
+        ]);
+        ctrl_n(&mut m);
+        pressed(&mut m, &[KeyCode::Down]);
+        let s = text(&m, 120, 40);
+        assert!(s.contains("[r] Review automation changes"), "{s}");
+        assert!(!s.contains("[l] Land"), "{s}");
+        assert!(s.contains("and 1 more"), "{s}");
+        insta::assert_snapshot!("flagged_land_card_120x40", s);
+        insta::assert_snapshot!("flagged_land_card_80x24", text(&m, 80, 24));
+    }
+
+    #[test]
+    fn the_diff_view_after_end_shows_the_last_line() {
+        let mut m = with_cards(vec![land_card("add-csv-export-1a2b", &[], 100)]);
+        ctrl_n(&mut m);
+        pressed(&mut m, &[KeyCode::Char('v'), KeyCode::Enter, KeyCode::End]);
+        let s = text(&m, 80, 24);
+        assert!(s.contains("+line 100"), "{s}");
+        assert!(!s.contains("+line 79 "), "{s}");
+        insta::assert_snapshot!("diff_view_end_80x24", s);
+        m.size = (120, 40);
+        pressed(&mut m, &[KeyCode::End]);
+        let s = text(&m, 120, 40);
+        assert!(s.contains("+line 100"), "{s}");
+        insta::assert_snapshot!("diff_view_end_120x40", s);
     }
 }

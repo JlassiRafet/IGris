@@ -5,12 +5,15 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
-use igris_contracts::{AgentKind, ClientMsg, CoreMsg, Mode, TaskId, TaskState, TaskSummary};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
+use igris_contracts::{AgentKind, Card, ClientMsg, CoreMsg, Mode, TaskId, TaskState, TaskSummary};
 use igris_core::text::clean;
 use ratatui::style::Style;
 use ratatui_textarea::TextArea;
 
+use crate::cards::{self, Button};
 use crate::log::Log;
 
 pub enum Msg {
@@ -54,6 +57,21 @@ pub enum Hint {
     StopAgain,
 }
 
+/// One focus at a time (T§12.3): the input, or a card by id. Esc always returns to the input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Input,
+    Card(String),
+}
+
+/// A scrolling text box over the screen (View diff); Esc closes it.
+pub struct Overlay {
+    pub title: String,
+    /// Cleaned lines.
+    pub lines: Vec<String>,
+    pub top: usize,
+}
+
 pub struct Task {
     pub s: TaskSummary,
     /// When the summary arrived, so a working task's time can count on.
@@ -78,6 +96,12 @@ pub struct Model {
     pub active: Option<TaskId>,
     /// Each task's log, from its events.
     pub logs: HashMap<TaskId, Log>,
+    /// Open cards from the core, oldest first.
+    pub cards: Vec<Card>,
+    pub focus: Focus,
+    /// The button picked on the focused card; nothing until the user picks.
+    pub pick: Option<Button>,
+    pub overlay: Option<Overlay>,
     /// The terminal's size, for paging the log.
     pub size: (u16, u16),
     pub now: Instant,
@@ -115,6 +139,10 @@ impl Model {
             tabs: Vec::new(),
             active: None,
             logs: HashMap::new(),
+            cards: Vec::new(),
+            focus: Focus::Input,
+            pick: None,
+            overlay: None,
             size: (80, 24),
             now,
         }
@@ -129,6 +157,11 @@ impl Model {
     }
 
     /// Rows of log a page key moves: the screen less its chrome.
+    /// Lines the diff view shows: the screen less the hint line and the view's border.
+    pub fn overlay_rows(&self) -> usize {
+        usize::from(self.size.1.saturating_sub(3)).max(1)
+    }
+
     fn page(&self) -> usize {
         usize::from(self.size.1.saturating_sub(10)).max(1)
     }
@@ -173,6 +206,13 @@ pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
         Msg::Term(Event::Mouse(e)) => match e.kind {
             MouseEventKind::ScrollUp => scroll(m, -3),
             MouseEventKind::ScrollDown => scroll(m, 3),
+            // A click focuses a card; like a letter, it never answers.
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(id) = crate::view::card_at(m, e.row) {
+                    m.focus = Focus::Card(id);
+                    m.pick = None;
+                }
+            }
             _ => {}
         },
         Msg::Term(_) => {}
@@ -190,12 +230,27 @@ pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
             CoreMsg::Event {
                 task, seq, event, ..
             } => m.logs.entry(task).or_default().event(seq, &event),
+            // Both subscriptions can send the same open card; it shows once.
+            CoreMsg::Card(c) => {
+                if !m.cards.iter().any(|k| k.id == c.id) {
+                    m.cards.push(c);
+                }
+            }
+            CoreMsg::CardClosed { card } => {
+                m.cards.retain(|c| c.id != card);
+                if m.focus == Focus::Card(card) {
+                    m.focus = Focus::Input;
+                    m.pick = None;
+                }
+            }
             CoreMsg::Error { problem, .. } => {
                 m.notice = Some(clean(&format!("{} {}", problem.what, problem.fix)));
             }
             // Cards and the log arrive in their own screens; letters keep going to the input.
             _ => {}
         },
+        // The link ends quietly when the TUI itself is closing.
+        Msg::CoreGone(why) if why.is_empty() => {}
         Msg::CoreGone(why) => {
             m.notice = Some(clean(&format!(
                 "The connection to the IGris core broke ({why}). Quit and run `igris` again."
@@ -228,8 +283,25 @@ fn task(m: &mut Model, s: TaskSummary) {
 fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let alt = k.modifiers.contains(KeyModifiers::ALT);
+    if m.overlay.is_some() {
+        overlay_key(m, k);
+        return None;
+    }
+    if let Focus::Card(id) = m.focus.clone()
+        && !(ctrl && matches!(k.code, KeyCode::Char('c' | 'z')))
+    {
+        m.hint = None;
+        return card_key(m, &id, k);
+    }
     let prev = m.hint.take();
     match k.code {
+        // Ctrl+N: focus the first card; letters typed in the input never answer one.
+        KeyCode::Char('n') if ctrl => {
+            if let Some(first) = cards::visible(m).first() {
+                m.focus = Focus::Card(first.id());
+                m.pick = None;
+            }
+        }
         KeyCode::Char('c') if ctrl => {
             if !m.input.is_empty() {
                 m.input = new_input(m.placeholder());
@@ -301,9 +373,87 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
     None
 }
 
+fn overlay_key(m: &mut Model, k: KeyEvent) {
+    let page = m.overlay_rows();
+    let Some(o) = &mut m.overlay else { return };
+    let last = o.lines.len().saturating_sub(page);
+    o.top = match k.code {
+        KeyCode::Esc => {
+            m.overlay = None;
+            return;
+        }
+        KeyCode::Up => o.top.saturating_sub(1),
+        KeyCode::Down => o.top + 1,
+        KeyCode::PageUp => o.top.saturating_sub(page),
+        KeyCode::PageDown => o.top + page,
+        KeyCode::Home => 0,
+        KeyCode::End => last,
+        _ => o.top,
+    }
+    .min(last);
+}
+
+/// Keys while a card has focus: arrows or a letter only pick; Enter confirms the pick once.
+fn card_key(m: &mut Model, id: &str, k: KeyEvent) -> Option<Cmd> {
+    let shown = cards::visible(m);
+    let ids: Vec<String> = shown.iter().map(|s| s.id()).collect();
+    let Some(at) = ids.iter().position(|s| s == id) else {
+        m.focus = Focus::Input;
+        m.pick = None;
+        return None;
+    };
+    let buttons = cards::buttons(m, &shown[at]);
+    let target = shown[at].owned();
+    let pos = m.pick.and_then(|p| buttons.iter().position(|b| *b == p));
+    match k.code {
+        KeyCode::Esc => {
+            m.focus = Focus::Input;
+            m.pick = None;
+        }
+        KeyCode::Right | KeyCode::Left if !buttons.is_empty() => {
+            let n = buttons.len();
+            let i = match (pos, k.code) {
+                (None, KeyCode::Right) => 0,
+                (None, _) => n - 1,
+                (Some(i), KeyCode::Right) => (i + 1) % n,
+                (Some(i), _) => (i + n - 1) % n,
+            };
+            m.pick = Some(buttons[i]);
+        }
+        KeyCode::Up | KeyCode::Down => {
+            let to = if k.code == KeyCode::Up {
+                at.checked_sub(1)
+            } else {
+                Some(at + 1).filter(|i| *i < ids.len())
+            };
+            if let Some(i) = to {
+                m.focus = Focus::Card(ids[i].clone());
+                m.pick = None;
+            }
+        }
+        KeyCode::Char(c)
+            if !k
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            if let Some(b) = buttons.iter().find(|b| b.key() == c) {
+                m.pick = Some(*b);
+            }
+        }
+        KeyCode::Enter => {
+            let b = m.pick.take()?;
+            return cards::act(m, target, b);
+        }
+        _ => {}
+    }
+    None
+}
+
 /// Shows a tab. A task's first showing asks the core for its events since the last one seen.
 fn show(m: &mut Model, tab: Option<TaskId>) -> Option<Cmd> {
     m.active = tab;
+    m.focus = Focus::Input;
+    m.pick = None;
     m.input.set_placeholder_text(m.placeholder());
     let task = m.active.clone()?;
     let log = m.logs.entry(task.clone()).or_default();
@@ -349,7 +499,7 @@ fn send(m: &mut Model) -> Option<Cmd> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use igris_contracts::{Card, CardKind, Problem};
+    use igris_contracts::{Answer, CardKind, Problem};
 
     pub fn model() -> Model {
         Model::new(
@@ -372,6 +522,7 @@ pub mod tests {
             cost_estimate: false,
             elapsed_ms: ms,
             needs_you: state == TaskState::NeedsYou,
+            final_commit: (state == TaskState::Ready).then(|| "c0ffee1234567890".into()),
         }
     }
 
@@ -746,5 +897,263 @@ pub mod tests {
         assert!(m.tabs.is_empty());
         assert_eq!(m.tasks.len(), 1);
         assert_eq!(m.tasks[0].s.state, TaskState::Landed);
+    }
+
+    pub fn perm_card(task: &str, n: u32) -> Card {
+        Card {
+            id: format!("{task}:{n}"),
+            task: task.into(),
+            kind: CardKind::Permission(igris_contracts::PermissionRequest {
+                id: format!("p{n}"),
+                kind: igris_contracts::ToolKind::Execute,
+                command: Some("cargo test\x1b[2J".into()),
+                paths: vec![],
+                cwd: PathBuf::from("/home/me/code/app"),
+                network_hosts: vec![],
+                raw: serde_json::Value::Null,
+            }),
+        }
+    }
+
+    pub fn land_card(task: &str, flags: &[&str], diff_lines: usize) -> Card {
+        let view = |short: &str, subject: &str| igris_contracts::CommitView {
+            short: short.into(),
+            subject: subject.into(),
+            ..Default::default()
+        };
+        let diff: Vec<String> = (1..=diff_lines).map(|i| format!("+line {i}")).collect();
+        Card {
+            id: format!("{task}:9"),
+            task: task.into(),
+            kind: CardKind::Land {
+                commit: "m3rge0000000000000000000000000000000000".into(),
+                task_branch: format!("igris/{task}"),
+                task_commit: "7a5c0000000000000000000000000000000000".into(),
+                target_branch: "main".into(),
+                target_commit: "ta4900000000000000000000000000000000000".into(),
+                overall: igris_contracts::Overall::Unverified,
+                flags: flags.iter().map(|f| f.to_string()).collect(),
+                view: Box::new(igris_contracts::LandView {
+                    merge: view("m3rge00", "Merge igris task"),
+                    task: view("7a5c000", "add csv export"),
+                    target: view("ta49000", "earlier work"),
+                    stat: igris_contracts::DiffStat {
+                        files: 2,
+                        insertions: 40,
+                        deletions: 3,
+                        ..Default::default()
+                    },
+                    diff: diff.join("\n"),
+                }),
+            },
+        }
+    }
+
+    pub fn auto_card(task: &str) -> Card {
+        Card {
+            id: format!("{task}:8"),
+            task: task.into(),
+            kind: CardKind::Automation {
+                task_commit: "7a5c0000000000000000000000000000000000".into(),
+                base_commit: "ta4900000000000000000000000000000000000".into(),
+                files: vec![".github/workflows/ci.yml".into()],
+                diff: "+run: curl x\n+run: y".into(),
+            },
+        }
+    }
+
+    pub fn with_cards(cards: Vec<Card>) -> Model {
+        let mut m = model();
+        for c in cards {
+            update(&mut m, Msg::from(CoreMsg::Card(c)));
+        }
+        m
+    }
+
+    fn key(m: &mut Model, code: KeyCode) -> Option<Cmd> {
+        press(m, code, KeyModifiers::NONE)
+    }
+
+    fn answer(card: &str, a: Answer) -> Option<Cmd> {
+        Some(Cmd::Send(ClientMsg::Answer {
+            card: card.into(),
+            answer: a,
+            from: "tui".into(),
+        }))
+    }
+
+    #[test]
+    fn a_card_answers_only_after_focus_a_pick_and_one_enter() {
+        let mut m = with_cards(vec![perm_card("t-1", 1)]);
+        // Letters typed in the input stay text, even the card's own letters.
+        typed(&mut m, "a");
+        assert_eq!(key(&mut m, KeyCode::Backspace), None);
+        assert_eq!(ctrl(&mut m, 'n'), None);
+        assert_eq!(m.focus, Focus::Card("t-1:1".into()));
+        // Nothing is preselected: Enter alone does nothing.
+        assert_eq!(key(&mut m, KeyCode::Enter), None);
+        // A letter only picks.
+        assert_eq!(key(&mut m, KeyCode::Char('a')), None);
+        assert_eq!(m.pick, Some(Button::AllowOnce));
+        assert_eq!(
+            key(&mut m, KeyCode::Enter),
+            answer("t-1:1", Answer::AllowOnce)
+        );
+        // The pick is used up: a second Enter sends nothing more.
+        assert_eq!(key(&mut m, KeyCode::Enter), None);
+    }
+
+    #[test]
+    fn arrows_pick_and_cancel_answers_deny_and_cancel() {
+        let mut m = with_cards(vec![perm_card("t-1", 1)]);
+        ctrl(&mut m, 'n');
+        key(&mut m, KeyCode::Left);
+        assert_eq!(m.pick, Some(Button::Cancel));
+        key(&mut m, KeyCode::Right);
+        assert_eq!(m.pick, Some(Button::AllowOnce));
+        key(&mut m, KeyCode::Char('c'));
+        assert_eq!(
+            key(&mut m, KeyCode::Enter),
+            answer("t-1:1", Answer::DenyAndCancel)
+        );
+        update(
+            &mut m,
+            Msg::from(CoreMsg::CardClosed {
+                card: "t-1:1".into(),
+            }),
+        );
+        assert_eq!(m.focus, Focus::Input);
+        assert!(m.cards.is_empty());
+    }
+
+    #[test]
+    fn esc_twice_on_a_focused_card_returns_to_the_input_and_stops_nothing() {
+        let mut m = on_task_tab();
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Card(perm_card("fix-login-9f3c", 1))),
+        );
+        ctrl(&mut m, 'n');
+        assert_eq!(m.focus, Focus::Card("fix-login-9f3c:1".into()));
+        assert_eq!(key(&mut m, KeyCode::Esc), None);
+        assert_eq!(m.focus, Focus::Input);
+        assert_eq!(key(&mut m, KeyCode::Esc), None, "the first Esc only warns");
+    }
+
+    #[test]
+    fn the_land_card_lands_the_bound_commit_or_drops() {
+        let mut m = with_cards(vec![land_card("t-1", &[], 3)]);
+        ctrl(&mut m, 'n');
+        key(&mut m, KeyCode::Char('l'));
+        assert_eq!(
+            key(&mut m, KeyCode::Enter),
+            Some(Cmd::Send(ClientMsg::Land {
+                task: "t-1".into(),
+                commit: "m3rge0000000000000000000000000000000000".into(),
+                anyway: false,
+            }))
+        );
+        key(&mut m, KeyCode::Char('d'));
+        assert_eq!(
+            key(&mut m, KeyCode::Enter),
+            Some(Cmd::Send(ClientMsg::Drop { task: "t-1".into() }))
+        );
+    }
+
+    #[test]
+    fn a_land_card_with_automation_changes_offers_review_not_land() {
+        let mut m = with_cards(vec![
+            auto_card("t-1"),
+            land_card("t-1", &["automation changed: .github/workflows/ci.yml"], 3),
+        ]);
+        // Focus the land card, the second one.
+        ctrl(&mut m, 'n');
+        key(&mut m, KeyCode::Down);
+        assert_eq!(m.focus, Focus::Card("t-1:9".into()));
+        key(&mut m, KeyCode::Char('l'));
+        assert_eq!(m.pick, None, "there is no Land to pick");
+        key(&mut m, KeyCode::Char('r'));
+        assert_eq!(key(&mut m, KeyCode::Enter), None);
+        assert_eq!(m.focus, Focus::Card("t-1:8".into()));
+        assert!(m.overlay.is_some(), "Review opens the automation diff");
+        key(&mut m, KeyCode::Esc);
+        assert!(m.overlay.is_none());
+        key(&mut m, KeyCode::Char('a'));
+        assert_eq!(
+            key(&mut m, KeyCode::Enter),
+            answer("t-1:8", Answer::AllowOnce)
+        );
+        // Once it closes, the land card offers Land again.
+        update(
+            &mut m,
+            Msg::from(CoreMsg::CardClosed {
+                card: "t-1:8".into(),
+            }),
+        );
+        ctrl(&mut m, 'n');
+        key(&mut m, KeyCode::Char('l'));
+        assert_eq!(m.pick, Some(Button::Land));
+    }
+
+    #[test]
+    fn a_ready_task_with_nothing_to_land_offers_only_drop() {
+        let mut m = model();
+        let mut s = summary("t-1", TaskState::Ready, None, 0);
+        s.final_commit = None;
+        update(&mut m, Msg::Tasks(vec![s]));
+        ctrl(&mut m, 'n');
+        assert_eq!(m.focus, Focus::Card("nothing:t-1".into()));
+        key(&mut m, KeyCode::Char('l'));
+        assert_eq!(m.pick, None);
+        assert_eq!(key(&mut m, KeyCode::Char('d')), None, "a letter only picks");
+        assert_eq!(
+            key(&mut m, KeyCode::Enter),
+            Some(Cmd::Send(ClientMsg::Drop { task: "t-1".into() }))
+        );
+    }
+
+    #[test]
+    fn the_diff_view_scrolls_to_its_last_line_and_esc_closes_it() {
+        let mut m = with_cards(vec![land_card("t-1", &[], 100)]);
+        ctrl(&mut m, 'n');
+        key(&mut m, KeyCode::Char('v'));
+        key(&mut m, KeyCode::Enter);
+        let page = m.overlay_rows();
+        key(&mut m, KeyCode::End);
+        let o = m.overlay.as_ref().unwrap();
+        assert_eq!(o.top + page, 100, "End shows the last line at the bottom");
+        key(&mut m, KeyCode::Down);
+        assert_eq!(m.overlay.as_ref().unwrap().top + page, 100);
+        key(&mut m, KeyCode::Home);
+        assert_eq!(m.overlay.as_ref().unwrap().top, 0);
+        // Keys in the view never reach the card below it.
+        assert_eq!(key(&mut m, KeyCode::Enter), None);
+        key(&mut m, KeyCode::Esc);
+        assert!(m.overlay.is_none());
+        assert_eq!(m.focus, Focus::Card("t-1:9".into()));
+    }
+
+    fn click(m: &mut Model, row: u16) -> Option<Cmd> {
+        update(
+            m,
+            Msg::Term(Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })),
+        )
+    }
+
+    #[test]
+    fn a_click_on_a_card_focuses_it_and_answers_nothing() {
+        let mut m = with_cards(vec![land_card("t-1", &[], 3)]);
+        // 80×24: the land card's box sits above the input, status, rule and hint rows.
+        assert_eq!(click(&mut m, 0), None);
+        assert_eq!(m.focus, Focus::Input, "the header isn't a card");
+        assert_eq!(click(&mut m, 12), None);
+        assert_eq!(m.focus, Focus::Card("t-1:9".into()));
+        assert_eq!(m.pick, None);
+        assert_eq!(key(&mut m, KeyCode::Enter), None, "nothing is preselected");
     }
 }

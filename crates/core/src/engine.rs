@@ -161,6 +161,7 @@ fn summary(r: &TaskRecord, elapsed_ms: u64) -> TaskSummary {
         // shortcut: elapsed is only known while a task runs; store end times when M3 shows it.
         elapsed_ms,
         needs_you: r.state == TaskState::NeedsYou,
+        final_commit: r.final_commit.clone(),
     }
 }
 
@@ -577,6 +578,19 @@ fn export(sh: &Arc<Shared>, task: &str) -> Reply {
 }
 
 async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -> Reply {
+    // An automation card belongs to a Ready task, not to a running agent.
+    let auto = card
+        .split_once(':')
+        .map(|(task, _)| sh.store().open_cards(task))
+        .transpose()
+        .map_err(store_err)?
+        .and_then(|open| {
+            open.into_iter()
+                .find(|c| c.id == card && matches!(c.kind, CardKind::Automation { .. }))
+        });
+    if let Some(c) = auto {
+        return crate::land::approve(sh, &c, answer, from);
+    }
     let (task, pending, agent) = {
         let live = sh.live();
         live.iter()
