@@ -392,7 +392,13 @@ fn task_rows(m: &Model, f: &mut Frame, list: Rect, tasks: &[&Task]) {
             Cell::from(format!(" {}", glyph(t.s.state))),
             Cell::from(t.s.id.clone()),
             Cell::from(mode(t.s.mode)),
-            Cell::from(words(t.s.state, t.s.overall)),
+            Cell::from(
+                if t.s.state == TaskState::Ready && t.s.final_commit.is_none() {
+                    "nothing to land".to_owned()
+                } else {
+                    words(t.s.state, t.s.overall)
+                },
+            ),
             right(elapsed(m, t)),
             right(cost(t.s.cost_usd, t.s.cost_estimate)),
         ])
@@ -415,10 +421,37 @@ fn status_line(m: &Model, f: &mut Frame, area: Rect) {
         mode(m.mode),
         if read_only { " · read-only" } else { "" }
     );
-    f.render_widget(Line::from(left), area);
+    let place = format!(" · {} ", (m.runs_where)(&agent()));
+    // The mode and the isolation words always show; a long repo path gives way, from the left.
+    let room =
+        usize::from(area.width).saturating_sub(cols(&left) + 1 + cols("repo: ") + cols(&place));
     let repo = clean(&home_tilde(&m.repo.display().to_string()));
-    let right = format!("repo: {repo} · {} ", (m.runs_where)(&agent()));
+    let right = match room {
+        0..2 => place.trim_start_matches(" · ").to_owned(),
+        r if cols(&repo) > r => format!("repo: …{}{place}", tail(&repo, r - 1)),
+        _ => format!("repo: {repo}{place}"),
+    };
+    f.render_widget(Line::from(left), area);
     f.render_widget(Line::from(right).alignment(Alignment::Right), area);
+}
+
+fn cols(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// The end of `s` that fits in `w` columns.
+fn tail(s: &str, w: usize) -> String {
+    let mut used = 0;
+    let mut out: Vec<char> = s
+        .chars()
+        .rev()
+        .take_while(|c| {
+            used += unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0);
+            used <= w
+        })
+        .collect();
+    out.reverse();
+    out.into_iter().collect()
 }
 
 fn home_tilde(path: &str) -> String {
@@ -923,5 +956,39 @@ mod tests {
             "{s}"
         );
         insta::assert_snapshot!("quit_dialog_idle_80x24", s);
+    }
+
+    #[test]
+    fn a_long_repo_path_never_covers_the_mode_or_the_isolation_words() {
+        let mut m = model();
+        m.repo = std::path::PathBuf::from(format!("/srv/{}/my-project", "deep/".repeat(20)));
+        for w in [80, 120] {
+            let s = text(&m, w, 24);
+            let status = s
+                .lines()
+                .find(|l| l.contains("Build"))
+                .unwrap_or_else(|| panic!("{s}"));
+            assert!(status.contains("Build · fake "), "{status}");
+            assert!(status.contains("…"), "{status}");
+            assert!(
+                status.contains("my-project · host, no isolation"),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ready_task_with_nothing_to_land_says_so_in_the_list() {
+        let mut m = model();
+        let mut s = summary("t-1", TaskState::Ready, None, 0);
+        s.final_commit = None;
+        update(&mut m, Msg::Tasks(vec![s]));
+        let row = text(&m, 80, 24)
+            .lines()
+            .find(|l| l.contains("t-1 ") && l.contains("Build"))
+            .unwrap()
+            .to_owned();
+        assert!(row.contains("nothing to land"), "{row}");
+        assert!(!row.contains("ready to land"), "{row}");
     }
 }
