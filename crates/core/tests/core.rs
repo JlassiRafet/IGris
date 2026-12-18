@@ -584,6 +584,24 @@ async fn allow_for_task_is_remembered_for_that_task_only() {
         )
     );
     assert_eq!(allowed_in_db(&e.cfg, &t1), 1);
+    // The log says the second request was allowed by the earlier answer.
+    let mut c = Client::connect(&e.cfg).await;
+    let rec = match &c.call(ClientMsg::Export { task: t1.clone() }).await[0] {
+        CoreMsg::Export { record, .. } => record.clone(),
+        m => panic!("{m:?}"),
+    };
+    let remembered = rec["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ev| {
+            ev["event"]["type"] == "note"
+                && ev["event"]["data"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with(igris_core::REMEMBERED))
+        })
+        .count();
+    assert_eq!(remembered, 1, "{rec}");
 
     // Another task asks again, and allow-once isn't remembered.
     let (t2, shown, end) =
@@ -1189,6 +1207,55 @@ async fn a_ready_task_and_its_card_survive_a_restart_then_land() {
     assert_eq!(state, TaskState::Ready);
     c.call(land(&id, &card.commit)).await;
     assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), card.commit);
+}
+
+/// On a detached checkout the task is Ready with no land card, and one note says why, without
+/// the commit's full id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_detached_checkout_gets_no_land_card_and_one_note_says_why() {
+    let e = env("{\"write\": {\"path\": \"out.txt\", \"content\": \"done\\n\"}}\n");
+    git(&e.repo, &["checkout", "-q", "--detach"]);
+    start_core(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "detached")).await).id;
+    let mut notes = vec![];
+    loop {
+        let m = sub.recv().await.expect("closed");
+        assert!(
+            land_card(&m, &id).is_none(),
+            "a land card on a detached checkout"
+        );
+        match m {
+            CoreMsg::Event {
+                event: TaskEvent::Note(n),
+                ..
+            } => notes.push(n),
+            CoreMsg::Event {
+                event: TaskEvent::State(TaskState::Ready),
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    let why: Vec<&String> = notes
+        .iter()
+        .filter(|n| n.starts_with("No land card yet: "))
+        .collect();
+    assert_eq!(why.len(), 1, "{notes:?}");
+    assert!(
+        why[0].contains("Your checkout isn't on a branch."),
+        "{why:?}"
+    );
+    let full = task_of(&c.call(ClientMsg::ListTasks).await)
+        .final_commit
+        .expect("a commit");
+    assert!(!why[0].contains(&full), "{why:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
