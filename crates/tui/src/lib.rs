@@ -3,6 +3,7 @@
 
 mod app;
 mod link;
+mod log;
 mod term;
 mod view;
 mod wordmark;
@@ -52,6 +53,7 @@ fn run_loop(version: &'static str, tx: Sender<Msg>, rx: &Receiver<Msg>) -> io::R
     });
     let repo = std::env::current_dir()?;
     let mut m = Model::new(version, repo, igris_core::runs_where, Instant::now());
+    m.size = crossterm::terminal::size()?;
     terminal.draw(|f| view(&m, f))?;
     // A test hook for the restore-after-panic check; release builds don't have it.
     #[cfg(debug_assertions)]
