@@ -30,6 +30,12 @@ pub const PER_AGENT_LIMIT: usize = 2;
 /// clients can show it.
 pub const REMEMBERED: &str = "Allowed again by your earlier \"allow for this task\"";
 
+/// Where an agent's tasks run, in the words the screens show. One place, so the words change
+/// when the sandbox arrives (M4) and never stay as fixed text in a client.
+pub fn runs_where(_agent: &igris_contracts::AgentKind) -> &'static str {
+    "host, no isolation"
+}
+
 const DEFAULT_FAKE_RECORDING: &str = include_str!("default-fake.jsonl");
 
 #[derive(Clone, Debug)]

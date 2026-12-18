@@ -173,7 +173,7 @@ fn subscribe(
                             problem(
                                 format!("There is no task {t}."),
                                 "The id is unknown to this core.",
-                                "List tasks to see their ids.",
+                                "Open `igris`: the Home task list shows every task's id.",
                             ),
                         )
                     })?

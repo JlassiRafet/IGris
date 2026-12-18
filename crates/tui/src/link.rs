@@ -1,0 +1,230 @@
+//! The connection to the core, on its own thread: requests go out from a channel, and what the
+//! core sends comes back as messages for the loop. `igris` has started the core already.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+
+use igris_contracts::{ClientMsg, CoreMsg, PROTO, Request};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::app::Msg;
+
+const LIST: u64 = 2;
+
+/// Connects in the background; the returned sender takes requests for the core.
+pub fn start(tx: Sender<Msg>) -> UnboundedSender<ClientMsg> {
+    let sock = igris_core::Paths::from_env()
+        .map(|p| p.socket())
+        .map_err(|e| e.to_string());
+    start_at(tx, sock)
+}
+
+fn start_at(tx: Sender<Msg>, sock: Result<PathBuf, String>) -> UnboundedSender<ClientMsg> {
+    let (req_tx, req_rx) = unbounded_channel();
+    std::thread::spawn(move || {
+        let why = match (
+            sock,
+            tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build(),
+        ) {
+            (Ok(sock), Ok(rt)) => rt.block_on(serve(&tx, &sock, req_rx)),
+            (Err(e), _) => e,
+            (_, Err(e)) => e.to_string(),
+        };
+        let _ = tx.send(Msg::CoreGone(why));
+    });
+    req_tx
+}
+
+async fn send(w: &mut OwnedWriteHalf, id: u64, msg: ClientMsg) -> Result<(), String> {
+    let mut line = serde_json::to_vec(&Request { id, msg }).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    w.write_all(&line).await.map_err(|e| e.to_string())
+}
+
+/// Runs until the connection ends; returns why.
+async fn serve(tx: &Sender<Msg>, sock: &Path, mut reqs: UnboundedReceiver<ClientMsg>) -> String {
+    let stream = match UnixStream::connect(sock).await {
+        Ok(s) => s,
+        Err(e) => return format!("{}: {e}", sock.display()),
+    };
+    let (r, mut w) = stream.into_split();
+    let mut lines = BufReader::new(r).lines();
+    let hello = ClientMsg::Hello {
+        proto: PROTO,
+        client: "tui".into(),
+    };
+    // Home needs the task list and what changes from now on, not every task's history.
+    let first = [
+        hello,
+        ClientMsg::ListTasks,
+        ClientMsg::Subscribe {
+            task: None,
+            since_seq: u64::MAX,
+        },
+    ];
+    for (i, msg) in first.into_iter().enumerate() {
+        if let Err(e) = send(&mut w, i as u64 + 1, msg).await {
+            return e;
+        }
+    }
+    let mut next = 4;
+    let mut listed = Some(Vec::new());
+    loop {
+        tokio::select! {
+            req = reqs.recv() => {
+                let Some(msg) = req else { return String::new() };
+                if let Err(e) = send(&mut w, next, msg).await {
+                    return e;
+                }
+                next += 1;
+            }
+            line = lines.next_line() => {
+                let line = match line {
+                    Ok(Some(l)) => l,
+                    Ok(None) => return "the core closed the connection".into(),
+                    Err(e) => return e.to_string(),
+                };
+                let Ok(msg) = serde_json::from_str::<CoreMsg>(&line) else {
+                    continue;
+                };
+                let out = match msg {
+                    CoreMsg::Task(s) if listed.is_some() => {
+                        if let Some(l) = &mut listed {
+                            l.push(s);
+                        }
+                        continue;
+                    }
+                    CoreMsg::Ok { id: LIST } => match listed.take() {
+                        Some(l) => Msg::Tasks(l),
+                        None => continue,
+                    },
+                    CoreMsg::Welcome { .. } | CoreMsg::Ok { .. } => continue,
+                    m => Msg::from(m),
+                };
+                if tx.send(out).is_err() {
+                    return String::new();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    use igris_contracts::{AgentKind, Mode, TaskState};
+    use igris_core::{Config, Core, Paths};
+
+    use super::*;
+    use crate::app::{Model, update};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(ok.success(), "git {args:?}");
+    }
+
+    /// The real link against a real core: a task sent from the input shows up in the model's
+    /// list, with its states, from what the core sends alone.
+    #[test]
+    fn a_task_started_through_the_link_comes_back_from_the_core() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("README"), "x\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        let cfg = Config {
+            paths: Paths {
+                data: dir.path().join("data"),
+                runtime: dir.path().join("run"),
+            },
+            fake_recording: None,
+            per_agent_limit: 2,
+        };
+        let sock = cfg.paths.socket();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async { Core::bind(cfg).await.unwrap().run().await })
+        });
+        let t = Instant::now();
+        while std::os::unix::net::UnixStream::connect(&sock).is_err() {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "the core didn't start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let (tx, rx) = channel();
+        let core = start_at(tx, Ok(sock));
+        let mut m = Model::new("0.x", repo.clone(), |_| "host", Instant::now());
+        let mut seen = Vec::new();
+        let t = Instant::now();
+        let mut sent = false;
+        loop {
+            let msg = rx.recv_timeout(Duration::from_secs(10)).expect("a message");
+            if let Msg::Tasks(l) = &msg {
+                assert!(l.is_empty(), "a fresh core has no tasks");
+            }
+            let first_list = matches!(msg, Msg::Tasks(_));
+            assert!(update(&mut m, msg).is_none());
+            if first_list && !sent {
+                core.send(ClientMsg::StartTask {
+                    repo: repo.clone(),
+                    text: "add a csv export".into(),
+                    mode: Mode::Build,
+                    agent: AgentKind::Fake,
+                    model: None,
+                })
+                .unwrap();
+                sent = true;
+            }
+            if let [task] = m.tasks.as_slice() {
+                if seen.last() != Some(&task.s.state) {
+                    seen.push(task.s.state);
+                }
+                if task.s.state == TaskState::Ready {
+                    break;
+                }
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(30),
+                "states so far: {seen:?}"
+            );
+        }
+        assert_eq!(seen.first(), Some(&TaskState::Queued), "{seen:?}");
+        assert_eq!(m.tabs, [m.tasks[0].s.id.clone()]);
+        core.send(ClientMsg::Shutdown { keep_tasks: false })
+            .unwrap();
+    }
+}
