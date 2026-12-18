@@ -6,7 +6,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use igris_contracts::{
     AgentKind, Answer, Card, CardKind, ClientMsg, CommitView, CoreMsg, DiffStat, LandView, Mode,
     PermissionRequest, Problem, TaskEvent, TaskState, ToolKind,
@@ -67,11 +67,47 @@ fn main() -> ExitCode {
         },
         Some(Command::Run { task, agent, repo }) => block_on(run(task, agent, repo)),
         Some(Command::Export { task }) => block_on(export(task)),
-        // shortcut: no TUI yet, so bare `igris` prints help; the TUI replaces this later.
-        None => {
-            Cli::command().print_help().expect("write help to stdout");
-            ExitCode::SUCCESS
+        None => tui(),
+    }
+}
+
+/// Bare `igris`: starts the core if needed, then opens the screens. Quitting them leaves the
+/// core and its tasks running.
+fn tui() -> ExitCode {
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return fail(&problem_of(
+            "IGris's screen needs a terminal.",
+            "Standard input or output isn't a terminal.",
+            "Run `igris` in a terminal; `igris --help` lists the commands that work without one.",
+        ));
+    }
+    // Before the screen opens, so a problem starting the core prints on the normal screen.
+    let mut started = false;
+    let code = block_on(async {
+        match connect().await {
+            Ok(_) => {
+                started = true;
+                ExitCode::SUCCESS
+            }
+            Err(p) => fail(&p),
         }
+    });
+    if !started {
+        return code;
+    }
+    match igris_tui::run(env!("CARGO_PKG_VERSION")) {
+        Ok(igris_tui::Exit::Quit) => ExitCode::SUCCESS,
+        Ok(igris_tui::Exit::Signal(n)) => ExitCode::from(128 + n),
+        Ok(igris_tui::Exit::InputLost) => fail(&problem_of(
+            "IGris's screen lost its terminal.",
+            "Reading the terminal failed.",
+            "Run `igris` again; tasks keep running in the core.",
+        )),
+        Err(e) => fail(&problem_of(
+            "IGris's screen couldn't start.",
+            e.to_string(),
+            "Check that TERM names your terminal, then run `igris` again.",
+        )),
     }
 }
 

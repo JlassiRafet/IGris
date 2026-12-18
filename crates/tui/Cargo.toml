@@ -1,0 +1,19 @@
+[package]
+name = "igris-tui"
+description = "IGris's terminal screens"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crossterm = "0.29.0"
+ratatui = "0.30.2"
+tokio = { version = "1.54.2", default-features = false, features = ["macros", "rt", "signal"] }
+
+[dev-dependencies]
+insta = "1.49.0"
+
+[lints]
+workspace = true
