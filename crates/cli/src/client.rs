@@ -136,19 +136,29 @@ impl Client {
         msg: ClientMsg,
         pending: &mut VecDeque<CoreMsg>,
     ) -> Result<(), Problem> {
-        let id = self.send(msg).await?;
+        self.call_coded(msg, pending).await.map_err(|(_, p)| p)
+    }
+
+    /// Like `call_into`, and a refusal keeps the core's error code (`stale`, `automation`, …).
+    pub async fn call_coded(
+        &mut self,
+        msg: ClientMsg,
+        pending: &mut VecDeque<CoreMsg>,
+    ) -> Result<(), (String, Problem)> {
+        let id = self.send(msg).await.map_err(|p| (String::new(), p))?;
         loop {
             match self
                 .recv()
-                .await?
-                .ok_or_else(|| gone("the connection closed".into()))?
+                .await
+                .map_err(|p| (String::new(), p))?
+                .ok_or_else(|| (String::new(), gone("the connection closed".into())))?
             {
                 CoreMsg::Ok { id: i } if i == id => return Ok(()),
                 CoreMsg::Error {
                     id: Some(i),
+                    code,
                     problem,
-                    ..
-                } if i == id => return Err(problem),
+                } if i == id => return Err((code, problem)),
                 CoreMsg::Welcome { .. } => {}
                 m => pending.push_back(m),
             }

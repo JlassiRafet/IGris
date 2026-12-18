@@ -216,7 +216,16 @@ async fn run(text: String, agent: Agent, repo: PathBuf) -> ExitCode {
             _ => continue,
         };
         match event {
-            TaskEvent::Note(n) => last_note = Some(n),
+            TaskEvent::Note(n) => {
+                if n.starts_with(igris_core::REMEMBERED) {
+                    steps.cut();
+                    shown = None;
+                    println!(
+                        "Allowed again without asking: you answered \"task\" to this exact request earlier in this task."
+                    );
+                }
+                last_note = Some(n);
+            }
             TaskEvent::State(TaskState::NeedsYou) => {}
             TaskEvent::State(s) => {
                 if let Some((n, label)) = step(s) {
@@ -442,19 +451,19 @@ async fn ready(
             }
         };
         let task = id.to_owned();
-        let res = match word {
+        let res: Result<(), (String, Problem)> = match word {
             "keep" => {
                 println!("Kept: task {id} stays Ready on branch {branch} at {task_short}.");
                 return finish(Word::Worked);
             }
-            "drop" => c.call_into(ClientMsg::Drop { task }, pending).await,
+            "drop" => c.call_coded(ClientMsg::Drop { task }, pending).await,
             _ => {
                 let msg = ClientMsg::Land {
                     task,
                     commit: commit.clone(),
                     anyway: false,
                 };
-                c.call_into(msg, pending).await
+                c.call_coded(msg, pending).await
             }
         };
         match (word, res) {
@@ -466,15 +475,11 @@ async fn ready(
                 println!("Landed: {target} is now at {merge}.");
                 return finish(Word::Worked);
             }
-            (_, Err(p)) => {
+            (_, Err((code, p))) => {
                 problem(&clean_problem(&p));
-                // A refused land may have replaced the card; show the newest one.
-                if let Some(newer) = pending.iter().rev().find_map(|m| match m {
-                    CoreMsg::Card(c) if c.task == id && matches!(c.kind, CardKind::Land { .. }) => {
-                        Some(c.clone())
-                    }
-                    _ => None,
-                }) {
+                // A stale land replaces the card. The new card comes on the subscription and
+                // can arrive after the refusal, so wait for it rather than show the old one.
+                if let Some(newer) = newer_card(c, id, &card.id, code == "stale", pending).await {
                     card = newer;
                 }
             }
@@ -559,8 +564,50 @@ fn details(view: &LandView, ids: [&String; 3], branch: &str, target: &str) {
     }
 }
 
+/// A land card for `task` other than `current`: from `pending`, or, when `wait`, the next one
+/// the core sends within a few seconds.
+async fn newer_card(
+    c: &mut Client,
+    task: &str,
+    current: &str,
+    wait: bool,
+    pending: &mut VecDeque<CoreMsg>,
+) -> Option<Card> {
+    let newer = |m: &CoreMsg| match m {
+        CoreMsg::Card(k)
+            if k.task == task && k.id != current && matches!(k.kind, CardKind::Land { .. }) =>
+        {
+            Some(k.clone())
+        }
+        _ => None,
+    };
+    if let Some(k) = pending.iter().rev().find_map(newer) {
+        return Some(k);
+    }
+    if !wait {
+        return None;
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while let Ok(Ok(Some(m))) = tokio::time::timeout_at(deadline, c.recv()).await {
+        if let Some(k) = newer(&m) {
+            return Some(k);
+        }
+        pending.push_back(m);
+    }
+    None
+}
+
+/// Cleans each line on its own, so a multi-line reason (git's own message) prints as lines
+/// rather than `\u{a}` escapes.
 fn clean_problem(p: &Problem) -> Problem {
-    problem_of(clean(&p.what), clean(&p.why), clean(&p.fix))
+    let lines = |s: &str| {
+        s.lines()
+            .map(|l| clean(l.trim()))
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n       ")
+    };
+    problem_of(lines(&p.what), lines(&p.why), lines(&p.fix))
 }
 
 async fn ready_without_card(c: &mut Client, id: &str, note: Option<String>) -> ExitCode {
@@ -585,10 +632,11 @@ async fn ready_without_card(c: &mut Client, id: &str, note: Option<String>) -> E
         .unwrap_or_default();
     let branch = record["branch"].as_str().unwrap_or("?");
     match record["final_commit"].as_str() {
-        Some(commit) => println!("Ready: branch {branch} at {commit}."),
+        Some(_) => println!("Ready: branch {branch} has the task's commit (git log -1 {branch})."),
         None => println!("Ready: branch {branch}; no commit."),
     }
     let why = note.map_or_else(|| "nothing to land.".into(), |n| clean(&n));
+    let why = why.strip_prefix("No land card yet: ").unwrap_or(&why);
     println!("No land card: {why}");
     finish(Word::Worked)
 }

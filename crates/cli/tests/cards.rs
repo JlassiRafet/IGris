@@ -292,3 +292,166 @@ fn commit_subjects_on_the_land_card_are_cleaned_and_capped() {
     // The details view prints the whole message, cleaned.
     assert!(stdout.contains(&long), "{stdout}");
 }
+
+/// Reads `igris run`'s stdout line by line in the background.
+fn lines_of(child: &mut std::process::Child) -> std::sync::mpsc::Receiver<String> {
+    use std::io::BufRead;
+    let out = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for l in std::io::BufReader::new(out).lines() {
+            let Ok(l) = l else { break };
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// Lines up to and including the one that ends a land card (the `details = …` line).
+fn until_card(rx: &std::sync::mpsc::Receiver<String>) -> Vec<String> {
+    let mut got = vec![];
+    loop {
+        let l = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("no land card in:\n{}", got.join("\n")));
+        let end = l.starts_with("  details = ");
+        got.push(l);
+        if end {
+            return got;
+        }
+    }
+}
+
+#[test]
+fn after_a_stale_land_the_replacement_card_is_shown_at_once() {
+    use std::io::Write as _;
+    let e = env(EDIT);
+    let mut child = e
+        .igris()
+        .args(["run", "stale", "--repo"])
+        .arg(&e.repo)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let rx = lines_of(&mut child);
+    let mut stdin = child.stdin.take().unwrap();
+    until_card(&rx);
+    // main moves while the card waits.
+    std::fs::write(e.repo.join("other.txt"), "x\n").unwrap();
+    git(&e.repo, &["add", "other.txt"]);
+    git(
+        &e.repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "main moved",
+        ],
+    );
+    let moved = git(&e.repo, &["rev-parse", "--short", "HEAD"]);
+    stdin.write_all(b"land\n").unwrap();
+    let card = until_card(&rx).join("\n");
+    assert!(
+        card.contains(&format!(
+            "  Target commit, branch main (current)\n    {moved}  main moved"
+        )),
+        "the card after the refusal isn't the replacement:\n{card}"
+    );
+    stdin.write_all(b"land\n").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let rest: Vec<String> = rx.iter().collect();
+    let err = text(&out.stderr);
+    assert_eq!(
+        err.matches("That land card is out of date.").count(),
+        1,
+        "{err}"
+    );
+    assert!(!err.contains("isn't the one on the land card"), "{err}");
+    assert!(
+        rest.iter()
+            .any(|l| l.starts_with("Landed: main is now at ")),
+        "{rest:?}"
+    );
+    assert_eq!(
+        git(&e.repo, &["rev-parse", "HEAD^1"]),
+        git(&e.repo, &["rev-parse", &moved])
+    );
+}
+
+#[test]
+fn a_refusal_from_git_is_printed_line_by_line() {
+    use std::io::Write as _;
+    let e = env(EDIT);
+    let mut child = e
+        .igris()
+        .args(["run", "blocked", "--repo"])
+        .arg(&e.repo)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let rx = lines_of(&mut child);
+    let mut stdin = child.stdin.take().unwrap();
+    until_card(&rx);
+    // An untracked file of the user's would be overwritten by the land.
+    std::fs::write(e.repo.join("out.txt"), "mine\n").unwrap();
+    stdin.write_all(b"land\nkeep\n").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let err = text(&out.stderr);
+    assert!(err.contains("git refused to land task"), "{err}");
+    assert!(!err.contains("\\u{a}") && !err.contains("\\u{9}"), "{err}");
+    assert!(err.contains("\n       out.txt\n"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(e.repo.join("out.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), e.base);
+}
+
+#[test]
+fn no_land_card_says_why_once_and_names_no_full_id() {
+    let e = env(EDIT);
+    git(&e.repo, &["checkout", "-q", "--detach"]);
+    let stdout = check(&e.run_with("detached", ""), 0);
+    assert!(
+        stdout.contains("No land card: Your checkout isn't on a branch."),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("No land card yet"), "{stdout}");
+    let branch = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("Ready: branch "))
+        .and_then(|r| r.split_once(" has the task's commit"))
+        .unwrap_or_else(|| panic!("{stdout}"))
+        .0;
+    let full = git(&e.repo, &["rev-parse", branch]);
+    assert!(!stdout.contains(&full), "{stdout}");
+}
+
+#[test]
+fn a_remembered_allow_is_shown() {
+    let rec = r#"{"event": {"type": "permission", "id": "p1", "kind": "execute", "command": "cargo test", "paths": [], "cwd": ".", "network_hosts": [], "raw": {}}}
+{"event": {"type": "permission", "id": "p1", "kind": "execute", "command": "cargo test", "paths": [], "cwd": ".", "network_hosts": [], "raw": {}}}
+{"write": {"path": "out.txt", "content": "done\n"}}
+"#;
+    let e = env(rec);
+    let stdout = check(&e.run_with("twice", "task\nkeep\n"), 0);
+    assert_eq!(
+        stdout.matches("wants to run a command:").count(),
+        1,
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Allowed again without asking: you answered \"task\" to this exact request earlier in this task."),
+        "{stdout}"
+    );
+}

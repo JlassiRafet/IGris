@@ -298,9 +298,7 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                     }
                     sh.emit(
                         id,
-                        TaskEvent::Note(format!(
-                            "Allowed again by your earlier \"allow for this task\" on card {from}."
-                        )),
+                        TaskEvent::Note(format!("{} on card {from}.", crate::REMEMBERED)),
                     )?;
                     agent
                         .commands
