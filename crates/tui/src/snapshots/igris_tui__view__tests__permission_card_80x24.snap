@@ -1,0 +1,29 @@
+---
+source: crates/tui/src/view.rs
+assertion_line: 718
+expression: s
+---
+" IGris 0.x   Home                                                               "
+"────────────────────────────────────────────────────────────────────────────────"
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                  ▗▄▄ IGris ▄▄▖                                 "
+"                                                                                "
+"                           hand a task to your agents                           "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"┌ ! fix-login-9f3c · wants to run a command ───────────────────────────────────┐"
+"│cargo test\u{1b}[2J                                                           │"
+"│in   /home/me/code/app                                                        │"
+"│runs on the host (no isolation yet)                                           │"
+"│"for this task": this exact request, in this folder, for this task only.      │"
+"│                                                                              │"
+"│[a] Allow once  [t] Allow this command for this task  [d] Deny                │"
+"│[c] Cancel task                                                               │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+" ▎  Describe a task…                                                            "
+" ▎ Build · fake                    repo: /home/me/code/app · host, no isolation "
+"────────────────────────────────────────────────────────────────────────────────"
+" ↵ send · ctrl+n go to card · ctrl+←/→ tabs · ctrl+c twice to quit              "

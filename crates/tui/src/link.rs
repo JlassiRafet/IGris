@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
-use igris_contracts::{ClientMsg, CoreMsg, PROTO, Request};
+use igris_contracts::{ClientMsg, CoreMsg, PROTO, Problem, Request};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
@@ -58,9 +58,31 @@ async fn serve(tx: &Sender<Msg>, sock: &Path, mut reqs: UnboundedReceiver<Client
         proto: PROTO,
         client: "tui".into(),
     };
+    if let Err(e) = send(&mut w, 1, hello).await {
+        return e;
+    }
+    // Wait for the answer to hello before asking more: a core that refuses it hangs up, and
+    // requests it never read would make the refusal arrive as a reset instead.
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(l)) => l,
+            Ok(None) => return "the core closed the connection".into(),
+            Err(e) => return e.to_string(),
+        };
+        match serde_json::from_str::<CoreMsg>(&line) {
+            Ok(CoreMsg::Welcome { proto, .. }) if proto == PROTO => break,
+            // A core left running by another IGris version: say how to get past it.
+            Ok(CoreMsg::Welcome { .. }) => return mismatch(tx),
+            Ok(CoreMsg::Error { code, .. }) if code == "proto" => return mismatch(tx),
+            Ok(m @ CoreMsg::Error { .. }) => {
+                let _ = tx.send(Msg::from(m));
+                return String::new();
+            }
+            _ => {}
+        }
+    }
     // Home needs the task list and what changes from now on, not every task's history.
     let first = [
-        hello,
         ClientMsg::ListTasks,
         ClientMsg::Subscribe {
             task: None,
@@ -68,7 +90,7 @@ async fn serve(tx: &Sender<Msg>, sock: &Path, mut reqs: UnboundedReceiver<Client
         },
     ];
     for (i, msg) in first.into_iter().enumerate() {
-        if let Err(e) = send(&mut w, i as u64 + 1, msg).await {
+        if let Err(e) = send(&mut w, i as u64 + 2, msg).await {
             return e;
         }
     }
@@ -114,6 +136,20 @@ async fn serve(tx: &Sender<Msg>, sock: &Path, mut reqs: UnboundedReceiver<Client
     }
 }
 
+/// Shows the protocol mismatch and ends the link quietly, so the hang-up doesn't hide it.
+fn mismatch(tx: &Sender<Msg>) -> String {
+    let _ = tx.send(Msg::from(CoreMsg::Error {
+        id: None,
+        code: "proto".into(),
+        problem: Problem {
+            what: format!("This IGris speaks protocol {PROTO}; the running core doesn't."),
+            why: "The core was started by a different IGris version.".into(),
+            fix: "Stop the old core with `pkill -f \"igris core\"` (its running tasks stop too), then run `igris` again.".into(),
+        },
+    }));
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;
@@ -125,6 +161,56 @@ mod tests {
 
     use super::*;
     use crate::app::{Model, update};
+
+    /// A core from another version refuses the hello and hangs up: the notice says how to stop
+    /// it, and the hang-up that follows doesn't replace that with "the connection broke".
+    #[test]
+    fn a_core_from_another_version_gets_a_fix_that_names_how_to_stop_it() {
+        // What a 0.2 core answers; and a core that greets in its own protocol.
+        let refusal = r#"{"type":"error","id":1,"code":"proto","problem":{"what":"This client speaks protocol 3; the core speaks 2.","why":"w","fix":"Restart the core."}}"#;
+        let welcome = r#"{"type":"welcome","proto":2,"core_version":"0.2.0"}"#;
+        for answer in [refusal, welcome] {
+            mismatch_shows_the_fix(answer);
+        }
+    }
+
+    fn mismatch_shows_the_fix(answer: &'static str) {
+        use std::io::{BufRead, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("core.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut r = std::io::BufReader::new(&s);
+            let mut hello = String::new();
+            r.read_line(&mut hello).unwrap();
+            assert!(hello.contains("\"hello\""), "{hello}");
+            // The client waits for this answer before sending more; if it didn't, the
+            // hang-up below would reach it as a reset. Not answering fails the test.
+            s.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut more = String::new();
+            if r.read_line(&mut more).is_ok() {
+                return;
+            }
+            (&s).write_all(answer.as_bytes()).unwrap();
+            (&s).write_all(b"\n").unwrap();
+        });
+        let (tx, rx) = channel();
+        let _core = start_at(tx, Ok(sock));
+        let mut m = Model::new("0.x", PathBuf::from("/r"), |_| "host", Instant::now());
+        loop {
+            let msg = rx.recv_timeout(Duration::from_secs(10)).expect("a message");
+            let last = matches!(msg, Msg::CoreGone(_));
+            update(&mut m, msg);
+            if last {
+                break;
+            }
+        }
+        let n = m.notice.expect("a notice");
+        assert!(n.contains("pkill -f \"igris core\""), "{answer}: {n}");
+        assert!(!n.contains("broke"), "{answer}: {n}");
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")

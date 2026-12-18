@@ -371,6 +371,26 @@ pub fn changes(repo: &Path, from: &str, to: &str) -> Result<Vec<Change>> {
     Ok(list)
 }
 
+/// The patch `from..to`, only for `paths` when any are given (taken literally, never as
+/// pathspec magic). Plain text: no colour, and no external diff or textconv program, which the
+/// repo's own config could name.
+pub fn diff(repo: &Path, from: &str, to: &str, paths: &[String]) -> Result<String> {
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "-M",
+        from,
+        to,
+        "--",
+    ];
+    args.extend(paths.iter().map(String::as_str));
+    git(repo, &args)
+}
+
 /// What a land card shows of `commit`. The short id is git's own (`rev-parse --short`), so
 /// git lengthens it when fewer digits would name more than one object.
 pub fn commit_view(repo: &Path, commit: &str) -> Result<CommitView> {
@@ -473,4 +493,32 @@ pub fn remove(repo: &Path, task: &str) -> Result<()> {
     let _lock = worktree_lock();
     git(&top, &["worktree", "prune"])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_takes_paths_literally() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let g = |args: &[&str]| git(r, args).unwrap();
+        g(&["init", "-q", "-b", "main"]);
+        g(&["config", "user.name", "Test"]);
+        g(&["config", "user.email", "test@example.invalid"]);
+        g(&["config", "commit.gpgsign", "false"]);
+        g(&["commit", "-q", "--allow-empty", "-m", "init"]);
+        let base = g(&["rev-parse", "HEAD"]);
+        // As pathspec magic, ":!x" would mean "everything except x".
+        std::fs::write(r.join(":!x"), "magic\n").unwrap();
+        std::fs::write(r.join("other.txt"), "other\n").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "two files"]);
+        let d = diff(r, &base, "HEAD", &[":!x".into()]).unwrap();
+        assert!(d.contains("+magic"), "{d}");
+        assert!(!d.contains("other"), "{d}");
+        let all = diff(r, &base, "HEAD", &[]).unwrap();
+        assert!(all.contains("+magic") && all.contains("+other"));
+    }
 }

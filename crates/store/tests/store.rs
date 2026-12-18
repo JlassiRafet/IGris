@@ -208,6 +208,15 @@ fn a_card_is_answered_once() {
             .unwrap()
     );
     assert!(s.open_cards("t-0001").unwrap().is_empty());
+    let answered = s.answered_cards("t-0001").unwrap();
+    assert_eq!(answered.len(), 1);
+    let (card, answer, by) = &answered[0];
+    assert_eq!(
+        (card.id.as_str(), *answer, by.as_str()),
+        ("c1", Answer::Deny, "user"),
+        "the first answer, and who gave it"
+    );
+    assert!(matches!(card.kind, CardKind::Risk));
 }
 
 #[test]

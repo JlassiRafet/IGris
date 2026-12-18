@@ -2,6 +2,7 @@
 //! one channel; `update` changes the model and returns commands; `view` draws it.
 
 mod app;
+mod cards;
 mod link;
 mod log;
 mod term;

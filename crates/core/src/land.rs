@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use igris_contracts::{
-    Answer, Card, CardKind, CoreMsg, LandView, Overall, Problem, TaskEvent, TaskState,
+    Answer, Card, CardKind, CoreMsg, DIFF_MAX, LandView, Overall, Problem, TaskEvent, TaskState,
 };
 use igris_store::TaskRecord;
 use igris_workspace as ws;
@@ -67,19 +67,42 @@ fn automation(path: &str) -> bool {
         || (matches!(dir, "" | ".config") && lefthook())
 }
 
-fn flags(changes: &[ws::Change]) -> Vec<String> {
+/// The flagged changes, decided only by IGris's own rule (D110), never by the agent or the
+/// project's config: (path, flag text).
+fn flagged(changes: &[ws::Change]) -> Vec<(String, String)> {
     changes
         .iter()
         .filter_map(|c| {
             if automation(&c.path) {
-                Some(format!("automation changed: {}", c.path))
+                Some((c.path.clone(), format!("automation changed: {}", c.path)))
             } else if c.mode_changed {
-                Some(format!("executable bit changed: {}", c.path))
+                // A file that became a link is a mode change too, not an executable bit.
+                Some((c.path.clone(), format!("mode changed: {}", c.path)))
             } else {
                 None
             }
         })
         .collect()
+}
+
+fn flags(changes: &[ws::Change]) -> Vec<String> {
+    flagged(changes).into_iter().map(|(_, f)| f).collect()
+}
+
+/// Cuts a diff to what a card carries, saying where to see it whole.
+fn cut(mut diff: String, whole: &str) -> String {
+    if diff.len() > DIFF_MAX {
+        let mut at = DIFF_MAX;
+        while !diff.is_char_boundary(at) {
+            at -= 1;
+        }
+        diff.truncate(at);
+        diff.push_str(&format!(
+            "\n… cut at {} KiB; see all of it: {whole}",
+            DIFF_MAX / 1024
+        ));
+    }
+    diff
 }
 
 /// The land card's binding, from the repo as it is now. Blocking (git).
@@ -133,6 +156,10 @@ fn binding(t: &TaskRecord) -> Result<CardKind, Refusal> {
         task: ws::commit_view(repo, &task_commit).map_err(git_refusal)?,
         target: ws::commit_view(repo, &target_commit).map_err(git_refusal)?,
         stat: ws::diff_stat(repo, &target_commit, &commit).map_err(git_refusal)?,
+        diff: cut(
+            ws::diff(repo, &target_commit, &commit, &[]).map_err(git_refusal)?,
+            &format!("git diff {target_commit} {commit}"),
+        ),
     });
     Ok(CardKind::Land {
         commit,
@@ -152,10 +179,84 @@ async fn binding_now(t: TaskRecord) -> Result<CardKind, Refusal> {
         .map_err(git_refusal)?
 }
 
-/// Opens a land card bound to the repo as it is now.
+/// The automation card a land card with flags needs, bound to its task commit and files.
+fn automation_card(t: &TaskRecord, task_commit: &str) -> Result<Option<CardKind>, Refusal> {
+    let Some(base) = &t.base_commit else {
+        return Ok(None);
+    };
+    let repo = t.repo.as_path();
+    let changes = ws::changes(repo, base, task_commit).map_err(git_refusal)?;
+    let files: Vec<String> = flagged(&changes).into_iter().map(|(p, _)| p).collect();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let diff = ws::diff(repo, base, task_commit, &files).map_err(git_refusal)?;
+    Ok(Some(CardKind::Automation {
+        task_commit: task_commit.to_owned(),
+        base_commit: base.clone(),
+        diff: cut(
+            diff,
+            &format!("git diff {base} {task_commit} -- <the files>"),
+        ),
+        files,
+    }))
+}
+
+/// Whether the user approved exactly this task commit and these files (D112). An approval of
+/// another commit or file list doesn't count.
+fn approved(sh: &Shared, task: &str, commit: &str, files: &[String]) -> Result<bool, Refusal> {
+    Ok(sh
+        .store()
+        .answered_cards(task)
+        .map_err(store_err)?
+        .into_iter()
+        .any(|(c, answer, by)| {
+            matches!(&c.kind, CardKind::Automation { task_commit, files: f, .. }
+                if task_commit == commit && f == files)
+                && answer == Answer::AllowOnce
+                && by == "user"
+        }))
+}
+
+/// Opens a land card bound to the repo as it is now, and, when it has flags not yet
+/// approved for this exact commit, the automation card before it.
 pub(crate) async fn open_card(sh: &Arc<Shared>, task: &str) -> Result<Card, Refusal> {
     let t = sh.store().task(task).map_err(|_| not_found(task))?;
-    let kind = binding_now(t).await?;
+    let kind = binding_now(t.clone()).await?;
+    if let CardKind::Land {
+        task_commit, flags, ..
+    } = &kind
+        && !flags.is_empty()
+    {
+        let tc = task_commit.clone();
+        let auto = tokio::task::spawn_blocking(move || automation_card(&t, &tc))
+            .await
+            .map_err(git_refusal)??;
+        if let Some(auto) = auto
+            && let CardKind::Automation { files, .. } = &auto
+            && !approved(sh, task, task_commit, files)?
+        {
+            let seq = sh
+                .emit(
+                    task,
+                    TaskEvent::Note(format!(
+                        "Automation changes need your approval before this task can land: {}.",
+                        flags.join("; ")
+                    )),
+                )
+                .map_err(store_err)?;
+            sh.open_card(Card {
+                id: format!("{task}:{seq}"),
+                task: task.to_owned(),
+                kind: auto,
+            })
+            .map_err(store_err)?;
+        }
+    }
+    open_land_card(sh, task, kind)
+}
+
+fn open_land_card(sh: &Arc<Shared>, task: &str, kind: CardKind) -> Result<Card, Refusal> {
     let CardKind::Land {
         task_branch,
         target_branch,
@@ -190,16 +291,64 @@ fn land_card(sh: &Shared, task: &str) -> Result<Option<Card>, Refusal> {
         .find(|c| matches!(c.kind, CardKind::Land { .. })))
 }
 
-/// Closes the task's open land card, recording who and why: replaced by IGris, or dropped
-/// by the user.
+/// Closes the task's open land card and automation card, recording who and why: replaced by
+/// IGris, or dropped by the user. A closed automation card approves nothing.
 pub(crate) fn close_card(sh: &Shared, task: &str, by: &str, why: &str) -> Result<(), Refusal> {
-    if let Some(card) = land_card(sh, task)? {
+    let open = sh.store().open_cards(task).map_err(store_err)?;
+    for card in open
+        .into_iter()
+        .filter(|c| matches!(c.kind, CardKind::Land { .. } | CardKind::Automation { .. }))
+    {
         sh.store()
             .answer_card(&card.id, Answer::Deny, by, why, &now())
             .map_err(store_err)?;
         let _ = sh.tx.send(CoreMsg::CardClosed { card: card.id });
     }
     Ok(())
+}
+
+/// The answer to an automation card: only approval, and only by the user (D112). Approving
+/// lands nothing.
+pub(crate) fn approve(sh: &Shared, card: &Card, answer: Answer, from: &str) -> Reply {
+    let CardKind::Automation {
+        task_commit, files, ..
+    } = &card.kind
+    else {
+        unreachable!("called for automation cards")
+    };
+    if answer != Answer::AllowOnce {
+        return Err(refusal(
+            "bad_answer",
+            "An automation card takes only approval.",
+            "To refuse the changes, drop the task; to wait, leave the card open.",
+            "Approve the automation changes, or drop the task.",
+        ));
+    }
+    if !sh
+        .store()
+        .answer_card(&card.id, answer, "user", from, &now())
+        .map_err(store_err)?
+    {
+        return Err(refusal(
+            "answered",
+            "That card was already answered.",
+            "Each card takes one answer.",
+            "Nothing to do.",
+        ));
+    }
+    let _ = sh.tx.send(CoreMsg::CardClosed {
+        card: card.id.clone(),
+    });
+    let short: String = task_commit.chars().take(12).collect();
+    sh.emit(
+        &card.task,
+        TaskEvent::Note(format!(
+            "Automation changes approved for task commit {short}: {}. Landing is still its own answer.",
+            files.join(", ")
+        )),
+    )
+    .map_err(store_err)?;
+    Ok(vec![])
 }
 
 fn stale(why: &str) -> Refusal {
@@ -269,15 +418,25 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
         ));
     }
     if !flags.is_empty() {
-        return Err(refusal(
-            "automation",
-            format!(
-                "Task {task} changes files that run code: {}.",
-                flags.join("; ")
-            ),
-            "Automation changes need their own approval, which this version of IGris doesn't have yet.",
-            "Drop the task, or make those changes yourself.",
-        ));
+        let (t2, tc) = (t.clone(), task_commit.clone());
+        let auto = tokio::task::spawn_blocking(move || automation_card(&t2, &tc))
+            .await
+            .map_err(git_refusal)??;
+        let files = match &auto {
+            Some(CardKind::Automation { files, .. }) => files.clone(),
+            _ => vec![],
+        };
+        if !approved(sh, task, task_commit, &files)? {
+            return Err(refusal(
+                "automation",
+                format!(
+                    "Task {task} changes files that run code: {}.",
+                    flags.join("; ")
+                ),
+                "Automation changes need their own approval, for this exact commit, before they land.",
+                "Review the automation changes on the task's card and approve them, or drop the task.",
+            ));
+        }
     }
     let (repo, merge) = (t.repo.clone(), commit.to_owned());
     let head = blocking(move || ws::fast_forward(&repo, &merge))
@@ -383,10 +542,7 @@ mod tests {
                 c("run.sh", true),
                 c(".mcp.json", true)
             ]),
-            [
-                "executable bit changed: run.sh",
-                "automation changed: .mcp.json"
-            ]
+            ["mode changed: run.sh", "automation changed: .mcp.json"]
         );
     }
 }

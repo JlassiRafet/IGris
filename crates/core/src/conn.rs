@@ -108,7 +108,7 @@ async fn hello<R: AsyncBufRead + Unpin>(read: &mut R, out: &mpsc::Sender<CoreMsg
             problem(
                 format!("This client speaks protocol {proto}; the core speaks {PROTO}."),
                 "The client and the core come from different IGris versions.",
-                "Restart the core with the same igris binary (quit tasks first), or update IGris.",
+                "Stop the old core with `pkill -f \"igris core\"` (its running tasks stop too), then run `igris` again.",
             ),
         ),
         other => (

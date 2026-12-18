@@ -10,8 +10,9 @@ use crate::{
     TaskState,
 };
 
-/// 2 since 0.2.0: the `Land` card names both sides of the merge.
-pub const PROTO: u32 = 2;
+/// 3 since 0.3.0: the `Automation` card, the land card's diff and `TaskSummary.final_commit`.
+/// 2 (0.2.0): the `Land` card names both sides of the merge.
+pub const PROTO: u32 = 3;
 
 /// On the wire the `id` sits beside the message's own fields: `{"id":1,"type":"hello",...}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -140,6 +141,8 @@ pub struct TaskSummary {
     pub cost_estimate: bool,
     pub elapsed_ms: u64,
     pub needs_you: bool,
+    /// The task's commit once it has one; a Ready task without one has nothing to land.
+    pub final_commit: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

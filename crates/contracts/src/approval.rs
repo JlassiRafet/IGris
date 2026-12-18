@@ -53,7 +53,21 @@ pub enum CardKind {
         /// ids above, never these.
         view: Box<LandView>,
     },
+    /// The separate approval automation changes need before they land (D112). Bound to the
+    /// exact task commit and file list: a different commit or list needs a new card. Approving
+    /// it lands nothing; `Land` is still its own answer.
+    Automation {
+        task_commit: String,
+        base_commit: String,
+        /// The flagged paths, in the land card's order.
+        files: Vec<String>,
+        /// `git diff <base_commit> <task_commit> -- <files>`, cut to `DIFF_MAX` bytes.
+        diff: String,
+    },
 }
+
+/// The most diff text a card carries; a longer one is cut and says where to see it whole.
+pub const DIFF_MAX: usize = 512 * 1024;
 
 /// The land card's display: the three commits and the size of the change the land makes to
 /// the target (`target_commit..commit`).
@@ -63,6 +77,9 @@ pub struct LandView {
     pub task: CommitView,
     pub target: CommitView,
     pub stat: DiffStat,
+    /// `git diff <target> <merge>`, cut to `DIFF_MAX` bytes. Absent in cards stored by 0.2.
+    #[serde(default)]
+    pub diff: String,
 }
 
 /// One commit as git records it. Every text field comes from the repo, so clients print it

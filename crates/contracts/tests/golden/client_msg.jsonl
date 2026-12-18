@@ -1,4 +1,4 @@
-{"id":1,"type":"hello","proto":2,"client":"tui"}
+{"id":1,"type":"hello","proto":3,"client":"tui"}
 {"id":2,"type":"subscribe","task":null,"since_seq":0}
 {"id":3,"type":"subscribe","task":"fix-login-bug-1a2b","since_seq":42}
 {"id":4,"type":"message","task":"fix-login-bug-1a2b","text":"also add a test"}
