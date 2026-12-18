@@ -392,7 +392,7 @@ pub(crate) fn not_found(task: &str) -> (String, Problem) {
         problem(
             format!("There is no task {task}."),
             "The id is unknown to this core.",
-            "List tasks to see their ids.",
+            "Open `igris`: the Home task list shows every task's id.",
         ),
     )
 }
@@ -494,7 +494,7 @@ fn not_running(task: &str) -> (String, Problem) {
         problem(
             format!("Task {task} isn't running."),
             "Only a running task takes messages and answers.",
-            "List tasks to see its state.",
+            "Open `igris`: the Home task list shows its state.",
         ),
     )
 }
@@ -591,7 +591,7 @@ async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -
                     problem(
                         format!("There is no open card {card}."),
                         "It was answered already, or its task ended.",
-                        "List tasks to see what needs you.",
+                        "Open `igris`: the Home task list shows what needs you.",
                     ),
                 )
             })?

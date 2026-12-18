@@ -2,17 +2,22 @@
 //! one channel; `update` changes the model and returns commands; `view` draws it.
 
 mod app;
+mod link;
 mod term;
+mod view;
+mod wordmark;
 
 use std::io;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use crossterm::event::Event;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 pub use app::Exit;
-use app::{Cmd, Model, Msg, update, view};
+use app::{Cmd, Model, Msg, update};
+use view::view;
 
 /// Runs the screens until the user quits or a signal arrives; the terminal is restored on
 /// every way out, a panic included. `version` is shown in the header.
@@ -30,16 +35,23 @@ pub fn run(version: &'static str) -> io::Result<Exit> {
 
 fn run_loop(version: &'static str, tx: Sender<Msg>, rx: &Receiver<Msg>) -> io::Result<Exit> {
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let core = link::start(tx.clone());
     std::thread::spawn(move || {
         loop {
-            let msg = crossterm::event::read().map_or(Msg::InputLost, Msg::Term);
+            // A quiet second becomes a tick, so elapsed times move.
+            let msg = match crossterm::event::poll(Duration::from_secs(1)) {
+                Ok(true) => crossterm::event::read().map_or(Msg::InputLost, Msg::Term),
+                Ok(false) => Msg::Tick(Instant::now()),
+                Err(_) => Msg::InputLost,
+            };
             let lost = matches!(msg, Msg::InputLost);
             if tx.send(msg).is_err() || lost {
                 return;
             }
         }
     });
-    let mut m = Model::new(version);
+    let repo = std::env::current_dir()?;
+    let mut m = Model::new(version, repo, igris_core::runs_where, Instant::now());
     terminal.draw(|f| view(&m, f))?;
     // A test hook for the restore-after-panic check; release builds don't have it.
     #[cfg(debug_assertions)]
@@ -52,8 +64,11 @@ fn run_loop(version: &'static str, tx: Sender<Msg>, rx: &Receiver<Msg>) -> io::R
             return Ok(Exit::InputLost);
         };
         let redraw = !matches!(msg, Msg::Term(Event::Mouse(_)));
-        if let Some(Cmd::Exit(e)) = update(&mut m, msg) {
-            return Ok(e);
+        match update(&mut m, msg) {
+            Some(Cmd::Exit(e)) => return Ok(e),
+            // If the link is gone, it has said so with `CoreGone`.
+            Some(Cmd::Send(req)) => drop(core.send(req)),
+            None => {}
         }
         if redraw {
             terminal.draw(|f| view(&m, f))?;
