@@ -1,0 +1,217 @@
+//! The real `igris` binary in a pseudo-terminal (portable-pty), its screen read with vt100: what
+//! TestBackend can't see (the event loop, keys, terminal setup and restore, exit codes).
+
+mod common;
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
+
+const ROWS: u16 = 24;
+const COLS: u16 = 80;
+
+struct Pty {
+    env: common::Env,
+    _master: Box<dyn MasterPty + Send>,
+    slave: Box<dyn SlavePty + Send>,
+    writer: Box<dyn Write + Send>,
+    /// The screen, and every byte the terminal received.
+    out: Arc<Mutex<(vt100::Parser, Vec<u8>)>>,
+    child: Box<dyn Child + Send + Sync>,
+}
+
+impl Pty {
+    fn open(extra: &[(&str, &str)]) -> Pty {
+        let env = common::env("");
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: ROWS,
+                cols: COLS,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_igris"));
+        // Not the controlling terminal: on macOS, when a session leader with one exits, the
+        // terminal is revoked and the later `stty` can't use it (EBADF). crossterm reads stdin.
+        cmd.set_controlling_tty(false);
+        cmd.cwd(&env.repo);
+        cmd.env("XDG_DATA_HOME", env.dir.path().join("data"));
+        cmd.env("XDG_RUNTIME_DIR", env.dir.path().join("run"));
+        cmd.env("TERM", "xterm-256color");
+        cmd.env_remove("IGRIS_TEST_PANIC");
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        let out = Arc::new(Mutex::new((
+            vt100::Parser::new(ROWS.try_into().unwrap(), COLS.try_into().unwrap(), 0),
+            Vec::new(),
+        )));
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let sink = out.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                let mut o = sink.lock().unwrap();
+                o.0.process(&buf[..n]);
+                o.1.extend_from_slice(&buf[..n]);
+            }
+        });
+        let writer = pair.master.take_writer().unwrap();
+        Pty {
+            env,
+            _master: pair.master,
+            slave: pair.slave,
+            writer,
+            out,
+            child,
+        }
+    }
+
+    fn screen(&self) -> String {
+        self.out.lock().unwrap().0.screen().contents()
+    }
+
+    fn wait_for(&self, text: &str) {
+        let t = Instant::now();
+        while !self.screen().contains(text) {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "no {text:?} on the screen:\n{}",
+                self.screen()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn keys(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).unwrap();
+        self.writer.flush().unwrap();
+    }
+
+    fn exit_code(&mut self) -> u32 {
+        let t = Instant::now();
+        loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                return s.exit_code();
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "igris didn't exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn signal(&self, name: &str) {
+        let pid = self.child.process_id().unwrap().to_string();
+        let ok = std::process::Command::new("kill")
+            .args([name, &pid])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+
+    /// After igris exits: the screen is back to normal, and `stty -a`, run in the same terminal,
+    /// shows the line settings back on.
+    fn assert_restored(&self) {
+        let mut stty = CommandBuilder::new("stty");
+        stty.arg("-a");
+        stty.set_controlling_tty(false);
+        let mut c = self.slave.spawn_command(stty).unwrap();
+        assert!(c.wait().unwrap().success());
+        // stty writes after igris, so once its output is here, all of igris's is too.
+        let t = Instant::now();
+        let flags = loop {
+            let raw = String::from_utf8_lossy(&self.out.lock().unwrap().1).into_owned();
+            let words: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+            if words.iter().any(|w| w.ends_with("icanon")) {
+                break words;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "no stty output");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        for f in ["isig", "icanon"] {
+            assert!(flags.iter().any(|w| w == f), "{f} is off: {flags:?}");
+            assert!(!flags.iter().any(|w| *w == format!("-{f}")), "{f} is off");
+        }
+        let o = self.out.lock().unwrap();
+        let s = o.0.screen();
+        assert!(!s.alternate_screen(), "still on the alternate screen");
+        assert!(!s.hide_cursor(), "the cursor is still hidden");
+        assert!(!s.bracketed_paste(), "bracketed paste is still on");
+        assert_eq!(
+            s.mouse_protocol_mode(),
+            vt100::MouseProtocolMode::None,
+            "mouse reporting is still on"
+        );
+    }
+
+    fn core_answers(&self) -> bool {
+        UnixStream::connect(self.env.socket()).is_ok()
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        self.env.shutdown();
+    }
+}
+
+#[test]
+fn keys_then_ctrl_c_twice_quits_restores_and_leaves_the_core_running() {
+    let mut p = Pty::open(&[]);
+    p.wait_for("ctrl+c twice to quit");
+    assert!(p.core_answers(), "igris didn't start the core");
+    p.keys(b"fix it");
+    p.wait_for("\u{258e} fix it");
+    // Ctrl+Z is a key in raw mode: the text stays and the hint says why nothing happened.
+    p.keys(b"\x1a");
+    p.wait_for("suspend comes in a later version");
+    assert!(p.screen().contains("\u{258e} fix it"));
+    // Ctrl+C with text clears it; then twice on the empty input quits.
+    p.keys(b"\x03");
+    p.wait_for("ctrl+c twice to quit");
+    assert!(!p.screen().contains("fix it"));
+    p.keys(b"\x03");
+    p.wait_for("Press Ctrl+C again to quit.");
+    p.keys(b"\x03");
+    assert_eq!(p.exit_code(), 0);
+    p.assert_restored();
+    assert!(p.core_answers(), "quitting stopped the core");
+}
+
+#[test]
+fn a_panic_restores_the_terminal_and_prints_its_message() {
+    let mut p = Pty::open(&[("IGRIS_TEST_PANIC", "1")]);
+    assert_eq!(p.exit_code(), 101);
+    p.assert_restored();
+    p.wait_for("IGRIS_TEST_PANIC is set");
+}
+
+#[test]
+fn sigterm_sighup_and_sigint_restore_the_terminal() {
+    for (name, code) in [("-TERM", 143), ("-HUP", 129), ("-INT", 130)] {
+        let mut p = Pty::open(&[]);
+        p.wait_for("ctrl+c twice to quit");
+        p.signal(name);
+        assert_eq!(p.exit_code(), code, "{name}");
+        p.assert_restored();
+        assert!(p.core_answers(), "{name} stopped the core");
+    }
+}
+
+#[test]
+fn without_a_terminal_bare_igris_says_so_and_other_commands_work() {
+    let env = common::env("");
+    let out = env.igris().output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("IGris's screen needs a terminal."), "{err}");
+    assert!(!env.socket().exists(), "the core started for nothing");
+    let help = env.igris().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: igris"));
+}
