@@ -1209,6 +1209,28 @@ async fn a_ready_task_and_its_card_survive_a_restart_then_land() {
     assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), card.commit);
 }
 
+/// A screen opened while a task runs gets its elapsed time from the list, not zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_task_list_gives_a_running_task_its_elapsed_time() {
+    let e =
+        env("{\"event\": {\"type\": \"text\", \"delta\": \"working\\n\"}}\n{\"sleep_ms\": 5000}\n");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "slow")).await).id;
+    let t = std::time::Instant::now();
+    let s = loop {
+        let s = task_of(&c.call(ClientMsg::ListTasks).await);
+        if s.state == TaskState::Running && t.elapsed() > Duration::from_millis(600) {
+            break s;
+        }
+        assert!(t.elapsed() < Duration::from_secs(4), "{s:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(s.id, id);
+    assert!(s.elapsed_ms >= 300, "{s:?}");
+    c.call(ClientMsg::Stop { task: id }).await;
+}
+
 /// On a detached checkout the task is Ready with no land card, and one note says why, without
 /// the commit's full id.
 #[tokio::test(flavor = "multi_thread")]

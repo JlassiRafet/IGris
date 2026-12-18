@@ -431,7 +431,14 @@ pub async fn handle(sh: &Arc<Shared>, msg: ClientMsg) -> Reply {
             let all = sh.store().tasks().map_err(store_err)?;
             Ok(all
                 .into_iter()
-                .map(|t| CoreMsg::Task(summary(&t, 0)))
+                .map(|t| {
+                    let ms = sh
+                        .live()
+                        .get(&t.id)
+                        .map(|l| l.started.elapsed().as_millis());
+                    let ms = ms.map_or(0, |ms| u64::try_from(ms).unwrap_or(u64::MAX));
+                    CoreMsg::Task(summary(&t, ms))
+                })
                 .collect())
         }
         ClientMsg::Export { task } => export(sh, &task),
