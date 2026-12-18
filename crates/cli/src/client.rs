@@ -1,26 +1,19 @@
 //! A connection to the core, starting the core in the background when none is running.
 
-use std::collections::VecDeque;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use igris_contracts::{ClientMsg, CoreMsg, PROTO, Problem, Request};
 use igris_core::Paths;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::out::problem_of;
 
-pub struct Client {
-    lines: Lines<BufReader<OwnedReadHalf>>,
-    w: OwnedWriteHalf,
-    next_id: u64,
-}
-
-/// Connects, starting `igris core` first if nothing answers on the socket.
-pub async fn connect() -> Result<Client, Problem> {
+/// Makes sure a core of this version answers, starting `igris core` first if nothing answers on
+/// the socket. The screens then open their own connection.
+pub async fn connect() -> Result<(), Problem> {
     let paths = Paths::from_env().map_err(|e| {
         problem_of(
             "IGris couldn't find its folders.",
@@ -36,18 +29,30 @@ pub async fn connect() -> Result<Client, Problem> {
             wait_for(&sock).await?
         }
     };
-    let (r, w) = stream.into_split();
-    let mut c = Client {
-        lines: BufReader::new(r).lines(),
-        w,
-        next_id: 1,
+    let (r, mut w) = stream.into_split();
+    let hello = Request {
+        id: 1,
+        msg: ClientMsg::Hello {
+            proto: PROTO,
+            client: "cli".into(),
+        },
     };
-    c.call(ClientMsg::Hello {
-        proto: PROTO,
-        client: "cli".into(),
-    })
-    .await?;
-    Ok(c)
+    let mut line = serde_json::to_vec(&hello).map_err(|e| gone(e.to_string()))?;
+    line.push(b'\n');
+    w.write_all(&line).await.map_err(|e| gone(e.to_string()))?;
+    let mut lines = BufReader::new(r).lines();
+    loop {
+        let line = lines
+            .next_line()
+            .await
+            .map_err(|e| gone(e.to_string()))?
+            .ok_or_else(|| gone("the connection closed".into()))?;
+        match serde_json::from_str(&line).map_err(|e| gone(e.to_string()))? {
+            CoreMsg::Ok { id: 1 } => return Ok(()),
+            CoreMsg::Error { problem, .. } => return Err(problem),
+            _ => {}
+        }
+    }
 }
 
 fn start_core() -> Result<(), Problem> {
@@ -94,82 +99,10 @@ async fn wait_for(sock: &std::path::Path) -> Result<UnixStream, Problem> {
     }
 }
 
-impl Client {
-    pub async fn send(&mut self, msg: ClientMsg) -> Result<u64, Problem> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut line = serde_json::to_vec(&Request { id, msg }).map_err(|e| gone(e.to_string()))?;
-        line.push(b'\n');
-        self.w
-            .write_all(&line)
-            .await
-            .map_err(|e| gone(e.to_string()))?;
-        Ok(id)
-    }
-
-    /// The next message; `None` when the core closed the connection.
-    pub async fn recv(&mut self) -> Result<Option<CoreMsg>, Problem> {
-        let Some(line) = self
-            .lines
-            .next_line()
-            .await
-            .map_err(|e| gone(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        serde_json::from_str(&line)
-            .map(Some)
-            .map_err(|e| gone(e.to_string()))
-    }
-
-    /// Sends a request; returns what came before its `ok`, or the core's problem.
-    pub async fn call(&mut self, msg: ClientMsg) -> Result<Vec<CoreMsg>, Problem> {
-        let mut got = VecDeque::new();
-        self.call_into(msg, &mut got).await?;
-        Ok(got.into())
-    }
-
-    /// Like `call`, but keeps every other message in `pending`, on success and on error, so
-    /// events that arrive before the reply aren't lost.
-    pub async fn call_into(
-        &mut self,
-        msg: ClientMsg,
-        pending: &mut VecDeque<CoreMsg>,
-    ) -> Result<(), Problem> {
-        self.call_coded(msg, pending).await.map_err(|(_, p)| p)
-    }
-
-    /// Like `call_into`, and a refusal keeps the core's error code (`stale`, `automation`, …).
-    pub async fn call_coded(
-        &mut self,
-        msg: ClientMsg,
-        pending: &mut VecDeque<CoreMsg>,
-    ) -> Result<(), (String, Problem)> {
-        let id = self.send(msg).await.map_err(|p| (String::new(), p))?;
-        loop {
-            match self
-                .recv()
-                .await
-                .map_err(|p| (String::new(), p))?
-                .ok_or_else(|| (String::new(), gone("the connection closed".into())))?
-            {
-                CoreMsg::Ok { id: i } if i == id => return Ok(()),
-                CoreMsg::Error {
-                    id: Some(i),
-                    code,
-                    problem,
-                } if i == id => return Err((code, problem)),
-                CoreMsg::Welcome { .. } => {}
-                m => pending.push_back(m),
-            }
-        }
-    }
-}
-
-pub fn gone(why: String) -> Problem {
+fn gone(why: String) -> Problem {
     problem_of(
         "The connection to the IGris core broke.",
         why,
-        "Run the command again; `igris export <task>` shows what a task did.",
+        "Run `igris` again; tasks keep running in the core.",
     )
 }

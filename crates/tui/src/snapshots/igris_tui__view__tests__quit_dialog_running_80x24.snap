@@ -1,0 +1,29 @@
+---
+source: crates/tui/src/view.rs
+assertion_line: 889
+expression: s
+---
+" IGris 0.x   Home  fix-login-redi !  add-csv-export ✓  docs-typos-  1 needs you "
+"────────────────────────────────────────────────────────────────────────────────"
+" Tasks                                                                          "
+" ! fix-login-redirect-9f3c  Build  needs you                        10s    $0.31"
+" ✓ add-csv-export-1a2b      Build  ready to land · Verified               ≈$0.54"
+" ● docs-typos-77aa          Build  working                           2m        –"
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"    ┏ Quit IGris? ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓    "
+"    ┃2 tasks keep running in the core.                                     ┃    "
+"┌ ! ┃1 card waits for you; it stays open.                                  ┃───┐"
+"│car┃                                                                      ┃   │"
+"│in ┃[q] Quit  [s] Stay                                                    ┃   │"
+"│run┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛   │"
+"│"for this task": this exact request, in this folder, for this task only.      │"
+"│                                                                              │"
+"│[a] Allow once  [t] Allow this command for this task  [d] Deny                │"
+"│[c] Cancel task                                                               │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+" ▎  Describe a task…                                                            "
+" ▎ Build · fake                    repo: /home/me/code/app · host, no isolation "
+"────────────────────────────────────────────────────────────────────────────────"
+" ←/→ or a letter picks · ↵ confirm · esc stays                                  "

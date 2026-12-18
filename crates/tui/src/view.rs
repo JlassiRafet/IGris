@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table};
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{Focus, Hint, Model, Task, agent};
+use crate::app::{Focus, Hint, Model, QuitButton, Task, agent};
 use crate::cards::{self, Shown};
 use crate::log::{Log, Who};
 use crate::wordmark;
@@ -68,12 +68,11 @@ pub fn view(m: &Model, f: &mut Frame) {
     if let Some(c) = card {
         draw_card(f, card_area, c);
     }
-    if let Some(n) = &m.notice {
-        f.render_widget(
-            Line::styled(format!(" {n}"), Style::new().fg(ATTENTION)),
-            notice,
-        );
-    }
+    let shown: Vec<Line> = notice_rows(m, area.width)
+        .into_iter()
+        .map(|r| Line::styled(format!(" {r}"), Style::new().fg(ATTENTION)))
+        .collect();
+    f.render_widget(Paragraph::new(shown), notice);
     let [bar, text] = Layout::horizontal([Constraint::Length(3), Constraint::Fill(1)]).areas(input);
     f.render_widget(
         Paragraph::new(vec![Line::from(" ▎"); usize::from(input.height)]),
@@ -84,6 +83,7 @@ pub fn view(m: &Model, f: &mut Frame) {
     f.render_widget(Line::from(rule.as_str()), rule2);
     let has_cards = !cards::visible(m).is_empty();
     let hint = match m.hint {
+        _ if m.quit.is_some() => " ←/→ or a letter picks · ↵ confirm · esc stays",
         _ if m.overlay.is_some() => " ↑/↓ pgup/pgdn scroll · home/end · esc close",
         _ if matches!(m.focus, Focus::Card(_)) => {
             " ←/→ or a letter picks · ↵ confirm · ↑/↓ other cards · esc back to the input"
@@ -126,6 +126,69 @@ pub fn view(m: &Model, f: &mut Frame) {
             ));
         f.render_widget(Paragraph::new(shown).block(block), box_area);
     }
+    if let Some(q) = &m.quit {
+        quit_dialog(m, f, area, q.pick);
+    }
+}
+
+/// The quit dialog, centred over the screen.
+fn quit_dialog(m: &Model, f: &mut Frame, area: Rect, pick: Option<QuitButton>) {
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let (running, cards) = (m.running(), cards::open(m));
+    let mut lines: Vec<Line> = vec![];
+    if running > 0 {
+        lines.push(Line::from(format!(
+            "{} running in the core.",
+            plural(running, "task keeps", "tasks keep")
+        )));
+    }
+    if cards > 0 {
+        lines.push(Line::from(if cards == 1 {
+            "1 card waits for you; it stays open.".to_owned()
+        } else {
+            format!("{cards} cards wait for you; they stay open.")
+        }));
+    }
+    if running == 0 {
+        lines.push(Line::from(
+            "Nothing is running. Stopping the core keeps your tasks and cards for next time.",
+        ));
+    }
+    lines.push(Line::from(""));
+    let mut row: Vec<Span> = vec![];
+    for b in m.quit_buttons() {
+        let style = if pick == Some(b) {
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+        };
+        row.push(Span::styled(format!("[{}] {}", b.key(), b.label()), style));
+        row.push(Span::raw("  "));
+    }
+    lines.push(Line::from(row));
+    let width = area.width.saturating_sub(4).min(72);
+    let inner = usize::from(width.saturating_sub(2)).max(1);
+    let rows: u16 = lines
+        .iter()
+        .map(|l| l.width().div_ceil(inner).max(1) as u16)
+        .sum();
+    let [mid] = Layout::vertical([Constraint::Length(rows + 2)])
+        .flex(Flex::Center)
+        .areas(area);
+    let [mid] = Layout::horizontal([Constraint::Length(width)])
+        .flex(Flex::Center)
+        .areas(mid);
+    f.render_widget(Clear, mid);
+    let block = Block::bordered()
+        .border_type(BorderType::Thick)
+        .title(" Quit IGris? ");
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .block(block),
+        mid,
+    );
 }
 
 /// The screen's rows, top to bottom; the card's height comes from its box.
@@ -136,7 +199,7 @@ fn rows(m: &Model, area: Rect, card: Option<&CardBox>) -> [Rect; 9] {
         Constraint::Length(1),
         Constraint::Fill(1),
         Constraint::Length(card.map_or(0, |c| c.height)),
-        Constraint::Length(u16::from(m.notice.is_some())),
+        Constraint::Length(notice_rows(m, area.width).len() as u16),
         Constraint::Length(input_rows),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -144,6 +207,23 @@ fn rows(m: &Model, area: Rect, card: Option<&CardBox>) -> [Rect; 9] {
     ])
     .areas(area)
 }
+
+/// The notice's rows: its lines cut to the width, at most `NOTICE_MAX`.
+fn notice_rows(m: &Model, width: u16) -> Vec<String> {
+    let Some(n) = &m.notice else { return vec![] };
+    let mut rows: Vec<String> = n
+        .lines()
+        .flat_map(|l| wrap(l, usize::from(width.saturating_sub(1)).max(1)))
+        .collect();
+    if rows.len() > NOTICE_MAX {
+        rows.truncate(NOTICE_MAX - 1);
+        rows.push("…".into());
+    }
+    rows
+}
+
+/// shortcut: a longer problem is cut here; when the core logs problems (later), say where.
+const NOTICE_MAX: usize = 6;
 
 /// The card drawn at this screen row, if any: what a click focuses.
 pub fn card_at(m: &Model, row: u16) -> Option<String> {
@@ -798,5 +878,39 @@ mod tests {
         let s = text(&m, 120, 40);
         assert!(s.contains("+line 100"), "{s}");
         insta::assert_snapshot!("diff_view_end_120x40", s);
+    }
+
+    fn ctrl_c(m: &mut Model) {
+        update(
+            m,
+            Msg::Term(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            )),
+        );
+    }
+
+    #[test]
+    fn the_quit_dialog_80x24_and_120x40() {
+        let mut m = three_tasks();
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Card(perm_card("fix-login-redirect-9f3c", 1))),
+        );
+        ctrl_c(&mut m);
+        ctrl_c(&mut m);
+        let s = text(&m, 80, 24);
+        assert!(s.contains("2 tasks keep running in the core."), "{s}");
+        assert!(s.contains("1 card waits for you; it stays open."), "{s}");
+        assert!(!s.contains("Quit and stop the core"), "{s}");
+        insta::assert_snapshot!("quit_dialog_running_80x24", s);
+
+        let mut m = with_cards(vec![land_card("add-csv-export-1a2b", &[], 3)]);
+        ctrl_c(&mut m);
+        ctrl_c(&mut m);
+        pressed(&mut m, &[KeyCode::Char('x')]);
+        let s = text(&m, 120, 40);
+        assert!(s.contains("[x] Quit and stop the core"), "{s}");
+        assert!(s.contains("esc stays"), "{s}");
+        insta::assert_snapshot!("quit_dialog_nothing_running_120x40", s);
     }
 }

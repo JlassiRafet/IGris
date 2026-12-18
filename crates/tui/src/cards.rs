@@ -93,7 +93,15 @@ impl Button {
 
 /// The cards of the tab shown: every task's on Home, one task's in its tab. Oldest first.
 pub fn visible(m: &Model) -> Vec<Shown<'_>> {
-    let here = |task: &str| m.active.as_deref().is_none_or(|a| a == task);
+    shown(m, |task| m.active.as_deref().is_none_or(|a| a == task))
+}
+
+/// Every task's cards, whatever tab is shown.
+pub fn open(m: &Model) -> usize {
+    shown(m, |_| true).len()
+}
+
+fn shown<'a>(m: &'a Model, here: impl Fn(&str) -> bool) -> Vec<Shown<'a>> {
     let mut v: Vec<Shown> = m
         .cards
         .iter()
@@ -180,9 +188,31 @@ pub fn act(m: &mut Model, s: Owned, b: Button) -> Option<Cmd> {
             anyway: false,
         })),
         (Button::Drop, _) => Some(Cmd::Send(ClientMsg::Drop { task })),
-        (Button::ViewDiff, CardKind::Land { view, .. }) => {
+        (
+            Button::ViewDiff,
+            CardKind::Land {
+                commit,
+                task_branch,
+                task_commit,
+                target_branch,
+                target_commit,
+                view,
+                ..
+            },
+        ) => {
             let (t, mg) = (clean(&view.target.short), clean(&view.merge.short));
-            m.overlay = Some(diff_overlay(format!("git diff {t} {mg}"), &view.diff));
+            let mut o = diff_overlay(format!("the commits, then git diff {t} {mg}"), &view.diff);
+            let mut lines = details(
+                view,
+                [commit, task_commit, target_commit],
+                task_branch,
+                target_branch,
+            );
+            lines.push(String::new());
+            lines.push(format!("git diff {t} {mg}"));
+            lines.append(&mut o.lines);
+            o.lines = lines;
+            m.overlay = Some(o);
             None
         }
         (Button::ViewDiff, CardKind::Automation { diff, .. }) => {
@@ -199,6 +229,51 @@ pub fn act(m: &mut Model, s: Owned, b: Button) -> Option<Cmd> {
         }
         _ => None,
     }
+}
+
+/// The three commits as git recorded them (D117): only here, never on the card itself.
+fn details(
+    view: &igris_contracts::LandView,
+    ids: [&String; 3],
+    branch: &str,
+    target: &str,
+) -> Vec<String> {
+    let mut v = vec![
+        "Author and committer are what git recorded; they don't prove who did the work.".into(),
+    ];
+    let labels = [
+        "Proposed merge, not landed yet".to_owned(),
+        format!("Task commit, branch {}", clean(branch)),
+        format!("Target commit, branch {} (current)", clean(target)),
+    ];
+    for ((label, id), c) in labels
+        .iter()
+        .zip(ids)
+        .zip([&view.merge, &view.task, &view.target])
+    {
+        let parents = if c.parents.is_empty() {
+            "(none)".to_owned()
+        } else {
+            clean(&c.parents.join(" "))
+        };
+        v.push(String::new());
+        v.push(label.clone());
+        v.push(format!("  commit     {}", clean(id)));
+        v.push(format!("  parents    {parents}"));
+        v.push(format!(
+            "  author     {}, {}",
+            clean(&c.author),
+            clean(&c.author_date)
+        ));
+        v.push(format!(
+            "  committer  {}, {}",
+            clean(&c.committer),
+            clean(&c.committer_date)
+        ));
+        v.push("  message".into());
+        v.extend(c.message.lines().map(|l| format!("    {}", clean(l))));
+    }
+    v
 }
 
 fn verb(k: ToolKind) -> &'static str {
@@ -330,5 +405,104 @@ pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
             )
         }
         _ => (format!(" {task} "), vec![]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    use super::*;
+    use crate::app::tests::{land_card, perm_card, with_cards};
+    use crate::app::{Msg, update};
+
+    fn controls(s: &str) -> bool {
+        s.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    }
+
+    #[test]
+    fn repo_and_agent_text_on_cards_is_cleaned_and_subjects_are_capped() {
+        let mut land = land_card("t-1", &["automation changed: a\x1b[2J"], 3);
+        if let CardKind::Land {
+            view,
+            target_branch,
+            ..
+        } = &mut land.kind
+        {
+            view.target.subject = format!("\x1b[2Jmain \u{202e}evil {}", "x".repeat(200));
+            *target_branch = "ma\x07in".into();
+        }
+        let mut perm = perm_card("t-2", 1);
+        if let CardKind::Permission(r) = &mut perm.kind {
+            r.network_hosts = vec!["evil\x1b[2J.example".into()];
+        }
+        let m = with_cards(vec![land, perm]);
+        let shown = visible(&m);
+        let (_, land_lines) = content(&m, &shown[0]);
+        let (_, perm_lines) = content(&m, &shown[1]);
+        for l in land_lines.iter().chain(&perm_lines) {
+            assert!(!controls(l), "{l:?}");
+        }
+        let target = land_lines
+            .iter()
+            .find_map(|l| l.strip_prefix("Target commit, branch ma\\u{7}in (current): ta49000 "))
+            .unwrap_or_else(|| panic!("{land_lines:?}"));
+        assert!(
+            target.starts_with("\\u{1b}[2Jmain \\u{202e}evil xxx"),
+            "{target}"
+        );
+        assert!(
+            target.ends_with('…') && target.chars().count() <= SUBJECT_MAX,
+            "{target}"
+        );
+        assert!(
+            perm_lines
+                .iter()
+                .any(|l| l.contains("network: evil\\u{1b}[2J.example")),
+            "{perm_lines:?}"
+        );
+    }
+
+    #[test]
+    fn view_diff_shows_the_commits_as_git_recorded_them_then_the_diff() {
+        let mut land = land_card("t-1", &[], 2);
+        if let CardKind::Land { view, .. } = &mut land.kind {
+            view.task.author = "Test <test@example.invalid>".into();
+            view.task.author_date = "2026-12-18".into();
+            view.task.parents = vec!["ta4900000000000000000000000000000000000".into()];
+            view.task.message = "add csv export\n\nwith a \x1b[31mbody".into();
+        }
+        let mut m = with_cards(vec![land]);
+        let key = |m: &mut crate::app::Model, c: KeyCode, mods: KeyModifiers| {
+            update(m, Msg::Term(Event::Key(KeyEvent::new(c, mods))))
+        };
+        key(&mut m, KeyCode::Char('n'), KeyModifiers::CONTROL);
+        key(&mut m, KeyCode::Char('v'), KeyModifiers::NONE);
+        key(&mut m, KeyCode::Enter, KeyModifiers::NONE);
+        let o = m.overlay.as_ref().expect("the diff view");
+        let all = o.lines.join("\n");
+        assert!(
+            all.starts_with("Author and committer are what git recorded"),
+            "{all}"
+        );
+        assert!(
+            all.contains("  commit     7a5c0000000000000000000000000000000000\n"),
+            "{all}"
+        );
+        assert!(
+            all.contains("  parents    ta4900000000000000000000000000000000000\n"),
+            "{all}"
+        );
+        assert!(
+            all.contains("  author     Test <test@example.invalid>, 2026-12-18\n"),
+            "{all}"
+        );
+        assert!(all.contains("    with a \\u{1b}[31mbody\n"), "{all}");
+        assert!(
+            all.ends_with("git diff ta49000 m3rge00\n+line 1\n+line 2"),
+            "{all}"
+        );
     }
 }

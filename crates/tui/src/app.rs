@@ -64,6 +64,37 @@ pub enum Focus {
     Card(String),
 }
 
+/// The quit dialog's buttons. "Quit and stop the core" is offered only with nothing running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitButton {
+    Quit,
+    Stay,
+    StopCore,
+}
+
+impl QuitButton {
+    pub fn label(self) -> &'static str {
+        match self {
+            QuitButton::Quit => "Quit",
+            QuitButton::Stay => "Stay",
+            QuitButton::StopCore => "Quit and stop the core",
+        }
+    }
+
+    pub fn key(self) -> char {
+        match self {
+            QuitButton::Quit => 'q',
+            QuitButton::Stay => 's',
+            QuitButton::StopCore => 'x',
+        }
+    }
+}
+
+/// Asked on Ctrl+C twice while tasks run or cards are open; nothing is preselected.
+pub struct QuitDialog {
+    pub pick: Option<QuitButton>,
+}
+
 /// A scrolling text box over the screen (View diff); Esc closes it.
 pub struct Overlay {
     pub title: String,
@@ -102,6 +133,11 @@ pub struct Model {
     /// The button picked on the focused card; nothing until the user picks.
     pub pick: Option<Button>,
     pub overlay: Option<Overlay>,
+    pub quit: Option<QuitDialog>,
+    /// "Quit and stop the core" was sent; the TUI quits when the core hangs up.
+    pub stopping: bool,
+    /// False once the connection to the core has broken.
+    pub linked: bool,
     /// The terminal's size, for paging the log.
     pub size: (u16, u16),
     pub now: Instant,
@@ -143,6 +179,9 @@ impl Model {
             focus: Focus::Input,
             pick: None,
             overlay: None,
+            quit: None,
+            stopping: false,
+            linked: true,
             size: (80, 24),
             now,
         }
@@ -156,18 +195,39 @@ impl Model {
         }
     }
 
-    /// Rows of log a page key moves: the screen less its chrome.
     /// Lines the diff view shows: the screen less the hint line and the view's border.
     pub fn overlay_rows(&self) -> usize {
         usize::from(self.size.1.saturating_sub(3)).max(1)
     }
 
+    /// Rows of log a page key moves: the screen less its chrome.
     fn page(&self) -> usize {
         usize::from(self.size.1.saturating_sub(10)).max(1)
     }
 
     pub fn needs_you(&self) -> usize {
         self.tasks.iter().filter(|t| t.s.needs_you).count()
+    }
+
+    /// Tasks the core is still working on, waiting to start, or waiting on a card.
+    pub fn running(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.s.state,
+                    TaskState::Queued | TaskState::Running | TaskState::NeedsYou
+                )
+            })
+            .count()
+    }
+
+    pub fn quit_buttons(&self) -> Vec<QuitButton> {
+        let mut b = vec![QuitButton::Quit, QuitButton::Stay];
+        if self.running() == 0 {
+            b.push(QuitButton::StopCore);
+        }
+        b
     }
 }
 
@@ -244,20 +304,34 @@ pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
                 }
             }
             CoreMsg::Error { problem, .. } => {
-                m.notice = Some(clean(&format!("{} {}", problem.what, problem.fix)));
+                m.notice = Some(lines(&format!("{}\n{}", problem.what, problem.fix)));
             }
             // Cards and the log arrive in their own screens; letters keep going to the input.
             _ => {}
         },
+        // "Quit and stop the core": the core hanging up is the answer.
+        Msg::CoreGone(_) if m.stopping => return Some(Cmd::Exit(Exit::Quit)),
         // The link ends quietly when the TUI itself is closing.
         Msg::CoreGone(why) if why.is_empty() => {}
         Msg::CoreGone(why) => {
+            m.linked = false;
             m.notice = Some(clean(&format!(
                 "The connection to the IGris core broke ({why}). Quit and run `igris` again."
             )));
         }
     }
     None
+}
+
+/// Text for the notice: each line cleaned on its own (a git refusal lists files one per line),
+/// tabs as spaces, blank lines dropped.
+fn lines(text: &str) -> String {
+    text.replace('\t', "    ")
+        .lines()
+        .map(|l| clean(l.trim_end()))
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn task(m: &mut Model, s: TaskSummary) {
@@ -283,6 +357,9 @@ fn task(m: &mut Model, s: TaskSummary) {
 fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let alt = k.modifiers.contains(KeyModifiers::ALT);
+    if m.quit.is_some() {
+        return quit_key(m, k);
+    }
     if m.overlay.is_some() {
         overlay_key(m, k);
         return None;
@@ -306,7 +383,10 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
             if !m.input.is_empty() {
                 m.input = new_input(m.placeholder());
             } else if prev == Some(Hint::QuitAgain) {
-                return Some(Cmd::Exit(Exit::Quit));
+                if m.running() == 0 && cards::open(m) == 0 {
+                    return Some(Cmd::Exit(Exit::Quit));
+                }
+                m.quit = Some(QuitDialog { pick: None });
             } else {
                 m.hint = Some(Hint::QuitAgain);
             }
@@ -371,6 +451,51 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
         }
     }
     None
+}
+
+/// Keys in the quit dialog: arrows or a letter pick, Enter confirms, Esc stays.
+fn quit_key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
+    let buttons = m.quit_buttons();
+    let pick = m.quit.as_ref().and_then(|q| q.pick);
+    let pos = pick.and_then(|p| buttons.iter().position(|b| *b == p));
+    let n = buttons.len();
+    let chosen = match k.code {
+        KeyCode::Esc => Some(QuitButton::Stay),
+        KeyCode::Right | KeyCode::Left => {
+            let i = match (pos, k.code) {
+                (None, KeyCode::Right) => 0,
+                (None, _) => n - 1,
+                (Some(i), KeyCode::Right) => (i + 1) % n,
+                (Some(i), _) => (i + n - 1) % n,
+            };
+            m.quit = Some(QuitDialog {
+                pick: Some(buttons[i]),
+            });
+            None
+        }
+        KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL) => {
+            if let Some(b) = buttons.iter().find(|b| b.key() == c) {
+                m.quit = Some(QuitDialog { pick: Some(*b) });
+            }
+            None
+        }
+        // A pick made while nothing ran may have gone: only what is offered now counts.
+        KeyCode::Enter => pick.filter(|p| buttons.contains(p)),
+        _ => None,
+    };
+    match chosen? {
+        QuitButton::Stay => {
+            m.quit = None;
+            None
+        }
+        QuitButton::Quit => Some(Cmd::Exit(Exit::Quit)),
+        QuitButton::StopCore if !m.linked => Some(Cmd::Exit(Exit::Quit)),
+        QuitButton::StopCore => {
+            m.quit = None;
+            m.stopping = true;
+            Some(Cmd::Send(ClientMsg::Shutdown { keep_tasks: false }))
+        }
+    }
 }
 
 fn overlay_key(m: &mut Model, k: KeyEvent) {
@@ -1121,9 +1246,11 @@ pub mod tests {
         let page = m.overlay_rows();
         key(&mut m, KeyCode::End);
         let o = m.overlay.as_ref().unwrap();
-        assert_eq!(o.top + page, 100, "End shows the last line at the bottom");
+        let len = o.lines.len();
+        assert_eq!(o.lines.last().unwrap(), "+line 100");
+        assert_eq!(o.top + page, len, "End shows the last line at the bottom");
         key(&mut m, KeyCode::Down);
-        assert_eq!(m.overlay.as_ref().unwrap().top + page, 100);
+        assert_eq!(m.overlay.as_ref().unwrap().top + page, len);
         key(&mut m, KeyCode::Home);
         assert_eq!(m.overlay.as_ref().unwrap().top, 0);
         // Keys in the view never reach the card below it.
@@ -1155,5 +1282,110 @@ pub mod tests {
         assert_eq!(m.focus, Focus::Card("t-1:9".into()));
         assert_eq!(m.pick, None);
         assert_eq!(key(&mut m, KeyCode::Enter), None, "nothing is preselected");
+    }
+
+    fn ctrl_c_twice(m: &mut Model) -> Option<Cmd> {
+        assert_eq!(ctrl(m, 'c'), None);
+        ctrl(m, 'c')
+    }
+
+    #[test]
+    fn with_a_task_running_ctrl_c_twice_asks_and_only_quit_or_stay_are_offered() {
+        let mut m = model();
+        update(
+            &mut m,
+            Msg::Tasks(vec![summary("t-1", TaskState::Running, None, 0)]),
+        );
+        assert_eq!(ctrl_c_twice(&mut m), None, "a dialog, not an exit");
+        assert!(m.quit.is_some());
+        assert_eq!(m.quit_buttons(), [QuitButton::Quit, QuitButton::Stay]);
+        // Nothing is preselected, and a third Ctrl+C doesn't quit.
+        assert_eq!(key(&mut m, KeyCode::Enter), None);
+        assert_eq!(ctrl(&mut m, 'c'), None);
+        assert_eq!(key(&mut m, KeyCode::Char('x')), None);
+        assert_eq!(m.quit.as_ref().unwrap().pick, None, "no stop while running");
+        key(&mut m, KeyCode::Char('s'));
+        assert_eq!(key(&mut m, KeyCode::Enter), None);
+        assert!(m.quit.is_none(), "Stay closes the dialog");
+        ctrl_c_twice(&mut m);
+        assert_eq!(key(&mut m, KeyCode::Esc), None);
+        assert!(m.quit.is_none(), "Esc stays");
+        ctrl_c_twice(&mut m);
+        key(&mut m, KeyCode::Right);
+        assert_eq!(m.quit.as_ref().unwrap().pick, Some(QuitButton::Quit));
+        assert_eq!(key(&mut m, KeyCode::Enter), Some(Cmd::Exit(Exit::Quit)));
+    }
+
+    #[test]
+    fn with_only_cards_open_the_core_can_be_stopped_and_igris_quits_when_it_hangs_up() {
+        let mut m = with_cards(vec![land_card("t-1", &[], 3)]);
+        update(
+            &mut m,
+            Msg::Tasks(vec![summary("t-1", TaskState::Ready, None, 0)]),
+        );
+        assert_eq!(ctrl_c_twice(&mut m), None);
+        key(&mut m, KeyCode::Char('x'));
+        assert_eq!(
+            key(&mut m, KeyCode::Enter),
+            Some(Cmd::Send(ClientMsg::Shutdown { keep_tasks: false }))
+        );
+        assert!(m.stopping && m.quit.is_none());
+        assert_eq!(
+            update(
+                &mut m,
+                Msg::CoreGone("the core closed the connection".into())
+            ),
+            Some(Cmd::Exit(Exit::Quit))
+        );
+    }
+
+    #[test]
+    fn stopping_a_core_already_gone_just_quits() {
+        let mut m = with_cards(vec![land_card("t-1", &[], 3)]);
+        update(&mut m, Msg::CoreGone("reset".into()));
+        ctrl_c_twice(&mut m);
+        key(&mut m, KeyCode::Char('x'));
+        assert_eq!(key(&mut m, KeyCode::Enter), Some(Cmd::Exit(Exit::Quit)));
+    }
+
+    #[test]
+    fn a_stop_picked_before_a_task_started_is_not_taken() {
+        let mut m = with_cards(vec![land_card("t-1", &[], 3)]);
+        ctrl_c_twice(&mut m);
+        key(&mut m, KeyCode::Char('x'));
+        update(
+            &mut m,
+            Msg::Tasks(vec![summary("t-2", TaskState::Queued, None, 0)]),
+        );
+        assert_eq!(key(&mut m, KeyCode::Enter), None);
+        assert!(!m.stopping);
+    }
+
+    #[test]
+    fn a_refusal_from_git_shows_line_by_line_cleaned() {
+        let mut m = model();
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Error {
+                id: Some(5),
+                code: "merge_refused".into(),
+                problem: Problem {
+                    what: "git refused to land task t-1:\nerror: untracked files would be overwritten:\n\tout.txt\n".into(),
+                    why: "w".into(),
+                    fix: "Move or remove those files, then land again.".into(),
+                },
+            }),
+        );
+        let n = m.notice.clone().unwrap();
+        assert!(!n.contains("\\u{a}") && !n.contains("\\u{9}"), "{n}");
+        assert_eq!(
+            n.lines().collect::<Vec<_>>(),
+            [
+                "git refused to land task t-1:",
+                "error: untracked files would be overwritten:",
+                "    out.txt",
+                "Move or remove those files, then land again.",
+            ]
+        );
     }
 }

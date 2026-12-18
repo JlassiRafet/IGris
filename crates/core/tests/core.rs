@@ -271,6 +271,14 @@ async fn two_tasks_reach_ready_while_a_third_waits_queued() {
         }
     }
     assert_eq!(running_at_once, 2);
+    assert_eq!(
+        c.try_call(ClientMsg::Export {
+            task: "no-such-task".into()
+        })
+        .await
+        .unwrap_err(),
+        "no_task"
+    );
     for id in &ids {
         let rec = match &c.call(ClientMsg::Export { task: id.clone() }).await[0] {
             CoreMsg::Export { record, .. } => record.clone(),

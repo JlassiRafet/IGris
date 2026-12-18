@@ -34,52 +34,53 @@ To install by hand instead, download your platform's archive and `sha256.sum` fr
 To uninstall, delete the `igris` binary. IGris keeps its database and logs in `$XDG_DATA_HOME/igris` (`~/.local/share/igris` by default); delete that folder too to remove them.
 
 ## Quick start
-IGris works on a git repository. A task runs the built-in fake agent, which spends no tokens:
+IGris works on a git repository. Open it there:
 
 ```console
 $ cd path/to/your/repo
-$ igris run "write a hello file"
-Task write-a-hello-file-f467 started.
-[1/3] Waiting for a free agent slot… done (0.0 s)
-[2/3] Making the worktree… done (0.0 s)
-[3/3] Agent working… done (0.0 s)
-Ready: branch igris/write-a-hello-file-f467 at 5c5749a.
-Land card for task write-a-hello-file-f467:
-  Proposed merge, not landed yet
-    f7bd65a  Merge igris/write-a-hello-file-f467 into main
-  Task commit, branch igris/write-a-hello-file-f467
-    5c5749a  igris: write a hello file
-  Target commit, branch main (current)
-    498354a  Initial commit
-  Changes: 1 file changed, 1 insertion(+), 0 deletions(-)
-  See exactly what lands in main: git diff 498354a f7bd65a
-  land = move main to the proposed merge · keep = decide later · drop = drop the task
-  details = authors, committers, dates, parents and full messages
-Type land, keep, drop, details, then Enter: land
-Landed: main is now at f7bd65a.
-✓ worked
+$ igris
 ```
+
+`igris` opens a full-screen terminal interface and starts IGris's background core if it isn't running. Type what the agent should do in the input line and press Enter. The task runs the built-in fake agent, which spends no tokens. Home lists every task with its state; each task also gets a tab with its live log (Ctrl+←/→ or Alt+1…9 switch tabs).
 
 The agent works in its own git worktree under `.igris/worktrees/` (which IGris adds to `.git/info/exclude`), and IGris commits its change to a new branch. Your checkout is left as it was until you land.
 
-**Landing** needs IGris 0.2.0 or later. When the task is ready, IGris prepares the merge of the task's branch into the branch you have checked out, without touching your checkout, and shows a land card for it. The card names each commit by git's short id and its subject: the proposed merge (git has the commit, but no branch points to it until you land), the task's commit, and the current commit of the branch it lands into. It also gives the size of the change and a `git diff` between the target commit and the proposed merge, which shows exactly what lands. The short ids are only for reading: IGris binds the card to the full ids, and lands exactly the merge the card showed. Then type:
+**Cards.** When IGris needs your answer, a card appears above the input. Nothing is ever answered for you:
 
-- `land` to move your branch to that merge commit. If either branch has moved since the card was shown, nothing lands and a new card is shown;
-- `keep` to decide later: the task and its branch stay as they are;
-- `drop` to drop the task: nothing lands, and its branch stays;
-- `details` to see the full ids, parents, full messages, and the author and committer each commit records. git records these as given, so they don't prove who did the work.
+1. press Ctrl+N, or click the card, to give it focus (↑/↓ move between cards);
+2. pick a button with ←/→ or its letter. A letter only picks, and nothing is picked at first;
+3. press Enter to confirm. Esc returns to the input and leaves the card open.
 
-An empty line or any other word asks again: there is no default, and closed input never answers. IGris lands only onto a branch (not a detached `HEAD`) that contains the commit the task started from, and only when git can fast-forward to the merge without touching your uncommitted changes. Changes to files that run code, such as CI workflows, package scripts, git hooks or agent settings, can't land yet; the card lists them.
+**Permissions.** When the agent asks before acting, the card shows the request whole: the command or paths, the folder and any network hosts. Its buttons:
 
-**Permissions.** When the agent asks before acting, `igris run` shows the request whole, with the command, paths, folder and network hosts, and asks the same way: `once` allows it this time, `task` allows this exact request for the rest of the task, `deny` refuses it, `cancel` refuses it and stops the task.
+- **Allow once** allows it this time;
+- **Allow this command for this task** allows this exact request for the rest of the task;
+- **Deny** refuses it;
+- **Cancel task** refuses it and stops the task.
 
-Then:
+**Landing.** When the task is ready, IGris prepares the merge of the task's branch into the branch you have checked out, without touching your checkout, and shows a land card for it. The card names each commit by git's short id and its subject:
 
-- `git log -p igris/<task>` shows the task's commit;
-- `igris export <task>` prints the task's full record as JSON;
-- `igris help` lists the commands.
+- the proposed merge (git has the commit, but no branch points to it until you land);
+- the task's commit;
+- the current commit of the branch it lands into.
 
-`igris run` starts a background core that keeps the task records and keeps running after the command returns. There is no command to stop it yet; `pkill -f "igris core"` does.
+It also gives the size of the change. The short ids are only for reading: IGris binds the card to the full ids, and lands exactly the merge the card showed. Its buttons:
+
+- **Land** moves your branch to that merge commit. If either branch has moved since the card was shown, nothing lands and a new card is shown;
+- **Drop** drops the task: nothing lands, and its branch stays;
+- **View diff** shows what git recorded for each commit (full ids, parents, author, committer, dates and full messages; git records these as given, so they don't prove who did the work), then `git diff` from the target commit to the proposed merge, which is exactly what lands. Esc closes it.
+
+To decide later, leave the card open. IGris lands only onto a branch (not a detached `HEAD`) that contains the commit the task started from, and only when git can fast-forward to the merge without touching your uncommitted changes. A task that changed nothing shows "nothing to land" with Drop.
+
+**Automation changes.** If the task adds, changes, renames or deletes a file that runs code (CI workflows, package scripts, git hooks, agent settings), or changes a file's mode, the land card offers **Review automation changes** instead of Land. Review shows those changes and asks you to approve them, for that exact commit. Approving lands nothing; Land then appears on the land card. If the task's branch moves, the approval no longer counts.
+
+**Quitting.** Ctrl+C twice on an empty input quits. If tasks are running or cards are open, IGris asks first:
+
+- **Quit** leaves them running in the core;
+- **Stay** keeps the screen open;
+- **Quit and stop the core** is offered when nothing is running. It stops the core; ready tasks and their cards are kept for next time.
+
+The core otherwise keeps running after you quit, and `igris` reconnects to it. `git log -p igris/<task>` shows a task's commit, and `igris help` lists the commands.
 
 ## Contributing
 Contributions aren't open yet. [AGENTS.md](AGENTS.md) describes how the project is built and the rules for anyone (human or agent) working on it.

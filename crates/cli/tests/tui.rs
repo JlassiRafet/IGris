@@ -234,6 +234,70 @@ fn without_a_terminal_bare_igris_says_so_and_other_commands_work() {
     assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: igris"));
 }
 
+/// The TUI replaced `igris run` and `igris export`; clap now refuses both.
+#[test]
+fn run_and_export_are_gone() {
+    let env = common::env("");
+    for args in [&["run", "x"][..], &["export", "t-1"]] {
+        let out = env.igris().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(&format!("unrecognized subcommand '{}'", args[0])),
+            "{err}"
+        );
+    }
+    assert!(!env.socket().exists(), "the core started for nothing");
+}
+
+/// Ctrl+C twice while a task runs asks first; Quit leaves the task running in the core.
+#[test]
+fn quitting_with_a_task_running_leaves_it_running_in_the_core() {
+    let rec =
+        "{\"event\": {\"type\": \"text\", \"delta\": \"working\\n\"}}\n{\"sleep_ms\": 30000}\n";
+    let mut p = Pty::start(rec, &[], (40, 120), false);
+    p.wait_for("ctrl+c twice to quit");
+    p.keys(b"keep going\r");
+    p.wait_for("working");
+    p.keys(b"\x03\x03");
+    p.wait_for("1 task keeps running in the core.");
+    assert!(
+        !p.screen().contains("Quit and stop the core"),
+        "{}",
+        p.screen()
+    );
+    p.keys(b"q\r");
+    assert_eq!(p.exit_code(), 0);
+    p.assert_restored();
+    let tasks = p.env.tasks();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(tasks[0].1, "running", "{tasks:?}");
+}
+
+/// With nothing running, "Quit and stop the core" stops it.
+#[test]
+fn quit_and_stop_the_core_stops_it() {
+    let rec = r#"{"write": {"path": "out.txt", "content": "done\n"}}
+"#;
+    let mut p = Pty::start(rec, &[], (40, 120), false);
+    p.wait_for("ctrl+c twice to quit");
+    p.keys(b"edit\r");
+    p.wait_for("ready to land");
+    p.keys(b"\x03\x03");
+    p.wait_for("[x] Quit and stop the core");
+    p.keys(b"x\r");
+    assert_eq!(p.exit_code(), 0);
+    p.assert_restored();
+    let t = Instant::now();
+    while p.core_answers() || p.env.socket().exists() {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "the core is still running"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The log's `line NN` rows on the screen, in order.
 fn log_lines(screen: &str) -> Vec<u32> {
     screen

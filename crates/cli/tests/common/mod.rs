@@ -7,7 +7,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub struct Env {
@@ -68,40 +68,34 @@ impl Env {
         c
     }
 
-    pub fn run(&self, text: &str) -> Output {
-        self.igris()
-            .args(["run", text, "--repo"])
-            .arg(&self.repo)
-            .output()
-            .unwrap()
-    }
-
-    /// `igris run` with `input` on stdin, then stdin closed.
-    pub fn run_with(&self, text: &str, input: &str) -> Output {
-        let mut child = self
-            .igris()
-            .args(["run", text, "--repo"])
-            .arg(&self.repo)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
-    }
-
-    /// The task's state, from `igris export`.
-    pub fn state(&self, stdout: &str) -> String {
-        let id = task_id(stdout);
-        let out = self.igris().args(["export", &id]).output().unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        v["state"].as_str().unwrap().to_owned()
+    /// Every task's `(id, state)`, from the core's task list.
+    pub fn tasks(&self) -> Vec<(String, String)> {
+        let mut s = UnixStream::connect(self.socket()).expect("the core is running");
+        let proto = igris_contracts::PROTO;
+        s.write_all(
+            format!(
+                "{{\"id\":1,\"type\":\"hello\",\"proto\":{proto},\"client\":\"test\"}}\n\
+                 {{\"id\":2,\"type\":\"list_tasks\"}}\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut tasks = vec![];
+        for line in BufReader::new(s).lines() {
+            let line = line.unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            match v["type"].as_str() {
+                Some("task") => tasks.push((
+                    v["id"].as_str().unwrap().to_owned(),
+                    v["state"].as_str().unwrap().to_owned(),
+                )),
+                Some("ok") if v["id"] == 2 => break,
+                Some("error") => panic!("{line}"),
+                _ => {}
+            }
+        }
+        tasks
     }
 
     pub fn socket(&self) -> PathBuf {
@@ -147,28 +141,4 @@ impl Drop for Env {
 
 pub fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
-}
-
-/// The id from the `Task <id> started.` line.
-pub fn task_id(stdout: &str) -> String {
-    stdout
-        .lines()
-        .next()
-        .unwrap()
-        .trim_start_matches("Task ")
-        .trim_end_matches(" started.")
-        .to_owned()
-}
-
-/// `(branch, commit)` from the `Ready: branch <b> at <c>.` line.
-pub fn ready_line(stdout: &str) -> (String, String) {
-    let line = stdout
-        .lines()
-        .find(|l| l.starts_with("Ready: branch "))
-        .unwrap_or_else(|| panic!("no Ready line in:\n{stdout}"));
-    let rest = line
-        .trim_start_matches("Ready: branch ")
-        .trim_end_matches('.');
-    let (b, c) = rest.split_once(" at ").unwrap();
-    (b.to_owned(), c.to_owned())
 }
