@@ -1,14 +1,17 @@
 //! The Elm loop's pure parts: the model, its messages and `update`, which does no I/O and
 //! returns commands for the loop to run. `view` lives in `view.rs`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use igris_contracts::{AgentKind, ClientMsg, CoreMsg, Mode, TaskId, TaskState, TaskSummary};
 use igris_core::text::clean;
 use ratatui::style::Style;
 use ratatui_textarea::TextArea;
+
+use crate::log::Log;
 
 pub enum Msg {
     Term(Event),
@@ -48,6 +51,7 @@ impl From<CoreMsg> for Msg {
 pub enum Hint {
     QuitAgain,
     NoSuspend,
+    StopAgain,
 }
 
 pub struct Task {
@@ -72,6 +76,10 @@ pub struct Model {
     pub tabs: Vec<TaskId>,
     /// The tab shown; `None` is Home.
     pub active: Option<TaskId>,
+    /// Each task's log, from its events.
+    pub logs: HashMap<TaskId, Log>,
+    /// The terminal's size, for paging the log.
+    pub size: (u16, u16),
     pub now: Instant,
 }
 
@@ -81,9 +89,9 @@ pub fn agent() -> AgentKind {
     AgentKind::Fake
 }
 
-pub fn new_input() -> TextArea<'static> {
+pub fn new_input(placeholder: &str) -> TextArea<'static> {
     let mut t = TextArea::default();
-    t.set_placeholder_text("Describe a task…");
+    t.set_placeholder_text(placeholder);
     t.set_cursor_line_style(Style::default());
     t
 }
@@ -99,21 +107,38 @@ impl Model {
             version,
             repo,
             runs_where,
-            input: new_input(),
+            input: new_input(HOME_PLACEHOLDER),
             mode: Mode::Build,
             hint: None,
             notice: None,
             tasks: Vec::new(),
             tabs: Vec::new(),
             active: None,
+            logs: HashMap::new(),
+            size: (80, 24),
             now,
         }
+    }
+
+    fn placeholder(&self) -> &'static str {
+        if self.active.is_some() {
+            "Message this task…"
+        } else {
+            HOME_PLACEHOLDER
+        }
+    }
+
+    /// Rows of log a page key moves: the screen less its chrome.
+    fn page(&self) -> usize {
+        usize::from(self.size.1.saturating_sub(10)).max(1)
     }
 
     pub fn needs_you(&self) -> usize {
         self.tasks.iter().filter(|t| t.s.needs_you).count()
     }
 }
+
+const HOME_PLACEHOLDER: &str = "Describe a task…";
 
 /// Landed and dropped tasks close their tab; they stay in the Home list.
 fn closes_tab(s: TaskState) -> bool {
@@ -144,6 +169,12 @@ pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
             m.input.insert_str(s);
             m.hint = None;
         }
+        Msg::Term(Event::Resize(w, h)) => m.size = (w, h),
+        Msg::Term(Event::Mouse(e)) => match e.kind {
+            MouseEventKind::ScrollUp => scroll(m, -3),
+            MouseEventKind::ScrollDown => scroll(m, 3),
+            _ => {}
+        },
         Msg::Term(_) => {}
         Msg::Tick(now) => m.now = now,
         Msg::Tasks(list) => {
@@ -156,6 +187,9 @@ pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
         }
         Msg::Core(c) => match *c {
             CoreMsg::Task(s) => task(m, s),
+            CoreMsg::Event {
+                task, seq, event, ..
+            } => m.logs.entry(task).or_default().event(seq, &event),
             CoreMsg::Error { problem, .. } => {
                 m.notice = Some(clean(&format!("{} {}", problem.what, problem.fix)));
             }
@@ -184,7 +218,7 @@ fn task(m: &mut Model, s: TaskSummary) {
     if closes_tab(state) {
         m.tabs.retain(|t| *t != id);
         if m.active.as_ref() == Some(&id) {
-            m.active = None;
+            show(m, None);
         }
     } else if !m.tabs.contains(&id) {
         m.tabs.push(id);
@@ -198,7 +232,7 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
     match k.code {
         KeyCode::Char('c') if ctrl => {
             if !m.input.is_empty() {
-                m.input = new_input();
+                m.input = new_input(m.placeholder());
             } else if prev == Some(Hint::QuitAgain) {
                 return Some(Cmd::Exit(Exit::Quit));
             } else {
@@ -210,7 +244,23 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
         KeyCode::Enter if alt || k.modifiers.contains(KeyModifiers::SHIFT) => {
             m.input.insert_newline();
         }
-        KeyCode::Enter => return start(m),
+        KeyCode::Enter => return send(m),
+        // Esc twice from the input stops the task (D33): the protocol has no interrupt yet.
+        KeyCode::Esc => {
+            if let Some(task) = m.active.clone() {
+                if prev == Some(Hint::StopAgain) {
+                    return Some(Cmd::Send(ClientMsg::Stop { task }));
+                }
+                m.hint = Some(Hint::StopAgain);
+            }
+        }
+        KeyCode::PageUp => scroll(m, -(m.page() as isize)),
+        KeyCode::PageDown => scroll(m, m.page() as isize),
+        KeyCode::End if ctrl => {
+            if let Some(l) = m.active.as_ref().and_then(|t| m.logs.get_mut(t)) {
+                l.top = None;
+            }
+        }
         KeyCode::BackTab => {
             m.mode = match m.mode {
                 Mode::Build => Mode::Plan,
@@ -233,14 +283,15 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
             } else {
                 (at + n - 1) % n
             };
-            m.active = to.checked_sub(1).map(|i| m.tabs[i].clone());
+            let to = to.checked_sub(1).map(|i| m.tabs[i].clone());
+            return show(m, to);
         }
         KeyCode::Char(d @ '1'..='9') if alt => {
             let i = d as usize - '1' as usize;
             if i == 0 {
-                m.active = None;
+                return show(m, None);
             } else if let Some(t) = m.tabs.get(i - 1) {
-                m.active = Some(t.clone());
+                return show(m, Some(t.clone()));
             }
         }
         _ => {
@@ -250,14 +301,42 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
     None
 }
 
-/// Enter: the text becomes a task in the folder `igris` was opened in.
-fn start(m: &mut Model) -> Option<Cmd> {
+/// Shows a tab. A task's first showing asks the core for its events since the last one seen.
+fn show(m: &mut Model, tab: Option<TaskId>) -> Option<Cmd> {
+    m.active = tab;
+    m.input.set_placeholder_text(m.placeholder());
+    let task = m.active.clone()?;
+    let log = m.logs.entry(task.clone()).or_default();
+    if log.subscribed {
+        return None;
+    }
+    log.subscribed = true;
+    Some(Cmd::Send(ClientMsg::Subscribe {
+        task: Some(task),
+        since_seq: log.last_seq,
+    }))
+}
+
+fn scroll(m: &mut Model, by: isize) {
+    let page = m.page();
+    if let Some(l) = m.active.as_ref().and_then(|t| m.logs.get_mut(t)) {
+        l.scroll(by, page);
+    }
+}
+
+/// Enter: on Home the text becomes a task in the folder `igris` was opened in; in a task tab
+/// it is a message to that task's agent.
+fn send(m: &mut Model) -> Option<Cmd> {
     let text = m.input.lines().join("\n");
     if text.trim().is_empty() {
         return None;
     }
-    m.input = new_input();
+    m.input = new_input(m.placeholder());
     m.notice = None;
+    if let Some(task) = m.active.clone() {
+        m.logs.entry(task.clone()).or_default().you(&text);
+        return Some(Cmd::Send(ClientMsg::Message { task, text }));
+    }
     Some(Cmd::Send(ClientMsg::StartTask {
         repo: m.repo.clone(),
         text,
@@ -527,5 +606,145 @@ pub mod tests {
         let n = m.notice.unwrap();
         assert!(!n.contains('\x1b'), "{n:?}");
         assert!(n.ends_with("Run `git init`."), "{n}");
+    }
+
+    fn on_task_tab() -> Model {
+        let mut m = model();
+        update(
+            &mut m,
+            Msg::Tasks(vec![summary("fix-login-9f3c", TaskState::Running, None, 0)]),
+        );
+        let cmd = press(&mut m, KeyCode::Char('2'), KeyModifiers::ALT);
+        assert_eq!(
+            cmd,
+            Some(Cmd::Send(ClientMsg::Subscribe {
+                task: Some("fix-login-9f3c".into()),
+                since_seq: 0,
+            })),
+            "the first showing asks for the task's events"
+        );
+        m
+    }
+
+    fn esc(m: &mut Model) -> Option<Cmd> {
+        press(m, KeyCode::Esc, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn esc_once_does_nothing_and_twice_from_the_input_sends_one_stop() {
+        let mut m = on_task_tab();
+        assert_eq!(esc(&mut m), None);
+        assert_eq!(m.hint, Some(Hint::StopAgain));
+        assert_eq!(
+            esc(&mut m),
+            Some(Cmd::Send(ClientMsg::Stop {
+                task: "fix-login-9f3c".into()
+            }))
+        );
+        assert_eq!(esc(&mut m), None, "a third Esc starts over");
+        typed(&mut m, "x");
+        assert_eq!(esc(&mut m), None, "a key between the two cancels the stop");
+        let mut home = model();
+        assert_eq!(esc(&mut home), None);
+        assert_eq!(esc(&mut home), None, "Home has no task to stop");
+    }
+
+    #[test]
+    fn enter_in_a_task_tab_sends_a_message_and_logs_it() {
+        let mut m = on_task_tab();
+        typed(&mut m, "also fix the test");
+        assert_eq!(
+            press(&mut m, KeyCode::Enter, KeyModifiers::NONE),
+            Some(Cmd::Send(ClientMsg::Message {
+                task: "fix-login-9f3c".into(),
+                text: "also fix the test".into(),
+            }))
+        );
+        let log = &m.logs["fix-login-9f3c"];
+        assert_eq!(log.entries.last().unwrap().text, "also fix the test");
+    }
+
+    #[test]
+    fn a_tab_subscribes_once_from_the_last_event_seen() {
+        let mut m = on_task_tab();
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Event {
+                task: "fix-login-9f3c".into(),
+                seq: 7,
+                at: "t".into(),
+                event: igris_contracts::TaskEvent::Note("hi".into()),
+            }),
+        );
+        press(&mut m, KeyCode::Char('1'), KeyModifiers::ALT);
+        assert_eq!(press(&mut m, KeyCode::Char('2'), KeyModifiers::ALT), None);
+        let mut fresh = model();
+        update(
+            &mut fresh,
+            Msg::from(CoreMsg::Event {
+                task: "b-1".into(),
+                seq: 4,
+                at: "t".into(),
+                event: igris_contracts::TaskEvent::Note("hi".into()),
+            }),
+        );
+        update(
+            &mut fresh,
+            Msg::from(CoreMsg::Task(summary("b-1", TaskState::Running, None, 0))),
+        );
+        assert_eq!(
+            press(&mut fresh, KeyCode::Char('2'), KeyModifiers::ALT),
+            Some(Cmd::Send(ClientMsg::Subscribe {
+                task: Some("b-1".into()),
+                since_seq: 4,
+            }))
+        );
+    }
+
+    #[test]
+    fn page_keys_scroll_the_log_and_new_lines_follow_only_at_the_end() {
+        let mut m = on_task_tab();
+        m.size = (80, 24);
+        let note = |m: &mut Model, i: u64| {
+            update(
+                m,
+                Msg::from(CoreMsg::Event {
+                    task: "fix-login-9f3c".into(),
+                    seq: i,
+                    at: "t".into(),
+                    event: igris_contracts::TaskEvent::Note(format!("line {i}")),
+                }),
+            );
+        };
+        for i in 1..=60 {
+            note(&mut m, i);
+        }
+        assert_eq!(m.logs["fix-login-9f3c"].top, None, "it follows the end");
+        press(&mut m, KeyCode::PageUp, KeyModifiers::NONE);
+        let top = m.logs["fix-login-9f3c"].top;
+        assert!(top.is_some());
+        note(&mut m, 61);
+        assert_eq!(m.logs["fix-login-9f3c"].top, top, "scrolled up, it stays");
+        press(&mut m, KeyCode::End, KeyModifiers::CONTROL);
+        assert_eq!(m.logs["fix-login-9f3c"].top, None);
+        assert!(m.input.is_empty(), "scroll keys type nothing");
+    }
+
+    #[test]
+    fn a_landed_task_closes_its_tab_and_stays_on_home() {
+        let mut m = on_task_tab();
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Task(summary(
+                "fix-login-9f3c",
+                TaskState::Landed,
+                None,
+                0,
+            ))),
+        );
+        assert_eq!(m.active, None);
+        assert!(m.tabs.is_empty());
+        assert_eq!(m.tasks.len(), 1);
+        assert_eq!(m.tasks[0].s.state, TaskState::Landed);
     }
 }

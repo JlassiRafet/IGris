@@ -1,6 +1,6 @@
 //! `view` draws the model and nothing else.
 
-use igris_contracts::{Mode, Overall, TaskState};
+use igris_contracts::{AgentKind, Mode, Overall, TaskState};
 use igris_core::text::clean;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
@@ -8,7 +8,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table};
 
+use unicode_width::UnicodeWidthChar;
+
 use crate::app::{Hint, Model, Task, agent};
+use crate::log::{Log, Who};
 use crate::wordmark;
 
 /// The smallest window the screens are laid out for.
@@ -50,7 +53,15 @@ pub fn view(m: &Model, f: &mut Frame) {
         None => task_list(m, f, body, &m.tasks.iter().collect::<Vec<_>>()),
         Some(id) => {
             let shown: Vec<&Task> = m.tasks.iter().filter(|t| t.s.id == *id).collect();
-            task_list(m, f, body, &shown);
+            let [line, log] =
+                Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(body);
+            task_rows(m, f, line, &shown);
+            let name = shown
+                .first()
+                .map_or("agent".into(), |t| agent_name(&t.s.agent));
+            if let Some(l) = m.logs.get(id) {
+                log_view(f, log, l, &name);
+            }
         }
     }
     if let Some(n) = &m.notice {
@@ -68,7 +79,11 @@ pub fn view(m: &Model, f: &mut Frame) {
     status_line(m, f, status);
     f.render_widget(Line::from(rule.as_str()), rule2);
     let hint = match m.hint {
+        None if m.active.is_some() => {
+            " ↵ message · esc twice: stop task · pgup/pgdn scroll · ctrl+c twice to quit"
+        }
         None => " ↵ send · alt+↵ new line · shift+tab mode · ctrl+←/→ tabs · ctrl+c twice to quit",
+        Some(Hint::StopAgain) => " Press Esc again to stop this task (Stop task).",
         Some(Hint::QuitAgain) => " Press Ctrl+C again to quit.",
         Some(Hint::NoSuspend) => " Ctrl+Z does nothing yet; suspend comes in a later version.",
     };
@@ -139,6 +154,10 @@ fn logo(f: &mut Frame, area: Rect, rows: u16) {
 fn task_list(m: &Model, f: &mut Frame, area: Rect, tasks: &[&Task]) {
     let [title, list] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
     f.render_widget(Line::from(" Tasks"), title);
+    task_rows(m, f, list, tasks);
+}
+
+fn task_rows(m: &Model, f: &mut Frame, list: Rect, tasks: &[&Task]) {
     let right = |s: String| Cell::from(Line::from(s).alignment(Alignment::Right));
     let rows = tasks.iter().map(|t| {
         Row::new(vec![
@@ -205,6 +224,65 @@ pub fn glyph(s: TaskState) -> &'static str {
     }
 }
 
+fn agent_name(a: &AgentKind) -> String {
+    match a {
+        AgentKind::Fake => "fake".into(),
+        AgentKind::Claude => "claude".into(),
+        AgentKind::Codex => "codex".into(),
+        AgentKind::Acp { name } => clean(name),
+    }
+}
+
+/// The log, cut into rows of the area's width; the end shows unless the user scrolled up.
+fn log_view(f: &mut Frame, area: Rect, log: &Log, agent: &str) {
+    let w = usize::from(area.width).max(1);
+    let h = usize::from(area.height);
+    let start = log.top.unwrap_or(0);
+    let mut rows: Vec<Line> = Vec::new();
+    for (i, e) in log.entries.iter().enumerate() {
+        if log.top.is_some() && i < start {
+            continue;
+        }
+        let (prefix, style) = match (e.who, e.first) {
+            (Who::Agent, true) => (format!(" ▎ {agent} · "), Style::new()),
+            (Who::You, true) => (" ▎ you · ".into(), Style::new()),
+            (Who::Agent | Who::You, false) => (" ▎ ".into(), Style::new()),
+            (Who::Igris, _) => (" ".into(), Style::new()),
+            (Who::Detail, _) => ("   ".into(), Style::new().add_modifier(Modifier::DIM)),
+        };
+        rows.extend(wrap(&format!("{prefix}{}", e.text), w).map(|r| Line::styled(r, style)));
+    }
+    let shown: Vec<Line> = if log.top.is_none() {
+        rows.split_off(rows.len().saturating_sub(h))
+    } else {
+        let more = rows.len() > h;
+        rows.truncate(h);
+        if more && let Some(last) = rows.last_mut() {
+            *last = Line::styled(" ↓ more below · pgdn", Style::new().fg(ATTENTION));
+        }
+        rows
+    };
+    f.render_widget(Paragraph::new(shown), area);
+}
+
+/// Cuts a line into rows of at most `w` columns, by character width.
+fn wrap(s: &str, w: usize) -> impl Iterator<Item = String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if used + cw > w {
+            rows.push(String::new());
+            used = 0;
+        }
+        if let Some(r) = rows.last_mut() {
+            r.push(c);
+        }
+        used += cw;
+    }
+    rows.into_iter()
+}
+
 /// States in plain words (T§17), with the overall word once checked.
 pub fn words(s: TaskState, overall: Option<Overall>) -> String {
     let w = match s {
@@ -223,16 +301,17 @@ pub fn words(s: TaskState, overall: Option<Overall>) -> String {
         TaskState::Interrupted => "interrupted",
     };
     match overall {
-        Some(o) => format!(
-            "{w} · {}",
-            match o {
-                Overall::Verified => "Verified",
-                Overall::PartlyVerified => "Partly verified",
-                Overall::Unverified => "Unverified",
-                Overall::Failed => "Checks failed",
-            }
-        ),
+        Some(o) => format!("{w} · {}", overall_words(o)),
         None => w.to_owned(),
+    }
+}
+
+pub fn overall_words(o: Overall) -> &'static str {
+    match o {
+        Overall::Verified => "Verified",
+        Overall::PartlyVerified => "Partly verified",
+        Overall::Unverified => "Unverified",
+        Overall::Failed => "Checks failed",
     }
 }
 
@@ -272,6 +351,8 @@ mod tests {
     use igris_contracts::{CoreMsg, TaskState};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    use crossterm::event::{KeyCode, KeyModifiers};
 
     use super::*;
     use crate::app::tests::{model, summary, typed};
@@ -394,5 +475,82 @@ mod tests {
             );
             assert!(!s.contains("IGris 0.x"), "{w}×{h}");
         }
+    }
+
+    fn task_tab() -> Model {
+        let mut m = three_tasks();
+        crate::app::tests::press(&mut m, KeyCode::Char('4'), KeyModifiers::ALT);
+        assert_eq!(m.active.as_deref(), Some("docs-typos-77aa"));
+        let events = [
+            igris_contracts::TaskEvent::State(TaskState::Running),
+            igris_contracts::TaskEvent::Agent(igris_contracts::AgentEvent::Text {
+                delta: "I'll fix the typos in the docs folder first, then check the links.\n"
+                    .into(),
+            }),
+            igris_contracts::TaskEvent::Agent(igris_contracts::AgentEvent::ToolUse {
+                kind: igris_contracts::ToolKind::Edit,
+                title: "Write".into(),
+                detail: "docs/intro.md".into(),
+            }),
+            igris_contracts::TaskEvent::Agent(igris_contracts::AgentEvent::Text {
+                delta: "esc \x1b[2J osc \x1b]0;pwned\x07 c1 \u{9b}31m bidi \u{202e}gnp.exe\n"
+                    .into(),
+            }),
+            igris_contracts::TaskEvent::Note("2 files changed".into()),
+        ];
+        for (i, e) in events.into_iter().enumerate() {
+            update(
+                &mut m,
+                Msg::from(CoreMsg::Event {
+                    task: "docs-typos-77aa".into(),
+                    seq: i as u64 + 1,
+                    at: "t".into(),
+                    event: e,
+                }),
+            );
+        }
+        m
+    }
+
+    #[test]
+    fn task_tab_80x24_shows_controls_escaped() {
+        let s = text(&task_tab(), 80, 24);
+        for raw in ['\x1b', '\x07', '\u{9b}', '\u{202e}'] {
+            assert!(!s.contains(raw));
+        }
+        assert!(
+            s.contains("\\u{1b}[2J")
+                && s.contains("\\u{202e}gnp")
+                && s.contains("Message this task…"),
+            "{s}"
+        );
+        insta::assert_snapshot!(s);
+    }
+
+    #[test]
+    fn task_tab_120x40() {
+        insta::assert_snapshot!(text(&task_tab(), 120, 40));
+    }
+
+    #[test]
+    fn a_long_log_shows_its_end_and_a_scrolled_one_says_more_is_below() {
+        let mut m = task_tab();
+        for i in 6..=80 {
+            update(
+                &mut m,
+                Msg::from(CoreMsg::Event {
+                    task: "docs-typos-77aa".into(),
+                    seq: i,
+                    at: "t".into(),
+                    event: igris_contracts::TaskEvent::Note(format!("line {i}")),
+                }),
+            );
+        }
+        let s = text(&m, 80, 24);
+        assert!(s.contains("line 80") && !s.contains("line 60 "), "{s}");
+        m.logs.get_mut("docs-typos-77aa").unwrap().top = Some(10);
+        let s = text(&m, 80, 24);
+        assert!(!s.contains("line 80"));
+        assert!(s.contains("↓ more below"), "{s}");
     }
 }

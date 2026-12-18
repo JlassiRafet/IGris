@@ -15,7 +15,7 @@ const COLS: u16 = 80;
 
 struct Pty {
     env: common::Env,
-    _master: Box<dyn MasterPty + Send>,
+    master: Box<dyn MasterPty + Send>,
     slave: Box<dyn SlavePty + Send>,
     writer: Box<dyn Write + Send>,
     /// The screen, and every byte the terminal received.
@@ -25,30 +25,29 @@ struct Pty {
 
 impl Pty {
     fn open(extra: &[(&str, &str)]) -> Pty {
-        let env = common::env("");
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: ROWS,
-                cols: COLS,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
-        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_igris"));
         // Not the controlling terminal: on macOS, when a session leader with one exits, the
         // terminal is revoked and the later `stty` can't use it (EBADF). crossterm reads stdin.
-        cmd.set_controlling_tty(false);
+        Pty::start("", extra, (ROWS, COLS), false)
+    }
+
+    /// `ctty`: make the PTY igris's controlling terminal, which a resize (SIGWINCH) needs.
+    fn start(recording: &str, extra: &[(&str, &str)], (rows, cols): (u16, u16), ctty: bool) -> Pty {
+        let env = common::env(recording);
+        let pair = native_pty_system().openpty(size(rows, cols)).unwrap();
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_igris"));
+        cmd.set_controlling_tty(ctty);
         cmd.cwd(&env.repo);
         cmd.env("XDG_DATA_HOME", env.dir.path().join("data"));
         cmd.env("XDG_RUNTIME_DIR", env.dir.path().join("run"));
         cmd.env("TERM", "xterm-256color");
+        cmd.env("IGRIS_FAKE_RECORDING", env.dir.path().join("rec.jsonl"));
         cmd.env_remove("IGRIS_TEST_PANIC");
         for (k, v) in extra {
             cmd.env(k, v);
         }
         let child = pair.slave.spawn_command(cmd).unwrap();
         let out = Arc::new(Mutex::new((
-            vt100::Parser::new(ROWS.try_into().unwrap(), COLS.try_into().unwrap(), 0),
+            vt100::Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), 0),
             Vec::new(),
         )));
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -64,12 +63,22 @@ impl Pty {
         let writer = pair.master.take_writer().unwrap();
         Pty {
             env,
-            _master: pair.master,
+            master: pair.master,
             slave: pair.slave,
             writer,
             out,
             child,
         }
+    }
+
+    fn resize(&self, rows: u16, cols: u16) {
+        // The screen model first, so the redraw that follows lands on the new size.
+        self.out
+            .lock()
+            .unwrap()
+            .0
+            .set_size(rows.try_into().unwrap(), cols.try_into().unwrap());
+        self.master.resize(size(rows, cols)).unwrap();
     }
 
     fn screen(&self) -> String {
@@ -153,6 +162,15 @@ impl Pty {
     }
 }
 
+fn size(rows: u16, cols: u16) -> PtySize {
+    PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
 impl Drop for Pty {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -214,4 +232,46 @@ fn without_a_terminal_bare_igris_says_so_and_other_commands_work() {
     let help = env.igris().arg("--help").output().unwrap();
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: igris"));
+}
+
+/// The log's `line NN` rows on the screen, in order.
+fn log_lines(screen: &str) -> Vec<u32> {
+    screen
+        .lines()
+        .filter_map(|l| l.split("line ").nth(1))
+        .filter_map(|n| n.get(..2)?.parse().ok())
+        .collect()
+}
+
+#[test]
+fn resizing_while_the_log_streams_loses_and_doubles_no_line() {
+    let mut rec = String::new();
+    for i in 1..=40 {
+        rec += &format!("{{\"event\": {{\"type\": \"text\", \"delta\": \"line {i:02}\\n\"}}}}\n");
+        rec += "{\"sleep_ms\": 60}\n";
+    }
+    rec += "{\"event\": {\"type\": \"turn_ended\", \"outcome\": {\"type\": \"completed\"}}}\n";
+    let mut p = Pty::start(&rec, &[], (40, 120), true);
+    p.wait_for("ctrl+c twice to quit");
+    p.keys(b"stream the lines\r");
+    p.wait_for("stream-the-lines-");
+    // Alt+2: the task's tab.
+    p.keys(b"\x1b2");
+    p.wait_for("Message this task");
+    for (rows, cols) in [(24, 80), (40, 120), (24, 80), (40, 120)] {
+        std::thread::sleep(Duration::from_millis(300));
+        p.resize(rows, cols);
+    }
+    p.wait_for("line 40");
+    std::thread::sleep(Duration::from_millis(300));
+    let lines = log_lines(&p.screen());
+    let want: Vec<u32> = (41 - lines.len() as u32..=40).collect();
+    assert!(lines.len() > 20, "{}", p.screen());
+    assert_eq!(lines, want, "lost or doubled lines:\n{}", p.screen());
+    p.resize(24, 80);
+    std::thread::sleep(Duration::from_millis(300));
+    let lines = log_lines(&p.screen());
+    let want: Vec<u32> = (41 - lines.len() as u32..=40).collect();
+    assert!(lines.len() > 5, "{}", p.screen());
+    assert_eq!(lines, want, "after the last resize:\n{}", p.screen());
 }
