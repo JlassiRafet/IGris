@@ -26,6 +26,10 @@ pub use paths::Paths;
 /// At most this many tasks per agent type run at once; more wait as `Queued`.
 pub const PER_AGENT_LIMIT: usize = 2;
 
+/// How the note of an operation allowed again by an earlier "allow for this task" begins, so
+/// clients can show it.
+pub const REMEMBERED: &str = "Allowed again by your earlier \"allow for this task\"";
+
 const DEFAULT_FAKE_RECORDING: &str = include_str!("default-fake.jsonl");
 
 #[derive(Clone, Debug)]

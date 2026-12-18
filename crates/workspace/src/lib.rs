@@ -324,7 +324,14 @@ pub fn merge_commit(
 /// a fast-forward, local changes in the way), nothing changes.
 pub fn fast_forward(repo: &Path, commit: &str) -> Result<String> {
     let top = toplevel(repo)?;
-    git(&top, &["merge", "-q", "--ff-only", "--no-verify", commit])?;
+    // git's own reason is the useful part; the command line would only repeat the commit id.
+    git(&top, &["merge", "-q", "--ff-only", "--no-verify", commit]).map_err(|e| match e {
+        WorkspaceError::Git { stderr, .. } => WorkspaceError::Git {
+            args: "merge --ff-only".into(),
+            stderr,
+        },
+        e => e,
+    })?;
     git(&top, &["rev-parse", "HEAD"])
 }
 
