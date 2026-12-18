@@ -17,8 +17,8 @@ use crate::wordmark;
 
 /// The smallest window the screens are laid out for.
 pub const MIN: (u16, u16) = (80, 24);
-/// The empty Home shows the large wordmark from this many rows (T§13).
-const LARGE_LOGO_ROWS: u16 = 30;
+/// The input box's largest height, which the Home wordmark is placed to clear.
+const INPUT_MAX: u16 = 5;
 const ATTENTION: Color = Color::Rgb(0xe8, 0x50, 0x4c);
 
 pub fn view(m: &Model, f: &mut Frame) {
@@ -50,7 +50,7 @@ pub fn view(m: &Model, f: &mut Frame) {
     header(m, f, head);
     f.render_widget(Line::from(rule.as_str()), rule1);
     match &m.active {
-        None if m.tasks.is_empty() => logo(f, body, area.height),
+        None if m.tasks.is_empty() => logo(f, body, area),
         None => task_list(m, f, body, &m.tasks.iter().collect::<Vec<_>>()),
         Some(id) => {
             let shown: Vec<&Task> = m.tasks.iter().filter(|t| t.s.id == *id).collect();
@@ -359,24 +359,41 @@ fn header(m: &Model, f: &mut Frame, area: Rect) {
     f.render_widget(Line::styled(right, Style::new().fg(ATTENTION)), count);
 }
 
-/// The large wordmark when the window has room for it, else the one-line logo (T§4.1).
-fn logo(f: &mut Frame, area: Rect, rows: u16) {
-    let scale = if area.width >= wordmark::width(2) {
-        2
-    } else {
-        1
+/// The empty Home's wordmark and tagline. Where it goes depends on the window alone: it is
+/// centred in the space the body would have under the largest input box, so it stays put as
+/// the box grows. If a notice or card would reach it, the one-line logo (T§4.1) takes its place,
+/// else nothing: it never overlaps.
+fn logo(f: &mut Frame, body: Rect, screen: Rect) {
+    let tagline = Line::styled(
+        "hand a task to your agents",
+        Style::new().add_modifier(Modifier::DIM),
+    );
+    let mut compact = wordmark::compact();
+    compact.extend([Line::from(""), tagline.clone()]);
+    let one_line = vec![Line::from("▗▄▄ IGris ▄▄▖"), Line::from(""), tagline];
+    // Header and rule above; input, status line, rule and hints below.
+    let space = Rect {
+        y: screen.y + 2,
+        height: screen.height.saturating_sub(2 + INPUT_MAX + 3),
+        ..screen
     };
-    let mut lines = if rows >= LARGE_LOGO_ROWS && area.height >= wordmark::height(scale) + 2 {
-        wordmark::large(scale)
-    } else {
-        vec![Line::from("▗▄▄ IGris ▄▄▖")]
-    };
-    lines.push(Line::from(""));
-    lines.push(Line::from("hand a task to your agents"));
-    let [mid] = Layout::vertical([Constraint::Length(lines.len() as u16)])
-        .flex(Flex::Center)
-        .areas(area);
-    f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), mid);
+    for lines in [compact, one_line] {
+        let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+        let height = lines.len() as u16;
+        if width > space.width || height > space.height {
+            continue;
+        }
+        let at = Rect {
+            x: space.x + (space.width - width) / 2,
+            y: space.y + (space.height - height) / 2,
+            width,
+            height,
+        };
+        if at.y >= body.y && at.bottom() <= body.bottom() {
+            f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), at);
+            return;
+        }
+    }
 }
 
 fn task_list(m: &Model, f: &mut Frame, area: Rect, tasks: &[&Task]) {
@@ -653,19 +670,105 @@ mod tests {
         m
     }
 
-    #[test]
-    fn empty_home_80x24_has_the_small_logo() {
-        let s = text(&model(), 80, 24);
-        assert!(s.contains("▗▄▄ IGris ▄▄▖"));
-        insta::assert_snapshot!(s);
+    /// Screen rows holding the wordmark's pixels, and the widest of them (trimmed).
+    fn wordmark_rows(s: &str) -> (Vec<usize>, usize) {
+        let rows: Vec<usize> = s
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("██"))
+            .map(|(i, _)| i)
+            .collect();
+        let widest = s
+            .lines()
+            .filter(|l| l.contains("██"))
+            .map(|l| l.trim_matches(|c| c == ' ' || c == '"').chars().count())
+            .max()
+            .unwrap_or(0);
+        (rows, widest)
+    }
+
+    fn input_lines(m: &mut Model, n: usize) {
+        for i in 0..n {
+            if i > 0 {
+                update(
+                    m,
+                    Msg::Term(crossterm::event::Event::Key(
+                        crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+                    )),
+                );
+            }
+            typed(m, "line");
+        }
     }
 
     #[test]
-    fn empty_home_120x40_has_the_large_wordmark() {
-        let s = text(&model(), 120, 40);
-        assert!(s.contains(&"█".repeat(12)), "the large wordmark");
-        assert!(s.contains("ʅ"), "the plume");
-        insta::assert_snapshot!(s);
+    fn the_wordmark_is_compact_at_every_size_and_has_no_plume() {
+        for (w, h) in [(80, 24), (120, 40), (200, 60)] {
+            let s = text(&model(), w, h);
+            let (rows, widest) = wordmark_rows(&s);
+            assert_eq!(rows.len(), 4, "{w}×{h}:\n{s}");
+            assert_eq!(widest, 38, "{w}×{h}:\n{s}");
+            assert!(!s.contains('ʅ'), "{w}×{h}: the plume is drawn:\n{s}");
+            assert!(s.contains("hand a task to your agents"), "{s}");
+        }
+    }
+
+    #[test]
+    fn empty_home_80x24_and_120x40() {
+        insta::assert_snapshot!("empty_home_80x24", text(&model(), 80, 24));
+        insta::assert_snapshot!("empty_home_120x40", text(&model(), 120, 40));
+    }
+
+    #[test]
+    fn the_wordmark_stays_put_as_the_input_grows_and_never_overlaps_it() {
+        for (w, h) in [(80, 24), (100, 30), (120, 40)] {
+            let mut first = None;
+            for n in [1, 3, 5, 2] {
+                let mut m = model();
+                input_lines(&mut m, n);
+                let s = text(&m, w, h);
+                let (rows, _) = wordmark_rows(&s);
+                assert_eq!(rows.len(), 4, "{w}×{h}, {n} lines:\n{s}");
+                let input_top = s
+                    .lines()
+                    .position(|l| l.contains("▎ line"))
+                    .unwrap_or_else(|| panic!("{s}"));
+                let tagline = s
+                    .lines()
+                    .position(|l| l.contains("hand a task to your agents"))
+                    .unwrap();
+                assert!(tagline < input_top, "{w}×{h}, {n} lines: overlap\n{s}");
+                match first {
+                    None => first = Some(rows),
+                    Some(ref f) => assert_eq!(&rows, f, "{w}×{h}, {n} lines moved it:\n{s}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_notice_never_overlaps_the_wordmark() {
+        let mut m = model();
+        input_lines(&mut m, 5);
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Error {
+                id: None,
+                code: "x".into(),
+                problem: igris_contracts::Problem {
+                    what: "one\ntwo\nthree\nfour\nfive".into(),
+                    why: "w".into(),
+                    fix: "six".into(),
+                },
+            }),
+        );
+        let s = text(&m, 80, 24);
+        let notice_top = s.lines().position(|l| l.contains(" one")).unwrap();
+        let (rows, _) = wordmark_rows(&s);
+        assert!(rows.iter().all(|r| *r < notice_top), "overlap:\n{s}");
+        if let Some(t) = s.lines().position(|l| l.contains("hand a task")) {
+            assert!(t < notice_top, "overlap:\n{s}");
+        }
     }
 
     #[test]

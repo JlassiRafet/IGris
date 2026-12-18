@@ -1,15 +1,15 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 753
+assertion_line: 1000
 expression: "text(&m, 80, 24)"
 ---
 " IGris 0.x   Home                                                               "
 "────────────────────────────────────────────────────────────────────────────────"
 "                                                                                "
 "                                                                                "
-"                                  ▗▄▄ IGris ▄▄▖                                 "
 "                                                                                "
-"                           hand a task to your agents                           "
+"                                                                                "
+"                                                                                "
 "                                                                                "
 "                                                                                "
 "┏ ✓ add-csv-export-1a2b · ready to land ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓"
