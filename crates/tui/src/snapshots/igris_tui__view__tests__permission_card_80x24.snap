@@ -1,6 +1,6 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 718
+assertion_line: 951
 expression: s
 ---
 " IGris 0.x   Home                                                               "
@@ -8,11 +8,11 @@ expression: s
 "                                                                                "
 "                                                                                "
 "                                                                                "
+"                                                                                "
+"                                                                                "
 "                                  ▗▄▄ IGris ▄▄▖                                 "
 "                                                                                "
 "                           hand a task to your agents                           "
-"                                                                                "
-"                                                                                "
 "                                                                                "
 "┌ ! fix-login-9f3c · wants to run a command ───────────────────────────────────┐"
 "│cargo test\u{1b}[2J                                                           │"

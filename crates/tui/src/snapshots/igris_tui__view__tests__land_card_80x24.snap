@@ -1,6 +1,6 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 732
+assertion_line: 979
 expression: s
 ---
 " IGris 0.x   Home                                                               "
@@ -8,11 +8,11 @@ expression: s
 "                                                                                "
 "                                                                                "
 "                                                                                "
+"                                                                                "
+"                                                                                "
 "                                  ▗▄▄ IGris ▄▄▖                                 "
 "                                                                                "
 "                           hand a task to your agents                           "
-"                                                                                "
-"                                                                                "
 "                                                                                "
 "┌ ✓ add-csv-export-1a2b · ready to land ───────────────────────────────────────┐"
 "│Proposed merge, not landed yet: m3rge00 Merge igris task                      │"

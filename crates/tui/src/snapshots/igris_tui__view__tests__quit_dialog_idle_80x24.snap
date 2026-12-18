@@ -1,6 +1,6 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 925
+assertion_line: 1061
 expression: s
 ---
 " IGris 0.x   Home                                                               "
@@ -9,9 +9,9 @@ expression: s
 "                                                                                "
 "                                                                                "
 "                                                                                "
-"                                                                                "
-"                                                                                "
-"                                                                                "
+"                     ██████  ██████  ██████  ██████  ██████                     "
+"                       ██    ██      ██  ██    ██    ██                         "
+"                       ██    ██  ██  ████      ██        ██                     "
 "    ┏ Quit IGris? ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓    "
 "    ┃Nothing is running. Stopping the core keeps your tasks and cards for  ┃    "
 "    ┃next time.                                                            ┃    "
