@@ -179,6 +179,29 @@ fn cards() -> Vec<Card> {
             target_commit: "fed789".into(),
             overall: Overall::Verified,
             flags: vec!["automation changed: .github/workflows/ci.yml".into()],
+            view: Box::new(LandView {
+                merge: CommitView {
+                    short: "def456".into(),
+                    subject: "Merge igris/fix-login-bug-1a2b into main".into(),
+                    author: "Ann <ann@example.invalid>".into(),
+                    author_date: "2026-12-18T10:00:00+00:00".into(),
+                    committer: "Ann <ann@example.invalid>".into(),
+                    committer_date: "2026-12-18T10:00:00+00:00".into(),
+                    parents: vec!["fed789".into(), "abc123".into()],
+                    message: "Merge igris/fix-login-bug-1a2b into main\n\nFix login".into(),
+                },
+                task: CommitView::default(),
+                target: CommitView::default(),
+                stat: DiffStat {
+                    files: 3,
+                    insertions: 10,
+                    deletions: 2,
+                    binary: 1,
+                    renamed: 1,
+                    deleted: 0,
+                    mode_changed: 1,
+                },
+            }),
         },
     ]
     .into_iter()

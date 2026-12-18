@@ -42,6 +42,7 @@ fn data_survives_a_reopen() {
             target_commit: "fed".into(),
             overall: Overall::Verified,
             flags: vec![],
+            view: Default::default(),
         },
     };
     let key = ApprovalKey("execute|cargo test|/w".into());

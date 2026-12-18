@@ -8,10 +8,10 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use igris_contracts::{
-    AgentKind, Answer, Card, CardKind, ClientMsg, CoreMsg, Mode, PermissionRequest, Problem,
-    TaskEvent, TaskState, ToolKind,
+    AgentKind, Answer, Card, CardKind, ClientMsg, CommitView, CoreMsg, DiffStat, LandView, Mode,
+    PermissionRequest, Problem, TaskEvent, TaskState, ToolKind,
 };
-use igris_core::text::clean;
+use igris_core::text::{clean, clean_clip};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 
 use crate::client::{Client, connect, gone};
@@ -397,39 +397,54 @@ async fn ready(
             target_branch,
             target_commit,
             flags,
+            view,
             ..
         } = &card.kind
         else {
             unreachable!("only land cards are kept");
         };
-        let target = clean(target_branch);
-        println!("Ready: branch {task_branch} at {task_commit}.");
-        println!("Land card:");
-        println!("  merge    {commit}");
-        println!("  of       {task_branch} at {task_commit}");
-        println!("  into     {target} at {target_commit}");
-        for f in flags {
-            println!("  flag     {}", clean(f));
-        }
-        println!("See exactly what lands: git diff {target_commit} {commit}");
-        println!(
-            "  land = move {target} to the merge · keep = decide later · drop = drop the task"
+        let (target, branch) = (clean(target_branch), clean(task_branch));
+        let (merge, task_short) = (&view.merge.short, &view.task.short);
+        println!("Ready: branch {branch} at {task_short}.");
+        println!("Land card for task {id}:");
+        entry("Proposed merge, not landed yet", &view.merge);
+        entry(&format!("Task commit, branch {branch}"), &view.task);
+        entry(
+            &format!("Target commit, branch {target} (current)"),
+            &view.target,
         );
-        let word = match ask(input, &["land", "keep", "drop"]).await {
-            Asked::Word(w) => w,
-            Asked::Closed => {
-                println!("No answer: input is closed. Task {id} stays Ready; nothing landed.");
-                return finish(Word::Worked);
-            }
-            Asked::CtrlC => {
-                println!("Task {id} stays Ready; nothing landed.");
-                return finish(Word::Interrupted);
+        println!("  Changes: {}", size(&view.stat));
+        for f in flags {
+            println!("  Flag: {}", clean(f));
+        }
+        println!(
+            "  See exactly what lands in {target}: git diff {} {merge}",
+            view.target.short
+        );
+        println!(
+            "  land = move {target} to the proposed merge · keep = decide later · drop = drop the task"
+        );
+        println!("  details = authors, committers, dates, parents and full messages");
+        let word = loop {
+            match ask(input, &["land", "keep", "drop", "details"]).await {
+                Asked::Word("details") => {
+                    details(view, [commit, task_commit, target_commit], &branch, &target)
+                }
+                Asked::Word(w) => break w,
+                Asked::Closed => {
+                    println!("No answer: input is closed. Task {id} stays Ready; nothing landed.");
+                    return finish(Word::Worked);
+                }
+                Asked::CtrlC => {
+                    println!("Task {id} stays Ready; nothing landed.");
+                    return finish(Word::Interrupted);
+                }
             }
         };
         let task = id.to_owned();
         let res = match word {
             "keep" => {
-                println!("Kept: task {id} stays Ready on branch {task_branch} at {task_commit}.");
+                println!("Kept: task {id} stays Ready on branch {branch} at {task_short}.");
                 return finish(Word::Worked);
             }
             "drop" => c.call_into(ClientMsg::Drop { task }, pending).await,
@@ -444,11 +459,11 @@ async fn ready(
         };
         match (word, res) {
             ("drop", Ok(())) => {
-                println!("Dropped task {id}; branch {task_branch} stays.");
+                println!("Dropped task {id}; branch {branch} stays.");
                 return finish(Word::Worked);
             }
             (_, Ok(())) => {
-                println!("Landed: {target} is now at {commit}.");
+                println!("Landed: {target} is now at {merge}.");
                 return finish(Word::Worked);
             }
             (_, Err(p)) => {
@@ -462,6 +477,83 @@ async fn ready(
                 }) {
                     card = newer;
                 }
+            }
+        }
+    }
+}
+
+/// Subjects longer than this are cut on the card; the details view has them whole.
+const SUBJECT_MAX: usize = 64;
+
+/// One commit on the land card: its label, then git's short id and the subject.
+fn entry(label: &str, c: &CommitView) {
+    println!("  {label}");
+    println!("    {}  {}", c.short, clean_clip(&c.subject, SUBJECT_MAX));
+}
+
+/// "3 files changed, 10 insertions(+), 2 deletions(-); also 1 binary file, 1 renamed".
+fn size(s: &DiffStat) -> String {
+    let n = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut line = [
+        n(s.files.into(), "file changed", "files changed"),
+        n(s.insertions, "insertion(+)", "insertions(+)"),
+        n(s.deletions, "deletion(-)", "deletions(-)"),
+    ]
+    .join(", ");
+    let other: Vec<String> = [
+        (s.binary, "binary file", "binary files"),
+        (s.renamed, "renamed", "renamed"),
+        (s.deleted, "deleted", "deleted"),
+        (s.mode_changed, "mode change", "mode changes"),
+    ]
+    .into_iter()
+    .filter(|(count, ..)| *count > 0)
+    .map(|(count, one, many)| n(count.into(), one, many))
+    .collect();
+    if !other.is_empty() {
+        line += &format!("; also {}", other.join(", "));
+    }
+    line
+}
+
+/// Everything git recorded about the three commits, with full ids. Answers nothing.
+fn details(view: &LandView, ids: [&String; 3], branch: &str, target: &str) {
+    println!(
+        "Details. Author and committer are what git recorded; they don't prove who did the work."
+    );
+    let labels = [
+        "Proposed merge, not landed yet".to_owned(),
+        format!("Task commit, branch {branch}"),
+        format!("Target commit, branch {target} (current)"),
+    ];
+    for ((label, id), c) in labels
+        .iter()
+        .zip(ids)
+        .zip([&view.merge, &view.task, &view.target])
+    {
+        let parents = if c.parents.is_empty() {
+            "(none)".to_owned()
+        } else {
+            clean(&c.parents.join(" "))
+        };
+        println!("  {label}");
+        println!("    commit     {}", clean(id));
+        println!("    parents    {parents}");
+        println!(
+            "    author     {}, {}",
+            clean(&c.author),
+            clean(&c.author_date)
+        );
+        println!(
+            "    committer  {}, {}",
+            clean(&c.committer),
+            clean(&c.committer_date)
+        );
+        println!("    message");
+        for l in c.message.lines() {
+            match l {
+                "" => println!(),
+                l => println!("      {}", clean(l)),
             }
         }
     }

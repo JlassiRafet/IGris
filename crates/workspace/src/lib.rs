@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
-use igris_contracts::{BaseChoice, Worktree};
+use igris_contracts::{BaseChoice, CommitView, DiffStat, Worktree};
 use igris_sandbox::paths::Root;
 
 const WORKTREES: &str = ".igris/worktrees";
@@ -362,6 +362,99 @@ pub fn changes(repo: &Path, from: &str, to: &str) -> Result<Vec<Change>> {
         });
     }
     Ok(list)
+}
+
+/// What a land card shows of `commit`. The short id is git's own (`rev-parse --short`), so
+/// git lengthens it when fewer digits would name more than one object.
+pub fn commit_view(repo: &Path, commit: &str) -> Result<CommitView> {
+    let short = git(repo, &["rev-parse", "--short", commit])?;
+    let out = git(
+        repo,
+        &[
+            "show",
+            "-s",
+            "--no-show-signature",
+            "--format=%s%x00%an <%ae>%x00%aI%x00%cn <%ce>%x00%cI%x00%P%x00%B",
+            commit,
+        ],
+    )?;
+    let mut f = out.splitn(7, '\0').map(str::to_owned);
+    let mut next = || f.next().unwrap_or_default();
+    Ok(CommitView {
+        short,
+        subject: next(),
+        author: next(),
+        author_date: next(),
+        committer: next(),
+        committer_date: next(),
+        parents: next().split_whitespace().map(str::to_owned).collect(),
+        message: next().trim_end().to_owned(),
+    })
+}
+
+/// The size of `from..to`: lines for text files, and the changes that aren't text.
+pub fn diff_stat(repo: &Path, from: &str, to: &str) -> Result<DiffStat> {
+    let opts = [
+        "-z",
+        "-M",
+        "--no-relative",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
+    let mut s = DiffStat::default();
+    let numstat = git(
+        repo,
+        &[&["diff", "--numstat"][..], &opts, &[from, to]].concat(),
+    )?;
+    // Each entry is "<added>\t<deleted>\t<path>", or "<added>\t<deleted>\t" then two paths for
+    // a rename; a binary file shows "-" for both counts.
+    let mut f = numstat.split('\0').filter(|x| !x.is_empty());
+    while let Some(entry) = f.next() {
+        let mut cols = entry.splitn(3, '\t');
+        let (added, deleted, path) = (cols.next(), cols.next(), cols.next());
+        if path == Some("") {
+            f.next();
+            f.next();
+        }
+        s.files += 1;
+        match (
+            added.and_then(|a| a.parse::<u64>().ok()),
+            deleted.and_then(|d| d.parse::<u64>().ok()),
+        ) {
+            (Some(a), Some(d)) => {
+                s.insertions += a;
+                s.deletions += d;
+            }
+            _ => s.binary += 1,
+        }
+    }
+    let raw = git(repo, &[&["diff", "--raw"][..], &opts, &[from, to]].concat())?;
+    // Each entry is ":<old mode> <new mode> <old id> <new id> <status>", then one path, or two
+    // for a rename or copy.
+    let mut f = raw.split('\0').filter(|x| !x.is_empty());
+    while let Some(meta) = f.next() {
+        let m: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let status = m.get(4).copied().unwrap_or_default();
+        f.next();
+        match status.chars().next() {
+            Some('R') => {
+                s.renamed += 1;
+                f.next();
+            }
+            Some('C') => {
+                f.next();
+            }
+            Some('D') => s.deleted += 1,
+            _ => {}
+        }
+        if m[0] != m.get(1).copied().unwrap_or_default()
+            && m[0] != "000000"
+            && m.get(1) != Some(&"000000")
+        {
+            s.mode_changed += 1;
+        }
+    }
+    Ok(s)
 }
 
 /// Deletes the task's worktree folder (only beneath `.igris/worktrees/`) and git's record of

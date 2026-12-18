@@ -101,38 +101,102 @@ fn closed_input_never_answers() {
     assert_eq!(git(&e.repo, &["rev-parse", "main"]), e.base);
 }
 
+/// The line after `label` on the card, split into the short id and the subject.
+fn entry(stdout: &str, label: &str) -> (String, String) {
+    let mut lines = stdout.lines();
+    lines
+        .find(|l| *l == label)
+        .unwrap_or_else(|| panic!("no {label:?} in:\n{stdout}"));
+    let l = lines.next().unwrap().strip_prefix("    ").unwrap();
+    let (short, subject) = l.split_once("  ").unwrap();
+    (short.to_owned(), subject.to_owned())
+}
+
 #[test]
-fn the_land_card_shows_both_sides_and_how_to_see_the_diff() {
+fn the_land_card_shows_short_ids_subjects_size_and_how_to_see_the_diff() {
     let e = env(EDIT);
     let stdout = check(&e.run_with("edit", "land\n"), 0);
-    let merge = stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("  merge    "))
-        .unwrap_or_else(|| panic!("{stdout}"))
-        .to_owned();
-    let (branch, task_commit) = ready_line(&stdout);
+    let (branch, _) = ready_line(&stdout);
+    let (merge, merge_subject) = entry(&stdout, "  Proposed merge, not landed yet");
+    let (task, task_subject) = entry(&stdout, &format!("  Task commit, branch {branch}"));
+    let (target, target_subject) = entry(&stdout, "  Target commit, branch main (current)");
+    assert_eq!(merge_subject, format!("Merge {branch} into main"));
+    assert_eq!(task_subject, "igris: edit");
+    assert_eq!(target_subject, "init");
+    let full = |short: &str| {
+        git(
+            &e.repo,
+            &["rev-parse", "--verify", &format!("{short}^{{commit}}")],
+        )
+    };
+    let merge_full = full(&merge);
+    // git's own abbreviation, and no full ids anywhere on the card.
+    for short in [&merge, &task, &target] {
+        assert_eq!(
+            *short,
+            git(&e.repo, &["rev-parse", "--short", &full(short)])
+        );
+    }
+    assert_eq!(full(&target), e.base);
     assert!(
-        stdout.contains(&format!("  of       {branch} at {task_commit}")),
+        !stdout.contains(&e.base) && !stdout.contains(&merge_full),
         "{stdout}"
     );
     assert!(
-        stdout.contains(&format!("  into     main at {}", e.base)),
+        stdout.contains("  Changes: 1 file changed, 1 insertion(+), 0 deletions(-)\n"),
         "{stdout}"
     );
     assert!(
         stdout.contains(&format!(
-            "See exactly what lands: git diff {} {merge}",
-            e.base
+            "  See exactly what lands in main: git diff {target} {merge}\n"
         )),
         "{stdout}"
+    );
+    assert_eq!(
+        git(&e.repo, &["diff", "--name-only", &target, &merge]),
+        "out.txt"
     );
     assert!(
         stdout.contains(&format!("Landed: main is now at {merge}.")),
         "{stdout}"
     );
-    assert_eq!(git(&e.repo, &["rev-parse", "main"]), merge);
+    assert_eq!(git(&e.repo, &["rev-parse", "main"]), merge_full);
     assert_eq!(e.state(&stdout), "landed");
     assert!(e.repo.join("out.txt").exists());
+}
+
+#[test]
+fn details_show_people_dates_parents_and_messages_as_recorded() {
+    let e = env(EDIT);
+    let stdout = check(&e.run_with("edit", "details\nkeep\n"), 0);
+    let (_, task) = ready_line(&stdout);
+    let task = git(&e.repo, &["rev-parse", &task]);
+    assert!(
+        stdout.contains(
+            "Author and committer are what git recorded; they don't prove who did the work."
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("    commit     {task}\n")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("    parents    {}\n", e.base)),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("    author     Test <test@example.invalid>, "),
+        "{stdout}"
+    );
+    assert!(stdout.contains("      igris: edit\n"), "{stdout}");
+    // Details answer nothing: the prompt comes back.
+    assert_eq!(
+        stdout.matches("Type land, keep, drop, details").count(),
+        2,
+        "{stdout}"
+    );
+    assert!(stdout.contains("Kept: task "), "{stdout}");
 }
 
 #[test]
@@ -158,7 +222,7 @@ fn a_refused_land_says_why_and_asks_again() {
     let stdout = check(&out, 0);
     let err = text(&out.stderr);
     assert!(
-        stdout.contains("  flag     automation changed: .github/workflows/ci.yml"),
+        stdout.contains("  Flag: automation changed: .github/workflows/ci.yml"),
         "{stdout}"
     );
     assert!(err.contains("changes files that run code"), "{err}");
@@ -187,4 +251,44 @@ fn agent_text_on_a_card_is_shown_but_never_acts_on_the_terminal() {
         stdout.contains("  network  evil\\u{1b}[2J.example"),
         "{stdout}"
     );
+}
+
+#[test]
+fn commit_subjects_on_the_land_card_are_cleaned_and_capped() {
+    let e = env(EDIT);
+    let long = "x".repeat(200);
+    git(
+        &e.repo,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            &format!("\x1b[2Jmain \u{202e}evil {long}"),
+        ],
+    );
+    let out = e.run_with("edit \x1b]0;title\x07 now", "details\nkeep\n");
+    let stdout = check(&out, 0);
+    for bad in ['\x1b', '\x07', '\u{202e}'] {
+        assert!(
+            !stdout.contains(bad),
+            "{bad:?} reached the terminal:\n{stdout}"
+        );
+    }
+    let (_, target) = entry(&stdout, "  Target commit, branch main (current)");
+    assert!(
+        target.starts_with("\\u{1b}[2Jmain \\u{202e}evil xxx"),
+        "{target}"
+    );
+    assert!(
+        target.ends_with('…') && target.chars().count() <= 65,
+        "{target}"
+    );
+    let (_, task) = entry(
+        &stdout,
+        &format!("  Task commit, branch {}", ready_line(&stdout).0),
+    );
+    assert!(task.contains("\\u{1b}]0;title\\u{7}"), "{task}");
+    // The details view prints the whole message, cleaned.
+    assert!(stdout.contains(&long), "{stdout}");
 }

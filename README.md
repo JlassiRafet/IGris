@@ -39,29 +39,35 @@ IGris works on a git repository. A task runs the built-in fake agent, which spen
 ```console
 $ cd path/to/your/repo
 $ igris run "write a hello file"
-Task write-a-hello-file-9d77 started.
+Task write-a-hello-file-f467 started.
 [1/3] Waiting for a free agent slot… done (0.0 s)
 [2/3] Making the worktree… done (0.0 s)
 [3/3] Agent working… done (0.0 s)
-Ready: branch igris/write-a-hello-file-9d77 at 486886033366d7b460bcf2917d87f3e841322163.
-Land card:
-  merge    60e4109ce83259404b6c9387d1dd609fddd7f27a
-  of       igris/write-a-hello-file-9d77 at 486886033366d7b460bcf2917d87f3e841322163
-  into     main at eaea66d70a60746dacb4fb418fb7d1cc8460b592
-See exactly what lands: git diff eaea66d70a60746dacb4fb418fb7d1cc8460b592 60e4109ce83259404b6c9387d1dd609fddd7f27a
-  land = move main to the merge · keep = decide later · drop = drop the task
-Type land, keep, drop, then Enter: land
-Landed: main is now at 60e4109ce83259404b6c9387d1dd609fddd7f27a.
+Ready: branch igris/write-a-hello-file-f467 at 5c5749a.
+Land card for task write-a-hello-file-f467:
+  Proposed merge, not landed yet
+    f7bd65a  Merge igris/write-a-hello-file-f467 into main
+  Task commit, branch igris/write-a-hello-file-f467
+    5c5749a  igris: write a hello file
+  Target commit, branch main (current)
+    498354a  Initial commit
+  Changes: 1 file changed, 1 insertion(+), 0 deletions(-)
+  See exactly what lands in main: git diff 498354a f7bd65a
+  land = move main to the proposed merge · keep = decide later · drop = drop the task
+  details = authors, committers, dates, parents and full messages
+Type land, keep, drop, details, then Enter: land
+Landed: main is now at f7bd65a.
 ✓ worked
 ```
 
 The agent works in its own git worktree under `.igris/worktrees/` (which IGris adds to `.git/info/exclude`), and IGris commits its change to a new branch. Your checkout is left as it was until you land.
 
-**Landing.** When the task is ready, IGris prepares the merge of the task's branch into the branch you have checked out, without touching your checkout, and shows a land card for it. Before you answer, `git diff <into commit> <merge commit>` (the line the card prints) shows exactly what would land. Then type:
+**Landing** needs IGris 0.2.0 or later. When the task is ready, IGris prepares the merge of the task's branch into the branch you have checked out, without touching your checkout, and shows a land card for it. The card names each commit by git's short id and its subject: the proposed merge (git has the commit, but no branch points to it until you land), the task's commit, and the current commit of the branch it lands into. It also gives the size of the change and a `git diff` between the target commit and the proposed merge, which shows exactly what lands. The short ids are only for reading: IGris binds the card to the full ids, and lands exactly the merge the card showed. Then type:
 
 - `land` to move your branch to that merge commit. If either branch has moved since the card was shown, nothing lands and a new card is shown;
 - `keep` to decide later: the task and its branch stay as they are;
-- `drop` to drop the task: nothing lands, and its branch stays.
+- `drop` to drop the task: nothing lands, and its branch stays;
+- `details` to see the full ids, parents, full messages, and the author and committer each commit records. git records these as given, so they don't prove who did the work.
 
 An empty line or any other word asks again: there is no default, and closed input never answers. IGris lands only onto a branch (not a detached `HEAD`) that contains the commit the task started from, and only when git can fast-forward to the merge without touching your uncommitted changes. Changes to files that run code, such as CI workflows, package scripts, git hooks or agent settings, can't land yet; the card lists them.
 
