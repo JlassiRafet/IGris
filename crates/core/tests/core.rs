@@ -661,6 +661,7 @@ struct LandCard {
     target_branch: String,
     target_commit: String,
     flags: Vec<String>,
+    view: Box<LandView>,
 }
 
 fn land_card(m: &CoreMsg, task: &str) -> Option<LandCard> {
@@ -675,6 +676,7 @@ fn land_card(m: &CoreMsg, task: &str) -> Option<LandCard> {
                     target_branch,
                     target_commit,
                     flags,
+                    view,
                     ..
                 },
             ..
@@ -685,6 +687,7 @@ fn land_card(m: &CoreMsg, task: &str) -> Option<LandCard> {
             target_branch: target_branch.clone(),
             target_commit: target_commit.clone(),
             flags: flags.clone(),
+            view: view.clone(),
         }),
         _ => None,
     }
@@ -777,6 +780,23 @@ async fn the_land_card_binds_both_sides_and_land_moves_the_target_to_that_merge(
         e.base,
         "Ready moved the target"
     );
+    // What the card shows: git's own short ids, subjects, and the size of the change.
+    let v = &card.view;
+    for (shown, full) in [
+        (&v.merge, &card.commit),
+        (&v.task, &task_commit),
+        (&v.target, &e.base),
+    ] {
+        assert_eq!(shown.short, git(&e.repo, &["rev-parse", "--short", full]));
+    }
+    assert_eq!(v.merge.subject, format!("Merge igris/{id} into main"));
+    assert_eq!(v.task.subject, "igris: land me");
+    assert_eq!(v.target.subject, "init");
+    assert_eq!(v.merge.parents, [e.base.clone(), task_commit.clone()]);
+    assert_eq!(
+        (v.stat.files, v.stat.insertions, v.stat.deletions),
+        (1, 1, 0)
+    );
 
     assert_eq!(
         c.try_call(land(&id, &task_commit)).await.unwrap_err(),
@@ -864,6 +884,17 @@ async fn a_move_on_either_side_makes_the_card_stale_and_replaces_it() {
     let card2 = next_card(&mut sub, &id).await;
     assert_eq!(card2.target_commit, main2);
     assert_ne!(card2.commit, card.commit);
+    assert_eq!(
+        card2.view.target.short,
+        git(&e.repo, &["rev-parse", "--short", &main2])
+    );
+    assert_eq!(card2.view.target.subject, "main moves");
+    // The size is target..merge: main's own new file isn't part of what lands.
+    assert_eq!(card2.view.stat.files, 1, "{:?}", card2.view.stat);
+    assert_eq!(
+        git(&e.repo, &["diff", "--name-only", &main2, &card2.commit]),
+        "out.txt"
+    );
 
     // The task branch moves.
     let wt = e.repo.join(".igris/worktrees").join(&id);
@@ -915,6 +946,28 @@ async fn a_move_on_either_side_makes_the_card_stale_and_replaces_it() {
         .filter(|r| r.2.as_deref() == Some("igris"))
         .count();
     assert_eq!(replaced, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn land_moves_the_target_to_the_approved_merge_object_never_a_rebuilt_one() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (_sub, mut c, id, card) = ready_task(&e, "exact merge").await;
+    // A merge rebuilt now would get a later committer time, so a different id.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(
+        c.try_call(land(&id, &card.view.merge.short))
+            .await
+            .unwrap_err(),
+        "stale",
+        "a short id is display only"
+    );
+    c.call(land(&id, &card.commit)).await;
+    assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), card.commit);
+    assert_eq!(
+        git(&e.repo, &["show", "-s", "--format=%cI", "HEAD"]),
+        card.view.merge.committer_date
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

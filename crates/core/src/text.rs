@@ -20,9 +20,29 @@ pub fn clean(s: &str) -> String {
     out
 }
 
+/// `clean`, then cut to at most `max` characters, ending in `…` when cut. For one-line
+/// display such as a commit subject; the whole text belongs somewhere the user can open.
+pub fn clean_clip(s: &str, max: usize) -> String {
+    let c = clean(s);
+    if c.chars().count() <= max {
+        return c;
+    }
+    let mut cut: String = c.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
 #[cfg(test)]
 mod tests {
-    use super::clean;
+    use super::{clean, clean_clip};
+
+    #[test]
+    fn clip_cleans_then_caps_by_characters() {
+        assert_eq!(clean_clip("short", 10), "short");
+        assert_eq!(clean_clip("exactly10!", 10), "exactly10!");
+        assert_eq!(clean_clip("éééééééééééé", 5), "éééé…");
+        assert_eq!(clean_clip("\x1b[2Jabc", 8), "\\u{1b}[…");
+    }
 
     #[test]
     fn escapes_and_controls_show_but_never_act() {

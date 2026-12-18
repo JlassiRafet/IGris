@@ -38,7 +38,10 @@ fn two_parallel_runs_reach_ready_with_a_commit_each_and_the_base_unchanged() {
             "escape codes with NO_COLOR"
         );
         let (branch, commit) = ready_line(&stdout);
-        assert_eq!(git(&e.repo, &["rev-parse", &branch]), commit);
+        assert_eq!(
+            git(&e.repo, &["rev-parse", &branch]),
+            git(&e.repo, &["rev-parse", &commit])
+        );
         assert_eq!(
             git(&e.repo, &["show", &format!("{commit}:out.txt")]),
             "done"

@@ -325,3 +325,124 @@ fn parallel_creates_and_removes_in_one_repo_all_succeed() {
         assert_eq!(sh_git(&r, &["worktree", "list"]).lines().count(), 1);
     }
 }
+
+/// Writes `content` as an object of `kind` straight into the repo's object store.
+fn hash_object(r: &Path, kind: &str, content: &str) -> String {
+    let f = r.parent().unwrap().join("object");
+    fs::write(&f, content).unwrap();
+    sh_git(r, &["hash-object", "-w", "-t", kind, f.to_str().unwrap()])
+}
+
+#[test]
+fn a_short_id_grows_when_seven_digits_match_another_object() {
+    let (_t, r, _) = repo();
+    // Found offline by hashing variants: this commit and the blob below share the first 7
+    // hex digits, c006a64.
+    let c = hash_object(
+        &r,
+        "commit",
+        "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+         author T <t@example.invalid> 1700000000 +0000\n\
+         committer T <t@example.invalid> 1700000000 +0000\n\n\
+         collide 30391\n",
+    );
+    let b = hash_object(&r, "blob", "blob 8838\n");
+    assert_eq!(c[..7], b[..7], "the fixture no longer collides");
+    let ambiguous = Command::new("git")
+        .arg("-C")
+        .arg(&r)
+        .args(["rev-parse", "--verify", "-q", &c[..7]])
+        .output()
+        .unwrap();
+    assert!(!ambiguous.status.success(), "7 digits should be ambiguous");
+
+    let v = commit_view(&r, &c).unwrap();
+    assert!(v.short.len() > 7, "{}", v.short);
+    assert!(c.starts_with(&v.short), "{} isn't a prefix of {c}", v.short);
+    assert_eq!(
+        sh_git(
+            &r,
+            &["rev-parse", "--verify", &format!("{}^{{commit}}", v.short)]
+        ),
+        c
+    );
+    assert_eq!(v.subject, "collide 30391");
+}
+
+#[test]
+fn commit_view_holds_subject_people_dates_parents_and_message() {
+    let (_t, r, _) = repo();
+    let init = sh_git(&r, &["rev-parse", "HEAD"]);
+    fs::write(r.join("b.txt"), "b\n").unwrap();
+    sh_git(&r, &["add", "-A"]);
+    sh_git(
+        &r,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "--author=Ann Author <ann@example.invalid>",
+            "--date=2020-01-02T03:04:05+01:00",
+            "-m",
+            "Subject line",
+            "-m",
+            "Body paragraph.",
+        ],
+    );
+    let head = sh_git(&r, &["rev-parse", "HEAD"]);
+    let v = commit_view(&r, &head).unwrap();
+    assert_eq!(v.short, sh_git(&r, &["rev-parse", "--short", &head]));
+    assert_eq!(v.subject, "Subject line");
+    assert_eq!(v.author, "Ann Author <ann@example.invalid>");
+    assert_eq!(v.author_date, "2020-01-02T03:04:05+01:00");
+    assert_eq!(v.committer, "Test <test@example.invalid>");
+    assert_eq!(
+        v.committer_date,
+        sh_git(&r, &["show", "-s", "--format=%cI", &head])
+    );
+    assert_eq!(v.parents, [init]);
+    assert_eq!(v.message, "Subject line\n\nBody paragraph.");
+}
+
+#[test]
+fn diff_stat_counts_text_and_non_text_changes() {
+    let (_t, r, _) = repo();
+    let long: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    fs::write(r.join("long.txt"), &long).unwrap();
+    fs::write(r.join("gone.txt"), "g\n").unwrap();
+    sh_git(&r, &["add", "-A"]);
+    sh_git(
+        &r,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "from",
+        ],
+    );
+    let from = sh_git(&r, &["rev-parse", "HEAD"]);
+
+    fs::write(r.join("a.txt"), "a2\nb\n").unwrap(); // +2 -1
+    fs::write(r.join("bin.dat"), b"\0\x01\x02binary\0").unwrap();
+    fs::rename(r.join("long.txt"), r.join("moved.txt")).unwrap();
+    fs::remove_file(r.join("gone.txt")).unwrap(); // -1
+    fs::set_permissions(r.join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+    sh_git(&r, &["add", "-A"]);
+    sh_git(
+        &r,
+        &["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "to"],
+    );
+    let to = sh_git(&r, &["rev-parse", "HEAD"]);
+
+    let s = diff_stat(&r, &from, &to).unwrap();
+    assert_eq!((s.files, s.insertions, s.deletions), (5, 2, 2), "{s:?}");
+    assert_eq!(
+        (s.binary, s.renamed, s.deleted, s.mode_changed),
+        (1, 1, 1, 1),
+        "{s:?}"
+    );
+    assert_eq!(diff_stat(&r, &to, &to).unwrap(), Default::default());
+}

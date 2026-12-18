@@ -49,7 +49,48 @@ pub enum CardKind {
         target_commit: String,
         overall: Overall,
         flags: Vec<String>,
+        /// What the card shows. Display only: binding, stale checks and `Land` use the full
+        /// ids above, never these.
+        view: Box<LandView>,
     },
+}
+
+/// The land card's display: the three commits and the size of the change the land makes to
+/// the target (`target_commit..commit`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LandView {
+    pub merge: CommitView,
+    pub task: CommitView,
+    pub target: CommitView,
+    pub stat: DiffStat,
+}
+
+/// One commit as git records it. Every text field comes from the repo, so clients print it
+/// through a sanitizer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CommitView {
+    /// git's own unique abbreviation (`git rev-parse --short`); display only.
+    pub short: String,
+    pub subject: String,
+    /// `Name <email>` as recorded: metadata, not proof of who did the work.
+    pub author: String,
+    pub author_date: String,
+    pub committer: String,
+    pub committer_date: String,
+    /// Full ids.
+    pub parents: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffStat {
+    pub files: u32,
+    pub insertions: u64,
+    pub deletions: u64,
+    pub binary: u32,
+    pub renamed: u32,
+    pub deleted: u32,
+    pub mode_changed: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

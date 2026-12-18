@@ -6,7 +6,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use igris_contracts::{Answer, Card, CardKind, CoreMsg, Overall, Problem, TaskEvent, TaskState};
+use igris_contracts::{
+    Answer, Card, CardKind, CoreMsg, LandView, Overall, Problem, TaskEvent, TaskState,
+};
 use igris_store::TaskRecord;
 use igris_workspace as ws;
 
@@ -126,6 +128,12 @@ fn binding(t: &TaskRecord) -> Result<CardKind, Refusal> {
         ));
     };
     let changes = ws::changes(repo, base, &task_commit).map_err(git_refusal)?;
+    let view = Box::new(LandView {
+        merge: ws::commit_view(repo, &commit).map_err(git_refusal)?,
+        task: ws::commit_view(repo, &task_commit).map_err(git_refusal)?,
+        target: ws::commit_view(repo, &target_commit).map_err(git_refusal)?,
+        stat: ws::diff_stat(repo, &target_commit, &commit).map_err(git_refusal)?,
+    });
     Ok(CardKind::Land {
         commit,
         task_branch: task_branch.clone(),
@@ -134,6 +142,7 @@ fn binding(t: &TaskRecord) -> Result<CardKind, Refusal> {
         target_commit,
         overall: Overall::Unverified,
         flags: flags(&changes),
+        view,
     })
 }
 
@@ -148,18 +157,18 @@ pub(crate) async fn open_card(sh: &Arc<Shared>, task: &str) -> Result<Card, Refu
     let t = sh.store().task(task).map_err(|_| not_found(task))?;
     let kind = binding_now(t).await?;
     let CardKind::Land {
-        commit,
         task_branch,
         target_branch,
-        target_commit,
+        view,
         ..
     } = &kind
     else {
         unreachable!("binding builds a land card")
     };
+    let (merge, target) = (&view.merge.short, &view.target.short);
     let note = format!(
-        "Ready to land {task_branch} into {target_branch} as merge {commit}. \
-         See exactly what lands: git diff {target_commit} {commit}"
+        "Ready to land {task_branch} into {target_branch} as proposed merge {merge}. \
+         See exactly what lands: git diff {target} {merge}"
     );
     let seq = sh.emit(task, TaskEvent::Note(note)).map_err(store_err)?;
     let card = Card {
