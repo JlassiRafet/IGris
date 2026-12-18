@@ -35,6 +35,9 @@ impl Pty {
             })
             .unwrap();
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_igris"));
+        // Not the controlling terminal: on macOS, when a session leader with one exits, the
+        // terminal is revoked and the later `stty` can't use it (EBADF). crossterm reads stdin.
+        cmd.set_controlling_tty(false);
         cmd.cwd(&env.repo);
         cmd.env("XDG_DATA_HOME", env.dir.path().join("data"));
         cmd.env("XDG_RUNTIME_DIR", env.dir.path().join("run"));
@@ -115,6 +118,7 @@ impl Pty {
     fn assert_restored(&self) {
         let mut stty = CommandBuilder::new("stty");
         stty.arg("-a");
+        stty.set_controlling_tty(false);
         let mut c = self.slave.spawn_command(stty).unwrap();
         assert!(c.wait().unwrap().success());
         // stty writes after igris, so once its output is here, all of igris's is too.
