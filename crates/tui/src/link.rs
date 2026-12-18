@@ -58,9 +58,31 @@ async fn serve(tx: &Sender<Msg>, sock: &Path, mut reqs: UnboundedReceiver<Client
         proto: PROTO,
         client: "tui".into(),
     };
+    if let Err(e) = send(&mut w, 1, hello).await {
+        return e;
+    }
+    // Wait for the answer to hello before asking more: a core that refuses it hangs up, and
+    // requests it never read would make the refusal arrive as a reset instead.
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(l)) => l,
+            Ok(None) => return "the core closed the connection".into(),
+            Err(e) => return e.to_string(),
+        };
+        match serde_json::from_str::<CoreMsg>(&line) {
+            Ok(CoreMsg::Welcome { proto, .. }) if proto == PROTO => break,
+            // A core left running by another IGris version: say how to get past it.
+            Ok(CoreMsg::Welcome { .. }) => return mismatch(tx),
+            Ok(CoreMsg::Error { code, .. }) if code == "proto" => return mismatch(tx),
+            Ok(m @ CoreMsg::Error { .. }) => {
+                let _ = tx.send(Msg::from(m));
+                return String::new();
+            }
+            _ => {}
+        }
+    }
     // Home needs the task list and what changes from now on, not every task's history.
     let first = [
-        hello,
         ClientMsg::ListTasks,
         ClientMsg::Subscribe {
             task: None,
@@ -68,7 +90,7 @@ async fn serve(tx: &Sender<Msg>, sock: &Path, mut reqs: UnboundedReceiver<Client
         },
     ];
     for (i, msg) in first.into_iter().enumerate() {
-        if let Err(e) = send(&mut w, i as u64 + 1, msg).await {
+        if let Err(e) = send(&mut w, i as u64 + 2, msg).await {
             return e;
         }
     }
@@ -103,13 +125,7 @@ async fn serve(tx: &Sender<Msg>, sock: &Path, mut reqs: UnboundedReceiver<Client
                         Some(l) => Msg::Tasks(l),
                         None => continue,
                     },
-                    CoreMsg::Welcome { proto, .. } if proto == PROTO => continue,
-                    CoreMsg::Ok { .. } => continue,
-                    // A core left running by another IGris version refuses our hello and hangs up,
-                    // or greets us in its own protocol: say how to get past it, and keep the
-                    // closing from hiding that.
-                    CoreMsg::Error { code, .. } if code == "proto" => return mismatch(tx),
-                    CoreMsg::Welcome { .. } => return mismatch(tx),
+                    CoreMsg::Welcome { .. } | CoreMsg::Ok { .. } => continue,
                     m => Msg::from(m),
                 };
                 if tx.send(out).is_err() {
@@ -120,7 +136,7 @@ async fn serve(tx: &Sender<Msg>, sock: &Path, mut reqs: UnboundedReceiver<Client
     }
 }
 
-/// Shows the protocol mismatch and ends the link quietly, so the notice stays up.
+/// Shows the protocol mismatch and ends the link quietly, so the hang-up doesn't hide it.
 fn mismatch(tx: &Sender<Msg>) -> String {
     let _ = tx.send(Msg::from(CoreMsg::Error {
         id: None,
@@ -165,9 +181,18 @@ mod tests {
         let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
+            let mut r = std::io::BufReader::new(&s);
             let mut hello = String::new();
-            std::io::BufReader::new(&s).read_line(&mut hello).unwrap();
+            r.read_line(&mut hello).unwrap();
             assert!(hello.contains("\"hello\""), "{hello}");
+            // The client waits for this answer before sending more; if it didn't, the
+            // hang-up below would reach it as a reset. Not answering fails the test.
+            s.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut more = String::new();
+            if r.read_line(&mut more).is_ok() {
+                return;
+            }
             (&s).write_all(answer.as_bytes()).unwrap();
             (&s).write_all(b"\n").unwrap();
         });
