@@ -1,9 +1,9 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 764
+assertion_line: 875
 expression: s
 ---
-"┌ git diff ta49000 m3rge00 · esc closes ───────────────────────────────────────┐"
+"┌ the commits, then git diff ta49000 m3rge00 · esc closes ─────────────────────┐"
 "│+line 80                                                                      │"
 "│+line 81                                                                      │"
 "│+line 82                                                                      │"
@@ -25,5 +25,5 @@ expression: s
 "│+line 98                                                                      │"
 "│+line 99                                                                      │"
 "│+line 100                                                                     │"
-"└ lines 80–100 of 100 ─────────────────────────────────────────────────────────┘"
+"└ lines 104–124 of 124 ────────────────────────────────────────────────────────┘"
 " ↑/↓ pgup/pgdn scroll · home/end · esc close                                    "

@@ -2,7 +2,7 @@
 //! screen the TUI has. Scans the core's source, where every `Problem` text is written.
 
 /// The commands `igris` has today (bare `igris` opens the TUI).
-const COMMANDS: [&str; 5] = ["", "version", "run", "export", "core"];
+const COMMANDS: [&str; 3] = ["", "version", "core"];
 
 fn sources() -> Vec<(String, String)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
