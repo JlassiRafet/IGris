@@ -4,7 +4,7 @@
 
 IGris is a local-first command center for coding agents, written in Rust. It runs, watches and reviews agents such as Claude Code, Codex and ACP-compatible agents from one terminal interface.
 
-> **Status: pre-alpha.** Version 0.1.0 runs a built-in fake agent from start to finish; it doesn't run real agents yet.
+> **Status: pre-alpha.** Version 0.2.0 runs a built-in fake agent from start to finish, asks before it acts and lands its work locally on your yes; it doesn't run real agents yet.
 
 ## What it aims to do
 - **Run each task in its own boundary.** Every agent gets its own git worktree and a per-task sandbox: a private home and temp directories, no access to the rest of your machine, and network only to the hosts it needs.
