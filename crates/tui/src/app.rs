@@ -90,7 +90,7 @@ impl QuitButton {
     }
 }
 
-/// Asked on Ctrl+C twice while tasks run or cards are open; nothing is preselected.
+/// Asked on Ctrl+C twice; nothing is preselected.
 pub struct QuitDialog {
     pub pick: Option<QuitButton>,
 }
@@ -383,9 +383,7 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
             if !m.input.is_empty() {
                 m.input = new_input(m.placeholder());
             } else if prev == Some(Hint::QuitAgain) {
-                if m.running() == 0 && cards::open(m) == 0 {
-                    return Some(Cmd::Exit(Exit::Quit));
-                }
+                // Always asked, even idle, so the core can be stopped from the screen.
                 m.quit = Some(QuitDialog { pick: None });
             } else {
                 m.hint = Some(Hint::QuitAgain);
@@ -679,7 +677,29 @@ pub mod tests {
         assert_eq!(m.hint, None);
         assert_eq!(ctrl(&mut m, 'c'), None);
         assert_eq!(m.hint, Some(Hint::QuitAgain));
-        assert_eq!(ctrl(&mut m, 'c'), Some(Cmd::Exit(Exit::Quit)));
+        assert_eq!(ctrl(&mut m, 'c'), None, "the second press asks");
+        assert!(m.quit.is_some());
+        key(&mut m, KeyCode::Char('q'));
+        assert_eq!(key(&mut m, KeyCode::Enter), Some(Cmd::Exit(Exit::Quit)));
+    }
+
+    #[test]
+    fn an_idle_screen_offers_to_stop_the_core_too() {
+        let mut m = model();
+        assert_eq!(ctrl_c_twice(&mut m), None);
+        assert_eq!(
+            m.quit_buttons(),
+            [QuitButton::Quit, QuitButton::Stay, QuitButton::StopCore]
+        );
+        key(&mut m, KeyCode::Char('x'));
+        assert_eq!(
+            key(&mut m, KeyCode::Enter),
+            Some(Cmd::Send(ClientMsg::Shutdown { keep_tasks: false }))
+        );
+        assert_eq!(
+            update(&mut m, Msg::CoreGone("closed".into())),
+            Some(Cmd::Exit(Exit::Quit))
+        );
     }
 
     #[test]

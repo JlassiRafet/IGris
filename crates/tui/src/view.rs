@@ -912,5 +912,16 @@ mod tests {
         assert!(s.contains("[x] Quit and stop the core"), "{s}");
         assert!(s.contains("esc stays"), "{s}");
         insta::assert_snapshot!("quit_dialog_nothing_running_120x40", s);
+
+        let mut m = model();
+        ctrl_c(&mut m);
+        ctrl_c(&mut m);
+        let s = text(&m, 80, 24);
+        assert!(s.contains("[x] Quit and stop the core"), "{s}");
+        assert!(
+            !s.contains("card waits") && !s.contains("running in the core"),
+            "{s}"
+        );
+        insta::assert_snapshot!("quit_dialog_idle_80x24", s);
     }
 }

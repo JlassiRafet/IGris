@@ -196,9 +196,33 @@ fn keys_then_ctrl_c_twice_quits_restores_and_leaves_the_core_running() {
     p.keys(b"\x03");
     p.wait_for("Press Ctrl+C again to quit.");
     p.keys(b"\x03");
+    // Even idle, it asks: Quit leaves the core running.
+    p.wait_for("[x] Quit and stop the core");
+    p.keys(b"q\r");
     assert_eq!(p.exit_code(), 0);
     p.assert_restored();
     assert!(p.core_answers(), "quitting stopped the core");
+}
+
+/// An idle screen can stop the core without pkill.
+#[test]
+fn an_idle_screen_stops_the_core_from_the_quit_dialog() {
+    let mut p = Pty::open(&[]);
+    p.wait_for("ctrl+c twice to quit");
+    assert!(p.core_answers());
+    p.keys(b"\x03\x03");
+    p.wait_for("Nothing is running.");
+    p.keys(b"x\r");
+    assert_eq!(p.exit_code(), 0);
+    p.assert_restored();
+    let t = Instant::now();
+    while p.core_answers() || p.env.socket().exists() {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "the core is still running"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

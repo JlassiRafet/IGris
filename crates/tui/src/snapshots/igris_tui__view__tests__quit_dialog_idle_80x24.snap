@@ -1,0 +1,29 @@
+---
+source: crates/tui/src/view.rs
+assertion_line: 925
+expression: s
+---
+" IGris 0.x   Home                                                               "
+"────────────────────────────────────────────────────────────────────────────────"
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"    ┏ Quit IGris? ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓    "
+"    ┃Nothing is running. Stopping the core keeps your tasks and cards for  ┃    "
+"    ┃next time.                                                            ┃    "
+"    ┃                                                                      ┃    "
+"    ┃[q] Quit  [s] Stay  [x] Quit and stop the core                        ┃    "
+"    ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛    "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+" ▎  Describe a task…                                                            "
+" ▎ Build · fake                    repo: /home/me/code/app · host, no isolation "
+"────────────────────────────────────────────────────────────────────────────────"
+" ←/→ or a letter picks · ↵ confirm · esc stays                                  "

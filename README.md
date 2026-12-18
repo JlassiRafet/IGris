@@ -74,9 +74,9 @@ To decide later, leave the card open. IGris lands only onto a branch (not a deta
 
 **Automation changes.** If the task adds, changes, renames or deletes a file that runs code (CI workflows, package scripts, git hooks, agent settings), or changes a file's mode, the land card offers **Review automation changes** instead of Land. Review shows those changes and asks you to approve them, for that exact commit. Approving lands nothing; Land then appears on the land card. If the task's branch moves, the approval no longer counts.
 
-**Quitting.** Ctrl+C twice on an empty input quits. If tasks are running or cards are open, IGris asks first:
+**Quitting.** Press Ctrl+C twice on an empty input. IGris says what is still running or waiting, then asks:
 
-- **Quit** leaves them running in the core;
+- **Quit** closes the screen; running tasks keep running in the core;
 - **Stay** keeps the screen open;
 - **Quit and stop the core** is offered when nothing is running. It stops the core; ready tasks and their cards are kept for next time.
 
