@@ -1349,6 +1349,104 @@ async fn a_subscriber_learns_the_commit_before_the_ready_event() {
     );
 }
 
+const NOTHING: &str = "{\"event\": {\"type\": \"text\", \"delta\": \"nothing to do\\n\"}}\n";
+
+async fn until_state(c: &mut Client, want: TaskState) {
+    while task_of(&c.call(ClientMsg::ListTasks).await).state != want {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The problem a request is refused with.
+async fn refusal(c: &mut Client, msg: ClientMsg) -> Problem {
+    let id = c.send(msg).await;
+    loop {
+        match c.recv().await.expect("closed") {
+            CoreMsg::Error {
+                id: Some(i),
+                problem,
+                ..
+            } if i == id => return problem,
+            CoreMsg::Ok { id: i } if i == id => panic!("not refused"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_task_that_already_ended_is_not_an_error() {
+    let e = env(NOTHING);
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "ends")).await).id;
+    until_state(&mut c, TaskState::Ready).await;
+    assert_eq!(
+        c.try_call(ClientMsg::Stop { task: id.clone() })
+            .await
+            .map(|_| ()),
+        Ok(()),
+        "nothing to stop"
+    );
+    until_state(&mut c, TaskState::Ready).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals_never_send_the_user_to_open_igris() {
+    let e = env(NOTHING);
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "ends")).await).id;
+    until_state(&mut c, TaskState::Ready).await;
+    for msg in [
+        ClientMsg::Message {
+            task: id.clone(),
+            text: "hi".into(),
+        },
+        ClientMsg::Stop {
+            task: "no-such-task".into(),
+        },
+        ClientMsg::Subscribe {
+            task: Some("no-such-task".into()),
+            since_seq: 0,
+        },
+        answer("no-such-task:1", Answer::AllowOnce),
+    ] {
+        let p = refusal(&mut c, msg).await;
+        assert!(!p.fix.contains("Open `igris`"), "{p:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_card_shows_the_folder_as_the_worktree_path() {
+    let e = env(&a("p1"));
+    start_core(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "where")).await).id;
+    let req = loop {
+        if let Some(CoreMsg::Card(Card {
+            kind: CardKind::Permission(r),
+            ..
+        })) = sub.recv().await
+        {
+            break r;
+        }
+    };
+    let wt = git(&e.repo, &["worktree", "list", "--porcelain"])
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .find(|p| p.ends_with(&id))
+        .map(PathBuf::from)
+        .expect("the task's worktree");
+    assert_eq!(req.cwd, wt, "the agent said \".\"");
+    c.call(ClientMsg::Stop { task: id }).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_card_opened_before_the_subscribe_is_sent_exactly_once() {
     let e = env(&a("p1"));

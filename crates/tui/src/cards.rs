@@ -299,7 +299,8 @@ fn permission(m: &Model, r: &PermissionRequest) -> Vec<String> {
                 .map(|p| format!("path {}", clean(&p.display().to_string()))),
         ),
     }
-    v.push(format!("in   {}", clean(&r.cwd.display().to_string())));
+    let cwd = crate::view::home_tilde(&r.cwd.display().to_string());
+    v.push(format!("in   {}", clean(&cwd)));
     let place = (m.runs_where)(&crate::app::agent());
     let mut iso = if place.contains("no isolation") {
         "runs on the host (no isolation yet)".to_owned()

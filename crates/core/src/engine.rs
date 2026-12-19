@@ -274,7 +274,9 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                     .set_cost(id, c, estimate, &now())
                     .map_err(|e| e.to_string())?;
             }
-            AgentEvent::Permission(req) => {
+            AgentEvent::Permission(mut req) => {
+                // The folder as a real path: the agent's own is relative to its worktree.
+                req.cwd = wt.path.join(&req.cwd).components().collect();
                 let key = approval_key(&req)?;
                 // IGris's own id: the agent's request id need not be unique.
                 let card = Card {
@@ -397,7 +399,7 @@ pub(crate) fn not_found(task: &str) -> (String, Problem) {
         problem(
             format!("There is no task {task}."),
             "The id is unknown to this core.",
-            "Open `igris`: the Home task list shows every task's id.",
+            "The Home task list shows every task's id.",
         ),
     )
 }
@@ -506,7 +508,7 @@ fn not_running(task: &str) -> (String, Problem) {
         problem(
             format!("Task {task} isn't running."),
             "Only a running task takes messages and answers.",
-            "Open `igris`: the Home task list shows its state.",
+            "The Home task list shows its state.",
         ),
     )
 }
@@ -616,7 +618,7 @@ async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -
                     problem(
                         format!("There is no open card {card}."),
                         "It was answered already, or its task ended.",
-                        "Open `igris`: the Home task list shows what needs you.",
+                        "The Home task list shows what needs you.",
                     ),
                 )
             })?
@@ -690,7 +692,8 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
             .set_state(task, TaskState::Stopped)
             .map(|()| vec![])
             .map_err(store_err),
-        None => Err(not_running(task)),
+        // Already ended: there is nothing to stop, and stopping never fails for it.
+        None => Ok(vec![]),
     }
 }
 

@@ -188,10 +188,10 @@ impl Model {
     }
 
     fn placeholder(&self) -> &'static str {
-        if self.active.is_some() {
-            "Message this task…"
-        } else {
-            HOME_PLACEHOLDER
+        match self.active {
+            Some(_) if self.can_message() => "Message this task…",
+            Some(_) => "This task isn't running.",
+            None => HOME_PLACEHOLDER,
         }
     }
 
@@ -211,15 +211,26 @@ impl Model {
 
     /// Tasks the core is still working on, waiting to start, or waiting on a card.
     pub fn running(&self) -> usize {
-        self.tasks
-            .iter()
-            .filter(|t| {
-                matches!(
-                    t.s.state,
-                    TaskState::Queued | TaskState::Running | TaskState::NeedsYou
-                )
-            })
-            .count()
+        self.tasks.iter().filter(|t| going(t.s.state)).count()
+    }
+
+    /// The shown task tab's state, if it is a task tab.
+    fn active_state(&self) -> Option<TaskState> {
+        let a = self.active.as_ref()?;
+        self.tasks.iter().find(|t| t.s.id == *a).map(|t| t.s.state)
+    }
+
+    /// Esc twice can stop the shown task: only offered when it works (D120).
+    pub fn can_stop(&self) -> bool {
+        self.active_state().is_some_and(going)
+    }
+
+    /// Enter can message the shown task: only its running agent takes messages.
+    pub fn can_message(&self) -> bool {
+        matches!(
+            self.active_state(),
+            Some(TaskState::Running | TaskState::NeedsYou)
+        )
     }
 
     pub fn quit_buttons(&self) -> Vec<QuitButton> {
@@ -232,6 +243,14 @@ impl Model {
 }
 
 const HOME_PLACEHOLDER: &str = "Describe a task…";
+
+/// Still going: waiting to start, working, or waiting on a card.
+fn going(s: TaskState) -> bool {
+    matches!(
+        s,
+        TaskState::Queued | TaskState::Running | TaskState::NeedsYou
+    )
+}
 
 /// Landed and dropped tasks close their tab; they stay in the Home list.
 fn closes_tab(s: TaskState) -> bool {
@@ -248,6 +267,19 @@ fn finished(s: TaskState) -> bool {
 }
 
 pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
+    let cmd = step(m, msg);
+    // A focused card can go without a CardClosed (IGris's own "nothing to land" card goes with
+    // its task): focus and hints then return to the input.
+    if let Focus::Card(id) = &m.focus
+        && !cards::visible(m).iter().any(|c| c.id() == *id)
+    {
+        m.focus = Focus::Input;
+        m.pick = None;
+    }
+    cmd
+}
+
+fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
     match msg {
         Msg::Signal(n) => return Some(Cmd::Exit(Exit::Signal(n))),
         Msg::InputLost => return Some(Cmd::Exit(Exit::InputLost)),
@@ -360,6 +392,9 @@ fn task(m: &mut Model, s: TaskSummary) {
         }
         None => m.tasks.push(Task { s, seen: m.now }),
     }
+    if m.active.as_ref() == Some(&id) {
+        m.input.set_placeholder_text(m.placeholder());
+    }
     if closes_tab(state) {
         m.tabs.retain(|t| *t != id);
         if m.active.as_ref() == Some(&id) {
@@ -413,7 +448,7 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
         KeyCode::Enter => return send(m),
         // Esc twice from the input stops the task (D33): the protocol has no interrupt yet.
         KeyCode::Esc => {
-            if let Some(task) = m.active.clone() {
+            if let Some(task) = m.active.clone().filter(|_| m.can_stop()) {
                 if prev == Some(Hint::StopAgain) {
                     return Some(Cmd::Send(ClientMsg::Stop { task }));
                 }
@@ -590,6 +625,10 @@ fn card_key(m: &mut Model, id: &str, k: KeyEvent) -> Option<Cmd> {
 
 /// Shows a tab. A task's first showing asks the core for its events since the last one seen.
 fn show(m: &mut Model, tab: Option<TaskId>) -> Option<Cmd> {
+    // A notice belongs to the tab it came up in; a broken link is said everywhere.
+    if m.linked {
+        m.notice = None;
+    }
     m.active = tab;
     m.focus = Focus::Input;
     m.pick = None;
@@ -617,7 +656,7 @@ fn scroll(m: &mut Model, by: isize) {
 /// it is a message to that task's agent.
 fn send(m: &mut Model) -> Option<Cmd> {
     let text = m.input.lines().join("\n");
-    if text.trim().is_empty() {
+    if text.trim().is_empty() || (m.active.is_some() && !m.can_message()) {
         return None;
     }
     m.input = new_input(m.placeholder());
@@ -1462,5 +1501,74 @@ pub mod tests {
             Msg::from(CoreMsg::Task(summary("c-1", TaskState::Ready, None, 0))),
         );
         assert_eq!(line(&m, "c-1"), "── ready to land ──");
+    }
+
+    #[test]
+    fn dropping_the_last_card_returns_focus_to_the_input() {
+        let mut m = model();
+        let mut s = summary("t-1", TaskState::Ready, None, 0);
+        s.final_commit = None;
+        update(&mut m, Msg::Tasks(vec![s.clone()]));
+        ctrl(&mut m, 'n');
+        key(&mut m, KeyCode::Char('d'));
+        key(&mut m, KeyCode::Enter);
+        // IGris's own card has no CardClosed: it goes when the task does.
+        s.state = TaskState::Dropped;
+        update(&mut m, Msg::from(CoreMsg::Task(s)));
+        assert_eq!(m.focus, Focus::Input);
+        assert_eq!(m.pick, None);
+    }
+
+    #[test]
+    fn a_task_that_cant_stop_neither_offers_nor_sends_stop() {
+        let mut m = on_task_tab();
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Task(summary(
+                "fix-login-9f3c",
+                TaskState::Stopped,
+                None,
+                0,
+            ))),
+        );
+        assert!(!m.can_stop());
+        assert_eq!(esc(&mut m), None);
+        assert_eq!(esc(&mut m), None, "Esc twice sends no Stop");
+        assert_eq!(m.hint, None, "no \"press Esc again\"");
+        assert_eq!(m.input.placeholder_text(), "This task isn't running.");
+        typed(&mut m, "still there?");
+        assert_eq!(
+            press(&mut m, KeyCode::Enter, KeyModifiers::NONE),
+            None,
+            "no Message"
+        );
+        let mut m = on_task_tab();
+        assert!(m.can_stop(), "a running task can stop");
+        esc(&mut m);
+        assert!(esc(&mut m).is_some());
+    }
+
+    #[test]
+    fn leaving_a_tab_clears_its_notice() {
+        let mut m = on_task_tab();
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Error {
+                id: Some(3),
+                code: "busy".into(),
+                problem: Problem {
+                    what: "Task fix-login-9f3c is still preparing.".into(),
+                    why: "x".into(),
+                    fix: "Try again in a moment.".into(),
+                },
+            }),
+        );
+        assert!(m.notice.is_some());
+        press(&mut m, KeyCode::Char('1'), KeyModifiers::ALT);
+        assert_eq!(m.notice, None);
+        // A broken link stays said wherever you go.
+        update(&mut m, Msg::CoreGone("eof".into()));
+        press(&mut m, KeyCode::Char('2'), KeyModifiers::ALT);
+        assert!(m.notice.is_some());
     }
 }
