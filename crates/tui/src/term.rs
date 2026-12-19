@@ -2,14 +2,17 @@
 //! because that returns with raw mode still on when entering the alternate screen fails.
 
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,16 +22,23 @@ pub enum Step {
     BracketedPaste,
     Mouse,
     HideCursor,
+    /// The kitty keyboard protocol's "disambiguate" flag, so Shift+Enter isn't Enter; only for
+    /// a terminal that says it has it. After the alternate screen: kitty keeps a stack per screen.
+    Keys,
 }
 
 /// In setup order; restore runs them backwards.
-pub const STEPS: [Step; 5] = [
+pub const STEPS: [Step; 6] = [
     Step::RawMode,
     Step::AltScreen,
     Step::BracketedPaste,
     Step::Mouse,
     Step::HideCursor,
+    Step::Keys,
 ];
+
+/// Whether `Keys` pushed the flags: the panic hook's restore pops only what was pushed, once.
+static KEYS_PUSHED: AtomicBool = AtomicBool::new(false);
 
 pub trait Ops {
     fn apply(&mut self, s: Step) -> io::Result<()>;
@@ -46,6 +56,19 @@ impl<W: Write> Ops for Real<W> {
             Step::BracketedPaste => execute!(self.0, EnableBracketedPaste),
             Step::Mouse => execute!(self.0, EnableMouseCapture),
             Step::HideCursor => execute!(self.0, Hide),
+            Step::Keys => {
+                // A terminal that doesn't answer the query gets nothing new.
+                if supports_keyboard_enhancement().unwrap_or(false) {
+                    execute!(
+                        self.0,
+                        PushKeyboardEnhancementFlags(
+                            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        )
+                    )?;
+                    KEYS_PUSHED.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -56,6 +79,10 @@ impl<W: Write> Ops for Real<W> {
             Step::BracketedPaste => execute!(self.0, DisableBracketedPaste),
             Step::Mouse => execute!(self.0, DisableMouseCapture),
             Step::HideCursor => execute!(self.0, Show),
+            Step::Keys if KEYS_PUSHED.swap(false, Ordering::SeqCst) => {
+                execute!(self.0, PopKeyboardEnhancementFlags)
+            }
+            Step::Keys => Ok(()),
         }
     }
 }
