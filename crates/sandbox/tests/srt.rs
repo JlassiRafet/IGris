@@ -596,6 +596,7 @@ async fn sys_is_hidden_and_what_stays_visible_is_recorded() {
                [ -f "$f" ] && head -c1 "$f" >/dev/null 2>&1 && printf '%s ' "$b"; done)"
            echo "proc/net/dev: $(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | tr '\n' ' ')"
            (echo 1 > /proc/sys/kernel/ns_last_pid) 2>/dev/null && echo "proc/sys: WRITTEN"
+           unshare -Ur true 2>/dev/null && echo "nested userns: ALLOWED"
            echo "hostname: $(cat /proc/sys/kernel/hostname)"
            echo "mounts: $(wc -l < /proc/mounts)"
            grep -E '^(NoNewPrivs|Seccomp|CapEff):' /proc/self/status"#,
@@ -608,6 +609,7 @@ async fn sys_is_hidden_and_what_stays_visible_is_recorded() {
     // Its own network namespace: no host interface, even through /proc.
     assert!(out.lines().any(|l| l == "proc/net/dev: lo "), "{out}");
     assert!(!out.contains("proc/sys: WRITTEN"), "{out}");
+    assert!(!out.contains("nested userns: ALLOWED"), "{out}");
     assert!(out.contains("NoNewPrivs:\t1"), "{out}");
     assert!(out.contains("Seccomp:\t2"), "{out}");
     assert!(out.contains("CapEff:\t0000000000000000"), "{out}");

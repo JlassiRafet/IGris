@@ -33,20 +33,23 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -yq bubblewrap socat ripgrep
           restricted=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)
           echo "apparmor_restrict_unprivileged_userns=$restricted"
-          ls /etc/apparmor.d | grep -i bwrap || echo "no bwrap profile shipped"
-          # Ubuntu 24.04 and later strip capabilities from user namespaces that unprofiled
-          # programs create. bwrap and srt's seccomp helper (which makes a nested one) each need
-          # them: grant `userns` to those two binaries alone, by exact path. The limit stays on
-          # for everything else, and the sandbox keeps its own network.
+          # Ubuntu 24.04 and later strip capabilities from user namespaces that programs
+          # without an AppArmor profile create. Ubuntu's own `bwrap-userns-restrict` lets bwrap
+          # create one but stacks everything bwrap runs under `unpriv_bwrap`, with no
+          # capabilities, and srt's seccomp helper needs a nested namespace with them. Keep
+          # Ubuntu's profile and the system-wide limit as they are; route that one helper, by
+          # exact path, to a profile of its own that may create a user namespace. What the
+          # helper then runs (the agent) gets no such grant, and the sandbox keeps its own network.
           if [ "$restricted" = 1 ]; then
+            sudo aa-status | grep -E "bwrap" || true
             helper=$(realpath crates/sandbox/srt/node_modules/@anthropic-ai/sandbox-runtime/vendor/seccomp/x64/apply-seccomp)
-            for p in "igris-bwrap $(command -v bwrap)" "igris-srt-seccomp $helper"; do
-              set -- $p
-              test -x "$2"
-              printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
-                "profile $1 $2 flags=(unconfined) {" '  userns,' '}' | sudo tee "/etc/apparmor.d/$1"
-              sudo apparmor_parser -r "/etc/apparmor.d/$1"
-            done
+            test -x "$helper"
+            printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+              "profile igris-srt-seccomp $helper flags=(unconfined) {" '  userns,' '}' |
+              sudo tee /etc/apparmor.d/igris-srt-seccomp
+            sudo apparmor_parser -r /etc/apparmor.d/igris-srt-seccomp
+            echo "$helper px -> igris-srt-seccomp," | sudo tee -a /etc/apparmor.d/local/bwrap-userns-restrict
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
           fi
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
