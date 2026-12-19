@@ -82,23 +82,36 @@ pub fn view(m: &Model, f: &mut Frame) {
     status_line(m, f, status);
     f.render_widget(Line::from(rule.as_str()), rule2);
     let has_cards = !cards::visible(m).is_empty();
-    let hint = match m.hint {
-        _ if m.quit.is_some() => " ←/→ or a letter picks · ↵ confirm · esc stays",
-        _ if m.overlay.is_some() => " ↑/↓ pgup/pgdn scroll · home/end · esc close",
+    // A task tab offers only what works now (D120): a message needs its running agent, a
+    // stop a task that is still going.
+    let task_tab = || {
+        let parts = [
+            (m.can_message(), "↵ message"),
+            (has_cards, "ctrl+n go to card"),
+            (m.can_stop(), "esc twice: stop task"),
+            (!has_cards, "pgup/pgdn scroll"),
+            (true, "ctrl+c twice to quit"),
+        ];
+        let on: Vec<&str> = parts.iter().filter(|p| p.0).map(|p| p.1).collect();
+        format!(" {}", on.join(" · "))
+    };
+    let hint: String = match m.hint {
+        _ if m.quit.is_some() => " ←/→ or a letter picks · ↵ confirm · esc stays".into(),
+        _ if m.overlay.is_some() => " ↑/↓ pgup/pgdn scroll · home/end · esc close".into(),
         _ if matches!(m.focus, Focus::Card(_)) => {
-            " ←/→ or a letter picks · ↵ confirm · ↑/↓ other cards · esc back to the input"
+            " ←/→ or a letter picks · ↵ confirm · ↑/↓ other cards · esc back to the input".into()
         }
-        None if has_cards && m.active.is_some() => {
-            " ↵ message · ctrl+n go to card · esc twice: stop task · ctrl+c twice to quit"
+        None if m.active.is_some() => task_tab(),
+        None if has_cards => {
+            " ↵ send · ctrl+n go to card · ctrl+←/→ tabs · ctrl+c twice to quit".into()
         }
-        None if has_cards => " ↵ send · ctrl+n go to card · ctrl+←/→ tabs · ctrl+c twice to quit",
-        None if m.active.is_some() => {
-            " ↵ message · esc twice: stop task · pgup/pgdn scroll · ctrl+c twice to quit"
+        None => " ↵ send · alt+↵ new line · shift+tab mode · ctrl+←/→ tabs · ctrl+c twice to quit"
+            .into(),
+        Some(Hint::StopAgain) => " Press Esc again to stop this task (Stop task).".into(),
+        Some(Hint::QuitAgain) => " Press Ctrl+C again to quit.".into(),
+        Some(Hint::NoSuspend) => {
+            " Ctrl+Z does nothing yet; suspend comes in a later version.".into()
         }
-        None => " ↵ send · alt+↵ new line · shift+tab mode · ctrl+←/→ tabs · ctrl+c twice to quit",
-        Some(Hint::StopAgain) => " Press Esc again to stop this task (Stop task).",
-        Some(Hint::QuitAgain) => " Press Ctrl+C again to quit.",
-        Some(Hint::NoSuspend) => " Ctrl+Z does nothing yet; suspend comes in a later version.",
     };
     f.render_widget(Line::from(hint), hints);
     if let Some(o) = &m.overlay {
@@ -471,9 +484,15 @@ fn tail(s: &str, w: usize) -> String {
     out.into_iter().collect()
 }
 
-fn home_tilde(path: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(h) if !h.is_empty() && path.starts_with(&h) => format!("~{}", &path[h.len()..]),
+/// `~` for the home folder, whole folder names only (`/home/me2` is not under `/home/me`).
+pub(crate) fn home_tilde(path: &str) -> String {
+    tilde(path, &std::env::var("HOME").unwrap_or_default())
+}
+
+fn tilde(path: &str, home: &str) -> String {
+    match std::path::Path::new(path).strip_prefix(home) {
+        Ok(rest) if !home.is_empty() && rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) if !home.is_empty() => format!("~/{}", rest.display()),
         _ => path.to_owned(),
     }
 }
@@ -839,6 +858,38 @@ mod tests {
             );
             assert!(!s.contains("IGris 0.x"), "{w}×{h}");
         }
+    }
+
+    #[test]
+    fn tilde_takes_only_whole_folder_names() {
+        assert_eq!(tilde("/home/me/s7/repo", "/home/me"), "~/s7/repo");
+        assert_eq!(tilde("/home/me", "/home/me"), "~");
+        assert_eq!(tilde("/home/me2/repo", "/home/me"), "/home/me2/repo");
+        assert_eq!(tilde("/srv/repo", ""), "/srv/repo");
+    }
+
+    #[test]
+    fn a_stopped_task_tab_offers_neither_message_nor_stop() {
+        let mut m = model();
+        update(
+            &mut m,
+            Msg::Tasks(vec![summary("t-1", TaskState::Running, None, 0)]),
+        );
+        crate::app::tests::press(&mut m, KeyCode::Char('2'), KeyModifiers::ALT);
+        let hint = |m: &Model| text(m, 100, 30).lines().last().unwrap().to_owned();
+        assert!(hint(&m).contains("esc twice: stop task"), "{}", hint(&m));
+        update(
+            &mut m,
+            Msg::from(igris_contracts::CoreMsg::Task(summary(
+                "t-1",
+                TaskState::Stopped,
+                None,
+                0,
+            ))),
+        );
+        let h = hint(&m);
+        assert!(!h.contains("stop task") && !h.contains("message"), "{h}");
+        assert!(h.contains("pgup/pgdn scroll"), "{h}");
     }
 
     fn task_tab() -> Model {
