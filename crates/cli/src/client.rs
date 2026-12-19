@@ -29,6 +29,11 @@ pub async fn connect() -> Result<(), Problem> {
             wait_for(&sock).await?
         }
     };
+    hello(stream).await
+}
+
+/// Says hello in this version's protocol and waits for the core's answer.
+async fn hello(stream: UnixStream) -> Result<(), Problem> {
     let (r, mut w) = stream.into_split();
     let hello = Request {
         id: 1,
@@ -49,6 +54,10 @@ pub async fn connect() -> Result<(), Problem> {
             .ok_or_else(|| gone("the connection closed".into()))?;
         match serde_json::from_str(&line).map_err(|e| gone(e.to_string()))? {
             CoreMsg::Ok { id: 1 } => return Ok(()),
+            // The old core's own fix names no way to stop it.
+            CoreMsg::Error { code, .. } if code == "proto" => {
+                return Err(igris_tui::proto_mismatch());
+            }
             CoreMsg::Error { problem, .. } => return Err(problem),
             _ => {}
         }
@@ -105,4 +114,34 @@ fn gone(why: String) -> Problem {
         why,
         "Run `igris` again; tasks keep running in the core.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, Write};
+
+    use super::*;
+
+    /// A 0.2 core refuses a newer client with its own fix, which names no way to stop it.
+    #[test]
+    fn a_core_from_another_version_gets_a_fix_that_names_how_to_stop_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("core.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&s).read_line(&mut line).unwrap();
+            let refusal = r#"{"type":"error","id":1,"code":"proto","problem":{"what":"This client speaks protocol 3; the core speaks 2.","why":"The client and the core come from different IGris versions.","fix":"Restart the core with the same igris binary (quit tasks first), or update IGris."}}"#;
+            writeln!(&s, "{refusal}").unwrap();
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let p = rt
+            .block_on(async { hello(UnixStream::connect(&sock).await.unwrap()).await })
+            .unwrap_err();
+        assert!(p.fix.contains("pkill -f \"igris core\""), "{p:?}");
+    }
 }

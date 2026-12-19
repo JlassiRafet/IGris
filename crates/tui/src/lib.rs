@@ -19,6 +19,7 @@ use ratatui::backend::CrosstermBackend;
 
 pub use app::Exit;
 use app::{Cmd, Model, Msg, update};
+pub use link::proto_mismatch;
 use view::view;
 
 /// Runs the screens until the user quits or a signal arrives; the terminal is restored on
