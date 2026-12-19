@@ -344,6 +344,10 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                 sh.store()
                     .set_final_commit(id, &c, &now())
                     .map_err(|e| e.to_string())?;
+                // Sent before Ready, so a client that sees Ready knows there is something to land.
+                if let Ok(s) = sh.summary(id) {
+                    let _ = sh.tx.send(CoreMsg::Task(s));
+                }
                 sh.emit(
                     id,
                     TaskEvent::Note(format!("Committed {c} on {}.", wt.branch)),

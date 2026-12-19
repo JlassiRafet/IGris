@@ -1,7 +1,7 @@
 //! A task's live log, built from its events. Every agent or repo string goes through
 //! `igris_core::text::clean`, the one sanitizer, before it is stored.
 
-use igris_contracts::{AgentEvent, CheckState, TaskEvent, ToolKind, TurnOutcome};
+use igris_contracts::{AgentEvent, CheckState, TaskEvent, TaskState, ToolKind, TurnOutcome};
 use igris_core::text::clean;
 
 use crate::view::{overall_words, words};
@@ -35,6 +35,8 @@ pub struct Log {
     pub subscribed: bool,
     /// The last agent line is still being streamed.
     open: bool,
+    /// The entry of the Ready step: a task reaches Ready once.
+    ready: Option<usize>,
 }
 
 impl Log {
@@ -46,7 +48,12 @@ impl Log {
         match ev {
             TaskEvent::Agent(AgentEvent::Text { delta }) => return self.text(delta),
             TaskEvent::Agent(a) => self.agent(a),
-            TaskEvent::State(s) => self.igris(format!("── {} ──", words(*s, None))),
+            TaskEvent::State(s) => {
+                if *s == TaskState::Ready {
+                    self.ready = Some(self.entries.len());
+                }
+                self.igris(format!("── {} ──", words(*s, None)));
+            }
             TaskEvent::Criteria(items) => {
                 self.igris(format!("── criteria ── {}", items.len()));
                 for (i, c) in items.iter().enumerate() {
@@ -79,6 +86,19 @@ impl Log {
             TaskEvent::Note(n) => self.detail(clean(n)),
         }
         self.open = false;
+    }
+
+    /// Words the Ready step as the row does, from the task's latest summary, whichever of the
+    /// two arrives first.
+    pub fn ready_commit(&mut self, has_commit: bool) {
+        if let Some(e) = self.ready.and_then(|i| self.entries.get_mut(i)) {
+            e.text = if has_commit {
+                "── ready to land ──"
+            } else {
+                "── ready · nothing to land ──"
+            }
+            .into();
+        }
     }
 
     /// Your own message, shown as sent.
