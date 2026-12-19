@@ -1,3 +1,4 @@
+mod approve;
 mod client;
 mod out;
 
@@ -25,6 +26,13 @@ enum Command {
     /// Run the background core
     #[command(hide = true)]
     Core,
+    /// Answer Claude's permission prompts through a task's mailbox (an MCP stdio server)
+    #[command(hide = true)]
+    McpApprove {
+        /// The task's mailbox folder, holding req/ and ans/
+        #[arg(long)]
+        mailbox: std::path::PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -40,6 +48,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::McpApprove { mailbox }) => approve::main(&mailbox),
         None => tui(),
     }
 }
