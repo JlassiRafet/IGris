@@ -141,13 +141,18 @@ fn mismatch(tx: &Sender<Msg>) -> String {
     let _ = tx.send(Msg::from(CoreMsg::Error {
         id: None,
         code: "proto".into(),
-        problem: Problem {
-            what: format!("This IGris speaks protocol {PROTO}; the running core doesn't."),
-            why: "The core was started by a different IGris version.".into(),
-            fix: "Stop the old core with `pkill -f \"igris core\"` (its running tasks stop too), then run `igris` again.".into(),
-        },
+        problem: proto_mismatch(),
     }));
     String::new()
+}
+
+/// A core left running by another IGris version, and how to get past it.
+pub fn proto_mismatch() -> Problem {
+    Problem {
+        what: format!("This IGris speaks protocol {PROTO}; the running core doesn't."),
+        why: "The core was started by a different IGris version.".into(),
+        fix: "Stop the old core with `pkill -f \"igris core\"` (its running tasks stop too), then run `igris` again.".into(),
+    }
 }
 
 #[cfg(test)]
