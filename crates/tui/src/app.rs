@@ -286,10 +286,26 @@ pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
             m.tasks = list.into_iter().map(|s| Task { s, seen: m.now }).collect();
         }
         Msg::Core(c) => match *c {
-            CoreMsg::Task(s) => task(m, s),
+            CoreMsg::Task(s) => {
+                if let Some(l) = m.logs.get_mut(&s.id) {
+                    l.ready_commit(s.final_commit.is_some());
+                }
+                task(m, s)
+            }
             CoreMsg::Event {
                 task, seq, event, ..
-            } => m.logs.entry(task).or_default().event(seq, &event),
+            } => {
+                let commit = m
+                    .tasks
+                    .iter()
+                    .find(|t| t.s.id == task)
+                    .map(|t| t.s.final_commit.is_some());
+                let log = m.logs.entry(task).or_default();
+                log.event(seq, &event);
+                if let Some(c) = commit {
+                    log.ready_commit(c);
+                }
+            }
             // Both subscriptions can send the same open card; it shows once.
             CoreMsg::Card(c) => {
                 if !m.cards.iter().any(|k| k.id == c.id) {
@@ -1407,5 +1423,44 @@ pub mod tests {
                 "Move or remove those files, then land again.",
             ]
         );
+    }
+
+    #[test]
+    fn the_ready_line_says_nothing_to_land_without_a_commit() {
+        let ready = |m: &mut Model, id: &str, seq| {
+            update(
+                m,
+                Msg::from(CoreMsg::Event {
+                    task: id.into(),
+                    seq,
+                    at: "t".into(),
+                    event: igris_contracts::TaskEvent::State(TaskState::Ready),
+                }),
+            )
+        };
+        let line = |m: &Model, id: &str| m.logs[id].entries.last().unwrap().text.clone();
+        let mut m = model();
+        // No commit, the summary after the event.
+        let mut none = summary("a-1", TaskState::Ready, None, 0);
+        none.final_commit = None;
+        ready(&mut m, "a-1", 3);
+        update(&mut m, Msg::from(CoreMsg::Task(none)));
+        assert_eq!(line(&m, "a-1"), "── ready · nothing to land ──");
+        // A commit, the summary before the event.
+        let b = |state| summary("b-1", state, None, 0);
+        update(&mut m, Msg::from(CoreMsg::Task(b(TaskState::Ready))));
+        ready(&mut m, "b-1", 5);
+        assert_eq!(line(&m, "b-1"), "── ready to land ──");
+        // A commit, but the event comes while the TUI still holds the running summary.
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Task(summary("c-1", TaskState::Running, None, 0))),
+        );
+        ready(&mut m, "c-1", 2);
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Task(summary("c-1", TaskState::Ready, None, 0))),
+        );
+        assert_eq!(line(&m, "c-1"), "── ready to land ──");
     }
 }

@@ -1319,6 +1319,37 @@ async fn a_task_without_a_commit_gets_no_land_card() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_subscriber_learns_the_commit_before_the_ready_event() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "commit first")).await).id;
+    let mut commit = None;
+    loop {
+        match sub.recv().await.expect("closed") {
+            CoreMsg::Task(s) if s.id == id => commit = s.final_commit,
+            CoreMsg::Event {
+                task,
+                event: TaskEvent::State(TaskState::Ready),
+                ..
+            } if task == id => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        commit,
+        Some(git(&e.repo, &["rev-parse", &format!("igris/{id}")])),
+        "the summary with the commit comes before Ready"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_card_opened_before_the_subscribe_is_sent_exactly_once() {
     let e = env(&a("p1"));
     start_core(&e.cfg).await;
