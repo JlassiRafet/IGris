@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-22.04, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -26,31 +26,14 @@ jobs:
           node-version: 24
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: crates/sandbox/srt
-      - name: srt's Linux tools, and Ubuntu's AppArmor limit on user namespaces
-        # Only on GitHub's own runners: a fresh VM per job, so the AppArmor change dies with it.
+      # srt's Linux tools. Changes nothing about AppArmor: on ubuntu-latest the system's
+      # user-namespace limit stays on and the tests check that srt then refuses and runs
+      # nothing; ubuntu-22.04 has no such limit and runs every test inside srt.
+      - name: srt's Linux tools
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -q && sudo apt-get install -yq bubblewrap socat ripgrep
-          restricted=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)
-          echo "apparmor_restrict_unprivileged_userns=$restricted"
-          # Ubuntu 24.04 and later strip capabilities from user namespaces that programs
-          # without an AppArmor profile create. Ubuntu's own `bwrap-userns-restrict` lets bwrap
-          # create one but stacks everything bwrap runs under `unpriv_bwrap`, with no
-          # capabilities, and srt's seccomp helper needs a nested namespace with them. Keep
-          # Ubuntu's profile and the system-wide limit as they are; route that one helper, by
-          # exact path, to a profile of its own that may create a user namespace. What the
-          # helper then runs (the agent) gets no such grant, and the sandbox keeps its own network.
-          if [ "$restricted" = 1 ]; then
-            sudo aa-status | grep -E "bwrap" || true
-            helper=$(realpath crates/sandbox/srt/node_modules/@anthropic-ai/sandbox-runtime/vendor/seccomp/x64/apply-seccomp)
-            test -x "$helper"
-            printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
-              "profile igris-srt-seccomp $helper flags=(unconfined) {" '  userns,' '}' |
-              sudo tee /etc/apparmor.d/igris-srt-seccomp
-            sudo apparmor_parser -r /etc/apparmor.d/igris-srt-seccomp
-            echo "$helper px -> igris-srt-seccomp," | sudo tee -a /etc/apparmor.d/local/bwrap-userns-restrict
-            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
-          fi
+          echo "bwrap $(bwrap --version); apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

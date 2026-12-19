@@ -436,7 +436,55 @@ fn installed() -> Option<Srt> {
         eprintln!("skipped: the pinned srt is not installed (npm ci in crates/sandbox/srt)");
         return None;
     }
+    if userns_limited() {
+        eprintln!(
+            "skipped: AppArmor limits user namespaces here, so srt can't run (see the next test)"
+        );
+        return None;
+    }
     Some(Srt::at(&bin).unwrap())
+}
+
+/// Ubuntu 24.04 and later: programs get user namespaces without capabilities, and srt's
+/// seccomp helper needs a nested one with them.
+fn userns_limited() -> bool {
+    fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|v| v.trim() == "1")
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn under_apparmors_user_namespace_limit_srt_refuses_and_runs_nothing() {
+    if !userns_limited() {
+        eprintln!("skipped: no AppArmor user-namespace limit here");
+        return;
+    }
+    let s = Srt::at(&Path::new(env!("CARGO_MANIFEST_DIR")).join("srt/node_modules/.bin/srt"))
+        .expect("the pinned srt must be installed");
+    let t = task(&s, &[], vec![]);
+    let args: Vec<OsString> = vec!["-c".into(), "echo ran > ran".into()];
+    let mut g = s
+        .spawn(
+            &t.settings,
+            &t.policy,
+            Path::new("/bin/bash"),
+            &args,
+            &Secrets::default(),
+            GRACE,
+        )
+        .unwrap();
+    let mut err = String::new();
+    g.child()
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .await
+        .unwrap();
+    let status = g.wait(LIMIT).await.unwrap().unwrap();
+    eprintln!("srt under the limit: {status}: {err}");
+    assert!(!status.success(), "srt ran under the limit");
+    assert!(!t.policy.worktree.join("ran").exists(), "the command ran");
 }
 
 struct Task {
