@@ -17,7 +17,8 @@ struct Pty {
     env: common::Env,
     master: Box<dyn MasterPty + Send>,
     slave: Box<dyn SlavePty + Send>,
-    writer: Box<dyn Write + Send>,
+    /// Shared with the reader thread, which answers the terminal's queries.
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     /// The screen, and every byte the terminal received.
     out: Arc<Mutex<(vt100::Parser, Vec<u8>)>>,
     child: Box<dyn Child + Send + Sync>,
@@ -31,7 +32,18 @@ impl Pty {
     }
 
     /// `ctty`: make the PTY igris's controlling terminal, which a resize (SIGWINCH) needs.
-    fn start(recording: &str, extra: &[(&str, &str)], (rows, cols): (u16, u16), ctty: bool) -> Pty {
+    fn start(recording: &str, extra: &[(&str, &str)], size: (u16, u16), ctty: bool) -> Pty {
+        Pty::start_as(recording, extra, size, ctty, false)
+    }
+
+    /// `kitty`: the terminal says it has the kitty keyboard protocol, as kitty does.
+    fn start_as(
+        recording: &str,
+        extra: &[(&str, &str)],
+        (rows, cols): (u16, u16),
+        ctty: bool,
+        kitty: bool,
+    ) -> Pty {
         let env = common::env(recording);
         let pair = native_pty_system().openpty(size(rows, cols)).unwrap();
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_igris"));
@@ -52,15 +64,31 @@ impl Pty {
         )));
         let mut reader = pair.master.try_clone_reader().unwrap();
         let sink = out.clone();
+        let writer = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
+        let replies = writer.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
+            let mut answered = 0;
             while let Ok(n @ 1..) = reader.read(&mut buf) {
                 let mut o = sink.lock().unwrap();
                 o.0.process(&buf[..n]);
                 o.1.extend_from_slice(&buf[..n]);
+                // A real terminal answers the device-attributes query (and kitty the keyboard
+                // flags query before it); vt100 doesn't, so this does.
+                let asked = count(&o.1, b"\x1b[c");
+                drop(o);
+                while answered < asked {
+                    answered += 1;
+                    let reply: &[u8] = if kitty {
+                        b"\x1b[?0u\x1b[?62c"
+                    } else {
+                        b"\x1b[?62c"
+                    };
+                    let mut w = replies.lock().unwrap();
+                    let _ = w.write_all(reply).and_then(|()| w.flush());
+                }
             }
         });
-        let writer = pair.master.take_writer().unwrap();
         Pty {
             env,
             master: pair.master,
@@ -98,8 +126,14 @@ impl Pty {
     }
 
     fn keys(&mut self, bytes: &[u8]) {
-        self.writer.write_all(bytes).unwrap();
-        self.writer.flush().unwrap();
+        let mut w = self.writer.lock().unwrap();
+        w.write_all(bytes).unwrap();
+        w.flush().unwrap();
+    }
+
+    /// How many times igris wrote `seq` to the terminal.
+    fn sent(&self, seq: &[u8]) -> usize {
+        count(&self.out.lock().unwrap().1, seq)
     }
 
     fn exit_code(&mut self) -> u32 {
@@ -145,6 +179,11 @@ impl Pty {
             assert!(flags.iter().any(|w| w == f), "{f} is off: {flags:?}");
             assert!(!flags.iter().any(|w| *w == format!("-{f}")), "{f} is off");
         }
+        assert_eq!(
+            self.sent(b"\x1b[>1u"),
+            self.sent(b"\x1b[<1u"),
+            "kitty keyboard flags pushed and not popped"
+        );
         let o = self.out.lock().unwrap();
         let s = o.0.screen();
         assert!(!s.alternate_screen(), "still on the alternate screen");
@@ -160,6 +199,10 @@ impl Pty {
     fn core_answers(&self) -> bool {
         UnixStream::connect(self.env.socket()).is_ok()
     }
+}
+
+fn count(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
 }
 
 fn size(rows: u16, cols: u16) -> PtySize {
@@ -231,6 +274,55 @@ fn a_panic_restores_the_terminal_and_prints_its_message() {
     assert_eq!(p.exit_code(), 101);
     p.assert_restored();
     p.wait_for("IGRIS_TEST_PANIC is set");
+}
+
+/// kitty sends Shift+Enter as Enter unless asked for its keyboard protocol; igris asks only a
+/// terminal that says it has it, and gives the terminal back as it found it.
+#[test]
+fn a_kitty_terminal_gets_shift_enter_as_a_new_line_and_its_keys_back() {
+    let mut p = Pty::start_as("", &[], (ROWS, COLS), false, true);
+    p.wait_for("ctrl+c twice to quit");
+    assert_eq!(p.sent(b"\x1b[>1u"), 1, "keyboard flags not asked for");
+    p.keys(b"first");
+    p.keys(b"\x1b[13;2u");
+    p.keys(b"second");
+    p.wait_for("\u{258e} second");
+    assert!(p.screen().contains("\u{258e} first"), "{}", p.screen());
+    assert!(!p.screen().contains("Tasks"), "Shift+Enter sent the task");
+    p.keys(b"\x03");
+    p.wait_for("Describe a task");
+    p.keys(b"\x03\x03");
+    p.wait_for("[x] Quit and stop the core");
+    p.keys(b"q\r");
+    assert_eq!(p.exit_code(), 0);
+    p.assert_restored();
+    assert_eq!(p.sent(b"\x1b[<1u"), 1);
+}
+
+#[test]
+fn a_terminal_without_the_kitty_protocol_is_never_sent_it() {
+    let mut p = Pty::open(&[]);
+    p.wait_for("ctrl+c twice to quit");
+    p.keys(b"\x03\x03");
+    p.wait_for("[x] Quit and stop the core");
+    p.keys(b"q\r");
+    assert_eq!(p.exit_code(), 0);
+    p.assert_restored();
+    assert_eq!((p.sent(b"\x1b[>1u"), p.sent(b"\x1b[<1u")), (0, 0));
+}
+
+#[test]
+fn a_panic_or_a_signal_gives_kitty_its_keys_back() {
+    let mut p = Pty::start_as("", &[("IGRIS_TEST_PANIC", "1")], (ROWS, COLS), false, true);
+    assert_eq!(p.exit_code(), 101);
+    p.assert_restored();
+    assert_eq!(p.sent(b"\x1b[>1u"), 1);
+    let mut p = Pty::start_as("", &[], (ROWS, COLS), false, true);
+    p.wait_for("ctrl+c twice to quit");
+    p.signal("-TERM");
+    assert_eq!(p.exit_code(), 143);
+    p.assert_restored();
+    assert_eq!(p.sent(b"\x1b[>1u"), 1);
 }
 
 #[test]
