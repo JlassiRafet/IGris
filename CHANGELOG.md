@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-19
+
+### Added
+
+- Open a terminal screen from bare `igris`, with safe terminal restore
+- Home with the task list, the input box and the wordmark
+- Task tab with the live log
+- Cards in the TUI, with the land card's diff and the automation approval
+- Quit dialog; remove igris run and igris export
+- An idle screen offers to stop the core too
+
+### Fixed
+
+- Wait for the core's answer to hello before other requests
+- Status line, nothing-to-land row and elapsed time after reopening
+- Compact Home wordmark that stays put, without the plume
+- The log's Ready line says when there is nothing to land
+- Focus, stop, hints and the card folder after hands-on testing
+- Shift+Enter adds a line in kitty
+- A 0.2.0 core's refusal says how to stop it
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
@@ -40,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Decide the single running core with a file lock
 
+[0.3.0]: https://github.com/JlassiRafet/IGris/compare/v0.2.0..v0.3.0
 [0.2.0]: https://github.com/JlassiRafet/IGris/compare/v0.1.1..v0.2.0
 [0.1.1]: https://github.com/JlassiRafet/IGris/compare/v0.1.0..v0.1.1
 [0.1.0]: https://github.com/JlassiRafet/IGris/tree/v0.1.0
