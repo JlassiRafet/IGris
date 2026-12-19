@@ -1,0 +1,345 @@
+//! Runs a child inside srt (Anthropic's sandbox runtime: bubblewrap on Linux, Seatbelt on
+//! macOS) with a per-task policy:
+//!
+//! - root-deny: nothing is readable but the OS carve-outs below and the task's own paths; the
+//!   worktree, the task's `req/` and its home are the only writable paths;
+//! - on Linux `/sys` is denied too (srt leaves the host's in view otherwise);
+//! - srt starts from a cleared environment, and the child gets a private `HOME`, XDG folders
+//!   and `TMPDIR` inside the task home;
+//! - no network but the listed hosts, through srt's proxy;
+//! - a secret reaches srt only if srt masks it, injected only at exact listed hosts.
+//!
+//! There is no path around srt here: if srt can't set the sandbox up, it refuses to run.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use igris_contracts::Secrets;
+use serde_json::{Value, json};
+use tokio::process::Command;
+
+use crate::paths::Root;
+use crate::process::Group;
+
+/// The npm package and the one version IGris has tested (never `latest`).
+pub const PACKAGE: &str = "@anthropic-ai/sandbox-runtime";
+pub const VERSION: &str = "0.0.83";
+
+/// System paths a Linux child may read. `/proc` and `/dev` are srt's own (the sandbox's
+/// processes; 14 standard devices).
+const LINUX_READ: &[&str] = &[
+    "/usr",
+    "/etc/ssl",
+    "/etc/ca-certificates",
+    "/etc/hosts",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/nsswitch.conf",
+    "/etc/localtime",
+    "/etc/ld.so.cache",
+    "/etc/resolv.conf",
+];
+
+/// srt 0.0.83 validates its settings with zod 3, which walks every element of a list before
+/// any size check (GHSA-mrhx-c7xc-m3w5). IGris writes the file, and keeps it small: at most
+/// `MAX_LIST` entries in any list it fills, and `MAX_SETTINGS` bytes in all.
+pub const MAX_LIST: usize = 64;
+pub const MAX_SETTINGS: usize = 64 * 1024;
+
+/// macOS's own list (Seatbelt), not a copy of Linux's.
+const MACOS_READ: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/System",
+    "/Library",
+    "/private/etc",
+    "/etc",
+    "/dev",
+    "/private/var/db/dyld",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Linux,
+    Macos,
+}
+
+impl Os {
+    pub fn current() -> Os {
+        if cfg!(target_os = "macos") {
+            Os::Macos
+        } else {
+            Os::Linux
+        }
+    }
+}
+
+/// An environment variable srt replaces with a sentinel inside, and swaps back only in
+/// requests to `inject_hosts`, each an exact host from the policy's `hosts`.
+#[derive(Clone, Debug)]
+pub struct Masked {
+    pub name: String,
+    pub inject_hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Policy {
+    pub os: Os,
+    pub worktree: PathBuf,
+    /// The task home: the child's `HOME`, XDG folders and `TMPDIR` (see [`prepare_home`]).
+    pub home: PathBuf,
+    /// `<runtime>/mailbox/<task>`, holding `req/`, `ans/` and `srt-tmp/`.
+    pub mailbox: PathBuf,
+    /// srt's `vendor/` ([`Srt::vendor`]): its seccomp helper must stay readable on Linux.
+    pub srt_vendor: PathBuf,
+    /// The agent's own read-only files (its binary, its config).
+    pub read: Vec<PathBuf>,
+    pub deny_write: Vec<PathBuf>,
+    /// Hosts reachable through srt's proxy; nothing else is.
+    pub hosts: Vec<String>,
+    pub masked: Vec<Masked>,
+}
+
+impl Policy {
+    /// srt's settings for this task. Refuses a read rule over `req/` (srt would make it
+    /// read-only) and a mask without exact, allowed injection hosts.
+    pub fn settings(&self) -> io::Result<Value> {
+        let lists = [
+            ("hosts", self.hosts.len()),
+            ("read", self.read.len()),
+            ("deny_write", self.deny_write.len()),
+            ("masked", self.masked.len()),
+        ];
+        let inject = self
+            .masked
+            .iter()
+            .map(|m| ("inject_hosts", m.inject_hosts.len()));
+        if let Some((what, n)) = lists.into_iter().chain(inject).find(|(_, n)| *n > MAX_LIST) {
+            return Err(refused(format!(
+                "{what} has {n} entries; the limit is {MAX_LIST}"
+            )));
+        }
+        let req = self.mailbox.join("req");
+        let (deny_read, system, vendor): (&[&str], _, _) = match self.os {
+            Os::Linux => (&["/", "/sys"], LINUX_READ, Some(&self.srt_vendor)),
+            Os::Macos => (&["/"], MACOS_READ, None),
+        };
+        // `ans/` and `srt-tmp/` one by one: never their parent, which holds `req/`.
+        let (ans, tmp) = (self.mailbox.join("ans"), self.mailbox.join("srt-tmp"));
+        let mut read: Vec<&Path> = system.iter().map(Path::new).collect();
+        read.extend([&*self.worktree, &*self.home, &ans, &tmp]);
+        read.extend(vendor.map(PathBuf::as_path));
+        read.extend(self.read.iter().map(PathBuf::as_path));
+        if let Some(p) = read.iter().find(|p| req.starts_with(p)) {
+            return Err(refused(format!(
+                "a read rule for {} would make the request folder read-only",
+                p.display()
+            )));
+        }
+        let mut network = json!({
+            "allowedDomains": self.hosts,
+            "deniedDomains": [],
+            "strictAllowlist": true,
+        });
+        let mut settings = json!({
+            "network": {},
+            "filesystem": {
+                "denyRead": deny_read,
+                "allowRead": strings(&read)?,
+                "allowWrite": strings(&[&*self.worktree, &req, &*self.home])?,
+                "denyWrite": strings(&self.deny_write.iter().map(PathBuf::as_path).collect::<Vec<_>>())?,
+            },
+        });
+        if !self.masked.is_empty() {
+            for m in &self.masked {
+                let exact =
+                    |h: &String| !h.is_empty() && !h.contains('*') && self.hosts.contains(h);
+                if m.inject_hosts.is_empty() || !m.inject_hosts.iter().all(exact) {
+                    return Err(refused(format!(
+                        "{} must be injected only at exact hosts the task may reach",
+                        m.name
+                    )));
+                }
+            }
+            // srt can only swap a sentinel back inside a request it can read.
+            network["tlsTerminate"] = json!({});
+            settings["credentials"] = json!({ "envVars": self.masked.iter().map(|m| json!({
+                "name": m.name, "mode": "mask", "injectHosts": m.inject_hosts,
+            })).collect::<Vec<_>>() });
+        }
+        settings["network"] = network;
+        let size = serde_json::to_vec_pretty(&settings)?.len();
+        if size > MAX_SETTINGS {
+            return Err(refused(format!(
+                "the settings are {size} bytes; the limit is {MAX_SETTINGS}"
+            )));
+        }
+        Ok(settings)
+    }
+
+    /// Writes [`Policy::settings`] to `name` beneath `dir`, outside anything the child can read.
+    pub fn write_settings(&self, dir: &Root, name: &str) -> io::Result<PathBuf> {
+        let mut f = dir.write(Path::new(name))?;
+        serde_json::to_writer_pretty(&mut f, &self.settings()?)?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        Ok(dir.path().join(name))
+    }
+
+    /// The child's whole own environment; srt adds only its proxy and sentinel variables.
+    fn child_env(&self) -> Vec<(&'static str, PathBuf)> {
+        let h = |rel: &str| self.home.join(rel);
+        vec![
+            ("HOME", self.home.clone()),
+            ("XDG_CONFIG_HOME", h(".config")),
+            ("XDG_DATA_HOME", h(".local/share")),
+            ("XDG_STATE_HOME", h(".local/state")),
+            ("XDG_CACHE_HOME", h(".cache")),
+            ("XDG_RUNTIME_DIR", h(".run")),
+            ("TMPDIR", h("tmp")),
+            ("PATH", "/usr/bin:/bin".into()),
+        ]
+    }
+}
+
+/// Creates the task home's XDG folders and `tmp`, owner-only, never through a link.
+pub fn prepare_home(home: &Root) -> io::Result<()> {
+    for d in [
+        ".config",
+        ".local/share",
+        ".local/state",
+        ".cache",
+        ".run",
+        "tmp",
+    ] {
+        home.create_private_dir_all(Path::new(d))?;
+    }
+    Ok(())
+}
+
+/// An installed srt of the pinned version.
+#[derive(Clone, Debug)]
+pub struct Srt {
+    cli: PathBuf,
+    package: PathBuf,
+}
+
+impl Srt {
+    /// `bin` is srt's executable or a link to it (`node_modules/.bin/srt`). Refuses any
+    /// package but [`PACKAGE`] at [`VERSION`], and on Linux one without its seccomp helper
+    /// (srt would only warn and leave unix sockets open).
+    pub fn at(bin: &Path) -> io::Result<Srt> {
+        let cli = fs::canonicalize(bin)?;
+        let package = cli
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| refused(format!("{} is not inside an srt package", cli.display())))?
+            .to_owned();
+        let meta: Value = serde_json::from_slice(&fs::read(package.join("package.json"))?)?;
+        if meta["name"] != PACKAGE || meta["version"] != VERSION {
+            return Err(refused(format!(
+                "{} is {}@{}; IGris runs only {PACKAGE}@{VERSION}",
+                package.display(),
+                meta["name"],
+                meta["version"]
+            )));
+        }
+        if Os::current() == Os::Linux {
+            let arch = match std::env::consts::ARCH {
+                "x86_64" => "x64",
+                "aarch64" => "arm64",
+                other => return Err(refused(format!("srt has no seccomp helper for {other}"))),
+            };
+            let helper = package
+                .join("vendor/seccomp")
+                .join(arch)
+                .join("apply-seccomp");
+            if !helper.is_file() {
+                return Err(refused(format!("{} is missing", helper.display())));
+            }
+        }
+        Ok(Srt { cli, package })
+    }
+
+    pub fn vendor(&self) -> PathBuf {
+        self.package.join("vendor")
+    }
+
+    /// Starts `srt --settings <settings> -- /usr/bin/env <private env> <program> <args>` in
+    /// the worktree, in its own process group, with pipes only (a file-backed descriptor
+    /// fails under Seatbelt). srt itself gets a cleared environment: `PATH` (to find node,
+    /// bwrap, socat and rg), `HOME`, its `TMPDIR` in the task's `srt-tmp/` (its proxy
+    /// sockets), and the secrets, each of which must be masked by the policy.
+    pub fn spawn(
+        &self,
+        settings: &Path,
+        policy: &Policy,
+        program: &Path,
+        args: &[OsString],
+        secrets: &Secrets,
+        grace: Duration,
+    ) -> io::Result<Group> {
+        // `env` would read a program named `a=b` as a variable.
+        if !program.is_absolute() || program.as_os_str().as_encoded_bytes().contains(&b'=') {
+            return Err(refused(format!(
+                "{} is not an absolute program path",
+                program.display()
+            )));
+        }
+        if let Some((name, _)) = secrets
+            .0
+            .iter()
+            .find(|(n, _)| !policy.masked.iter().any(|m| &m.name == n))
+        {
+            return Err(refused(format!("{name} would reach the agent in clear")));
+        }
+        let mut cmd = Command::new(&self.cli);
+        cmd.env_clear()
+            .env("LANG", "C.UTF-8")
+            .env("TERM", "dumb")
+            .env("TMPDIR", policy.mailbox.join("srt-tmp"));
+        for var in ["PATH", "HOME"] {
+            if let Some(v) = std::env::var_os(var) {
+                cmd.env(var, v);
+            }
+        }
+        for (name, value) in &secrets.0 {
+            cmd.env(name, value.as_str());
+        }
+        cmd.arg("--settings")
+            .arg(settings)
+            .arg("--")
+            .arg("/usr/bin/env");
+        for (k, v) in policy.child_env() {
+            let mut kv = OsString::from(format!("{k}="));
+            kv.push(v);
+            cmd.arg(kv);
+        }
+        cmd.arg(program)
+            .args(args)
+            .current_dir(&policy.worktree)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Group::spawn(cmd, grace)
+    }
+}
+
+fn strings(paths: &[&Path]) -> io::Result<Vec<String>> {
+    paths
+        .iter()
+        .map(|p| {
+            p.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| refused(format!("{} is not UTF-8", p.display())))
+        })
+        .collect()
+}
+
+fn refused(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why)
+}

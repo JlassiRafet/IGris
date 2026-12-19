@@ -14,9 +14,35 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # rust-toolchain.toml pins the version; install it explicitly instead of relying on rustup's auto-install
       - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+      # The pinned sandbox runtime (srt) the sandbox tests run under; npm ci checks every
+      # package against the lockfile's integrity and runs no install scripts.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: crates/sandbox/srt
+      - name: srt's Linux tools, and Ubuntu's AppArmor limit on user namespaces
+        # Only on GitHub's own runners: a fresh VM per job, so the AppArmor change dies with it.
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap socat ripgrep
+          echo "apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+          # Ubuntu 24.04 and later stop unprivileged processes from creating user namespaces.
+          # Grant that to bwrap alone with an AppArmor profile; never turn the limit off for
+          # everything, and never share the host network with the sandbox.
+          if ! bwrap --unshare-user --unshare-net --ro-bind / / true; then
+            echo "bwrap can't create a user namespace: adding an AppArmor profile for bwrap only"
+            printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+              'profile igris-bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' |
+              sudo tee /etc/apparmor.d/igris-bwrap
+            sudo apparmor_parser -r /etc/apparmor.d/igris-bwrap
+          fi
+          bwrap --unshare-user --unshare-net --ro-bind / / true
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

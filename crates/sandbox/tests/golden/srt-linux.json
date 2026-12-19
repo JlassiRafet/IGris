@@ -1,0 +1,40 @@
+{
+  "network": {
+    "allowedDomains": ["api.example.com"],
+    "deniedDomains": [],
+    "strictAllowlist": true,
+    "tlsTerminate": {}
+  },
+  "filesystem": {
+    "denyRead": ["/", "/sys"],
+    "allowRead": [
+      "/usr",
+      "/etc/ssl",
+      "/etc/ca-certificates",
+      "/etc/hosts",
+      "/etc/passwd",
+      "/etc/group",
+      "/etc/nsswitch.conf",
+      "/etc/localtime",
+      "/etc/ld.so.cache",
+      "/etc/resolv.conf",
+      "/repo/.igris/worktrees/t1",
+      "/data/igris/tasks/t1/home",
+      "/run/igris/mailbox/t1/ans",
+      "/run/igris/mailbox/t1/srt-tmp",
+      "/srt/vendor",
+      "/opt/agent/bin/agent"
+    ],
+    "allowWrite": [
+      "/repo/.igris/worktrees/t1",
+      "/run/igris/mailbox/t1/req",
+      "/data/igris/tasks/t1/home"
+    ],
+    "denyWrite": ["/data/igris/tasks/t1/home/.agent/settings.json"]
+  },
+  "credentials": {
+    "envVars": [
+      { "name": "AGENT_API_KEY", "mode": "mask", "injectHosts": ["api.example.com"] }
+    ]
+  }
+}
