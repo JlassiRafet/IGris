@@ -31,18 +31,23 @@ jobs:
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -q && sudo apt-get install -yq bubblewrap socat ripgrep
-          echo "apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
-          # Ubuntu 24.04 and later stop unprivileged processes from creating user namespaces.
-          # Grant that to bwrap alone with an AppArmor profile; never turn the limit off for
-          # everything, and never share the host network with the sandbox.
-          if ! bwrap --unshare-user --unshare-net --ro-bind / / true; then
-            echo "bwrap can't create a user namespace: adding an AppArmor profile for bwrap only"
-            printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
-              'profile igris-bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' |
-              sudo tee /etc/apparmor.d/igris-bwrap
-            sudo apparmor_parser -r /etc/apparmor.d/igris-bwrap
+          restricted=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)
+          echo "apparmor_restrict_unprivileged_userns=$restricted"
+          ls /etc/apparmor.d | grep -i bwrap || echo "no bwrap profile shipped"
+          # Ubuntu 24.04 and later strip capabilities from user namespaces that unprofiled
+          # programs create. bwrap and srt's seccomp helper (which makes a nested one) each need
+          # them: grant `userns` to those two binaries alone, by exact path. The limit stays on
+          # for everything else, and the sandbox keeps its own network.
+          if [ "$restricted" = 1 ]; then
+            helper=$(realpath crates/sandbox/srt/node_modules/@anthropic-ai/sandbox-runtime/vendor/seccomp/x64/apply-seccomp)
+            for p in "igris-bwrap $(command -v bwrap)" "igris-srt-seccomp $helper"; do
+              set -- $p
+              test -x "$2"
+              printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+                "profile $1 $2 flags=(unconfined) {" '  userns,' '}' | sudo tee "/etc/apparmor.d/$1"
+              sudo apparmor_parser -r "/etc/apparmor.d/$1"
+            done
           fi
-          bwrap --unshare-user --unshare-net --ro-bind / / true
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
