@@ -7,6 +7,7 @@
 mod conn;
 mod engine;
 mod land;
+pub mod mailbox;
 pub mod paths;
 pub mod text;
 mod util;
