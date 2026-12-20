@@ -17,7 +17,6 @@
       "/etc/nsswitch.conf",
       "/etc/localtime",
       "/etc/ld.so.cache",
-      "/etc/resolv.conf",
       "/repo/.igris/worktrees/t1",
       "/data/igris/tasks/t1/home",
       "/run/igris/mailbox/t1/ans",

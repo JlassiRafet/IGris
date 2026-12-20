@@ -31,7 +31,8 @@ pub const PACKAGE: &str = "@anthropic-ai/sandbox-runtime";
 pub const VERSION: &str = "0.0.83";
 
 /// System paths a Linux child may read. `/proc` and `/dev` are srt's own (the sandbox's
-/// processes; 14 standard devices).
+/// processes; 14 standard devices). No `/etc/resolv.conf`: there is no DNS inside (names go
+/// through srt's proxy), and srt can't show it when it links outside `/etc`, as it usually does.
 const LINUX_READ: &[&str] = &[
     "/usr",
     "/etc/ssl",
@@ -42,7 +43,6 @@ const LINUX_READ: &[&str] = &[
     "/etc/nsswitch.conf",
     "/etc/localtime",
     "/etc/ld.so.cache",
-    "/etc/resolv.conf",
 ];
 
 /// srt 0.0.83 validates its settings with zod 3, which walks every element of a list before
@@ -198,7 +198,7 @@ impl Policy {
     /// The child's whole own environment; srt adds only its proxy and sentinel variables.
     fn child_env(&self) -> Vec<(&'static str, PathBuf)> {
         let h = |rel: &str| self.home.join(rel);
-        vec![
+        let mut env = vec![
             ("HOME", self.home.clone()),
             ("XDG_CONFIG_HOME", h(".config")),
             ("XDG_DATA_HOME", h(".local/share")),
@@ -207,7 +207,24 @@ impl Policy {
             ("XDG_RUNTIME_DIR", h(".run")),
             ("TMPDIR", h("tmp")),
             ("PATH", "/usr/bin:/bin".into()),
-        ]
+        ];
+        env.extend(self.time_zone().map(|tz| ("TZ", tz)));
+        env
+    }
+
+    /// srt binds a carve-out back only if it resolves inside the same top-level folder, so an
+    /// `/etc/localtime` linking into `/usr` is missing inside; `TZ=:<zone file>` names it.
+    fn time_zone(&self) -> Option<PathBuf> {
+        let link = Path::new("/etc/localtime");
+        if self.os != Os::Linux || !link.is_symlink() {
+            return None;
+        }
+        let zone = resolved(link)
+            .ok()
+            .filter(|z| z.starts_with("/usr") && z.is_file())?;
+        let mut tz = OsString::from(":");
+        tz.push(zone);
+        Some(tz.into())
     }
 }
 

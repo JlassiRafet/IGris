@@ -373,7 +373,13 @@ async fn srt_gets_a_cleared_environment_and_the_child_its_private_one() {
 
     let args: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("arg ")).collect();
     let h = |rel: &str| format!("{}{rel}", p.home.display());
-    let expected = [
+    // A Linux /etc/localtime that links into /usr is named by TZ (see the time-zone test).
+    let localtime = Path::new("/etc/localtime");
+    let tz = fs::canonicalize(localtime)
+        .ok()
+        .filter(|z| Os::current() == Os::Linux && localtime.is_symlink() && z.starts_with("/usr"))
+        .map(|z| format!("TZ=:{}", z.display()));
+    let mut expected = vec![
         "--settings".to_string(),
         settings.display().to_string(),
         "--".into(),
@@ -386,10 +392,9 @@ async fn srt_gets_a_cleared_environment_and_the_child_its_private_one() {
         format!("XDG_RUNTIME_DIR={}", h("/.run")),
         format!("TMPDIR={}", h("/tmp")),
         "PATH=/usr/bin:/bin".into(),
-        "/bin/prog".into(),
-        "a b".into(),
-        "c".into(),
     ];
+    expected.extend(tz);
+    expected.extend(["/bin/prog".into(), "a b".into(), "c".into()]);
     assert_eq!(args, expected);
 
     let env: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("env ")).collect();
@@ -639,6 +644,27 @@ async fn a_write_outside_the_worktree_fails_and_the_host_is_unchanged() {
         fs::read_to_string(t.root.join("wt/inside.txt")).unwrap(),
         "inside\n"
     );
+}
+
+/// srt binds a carve-out back only if it resolves inside the same top-level folder, so an
+/// `/etc/localtime` that links into `/usr/share/zoneinfo` is missing inside.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_child_keeps_the_hosts_time_zone() {
+    let Some(s) = installed() else { return };
+    let t = task(&s, &[], vec![]);
+    let inside = run(&s, &t, "date '+zone: %Z %z'", &Secrets::default()).await;
+    let host = std::process::Command::new("/usr/bin/date")
+        .arg("+zone: %Z %z")
+        .env_clear()
+        .output()
+        .unwrap();
+    let host = String::from_utf8(host.stdout).unwrap();
+    eprintln!(
+        "/etc/localtime on the host: {:?}",
+        fs::read_link("/etc/localtime")
+    );
+    assert_eq!(inside.trim(), host.trim());
 }
 
 #[tokio::test]
