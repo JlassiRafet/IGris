@@ -18,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 use nix::dir::Dir;
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, openat};
-use nix::sys::stat::{Mode, mkdirat};
+use nix::sys::stat::{Mode, fchmod, fstat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
 pub struct Root {
@@ -78,13 +78,30 @@ impl Root {
     }
 
     pub fn create_dir_all(&self, rel: &Path) -> io::Result<()> {
+        self.mkdirs(rel, false)
+    }
+
+    /// Like [`Root::create_dir_all`], but every folder on the way ends up owner-only (0700).
+    pub fn create_private_dir_all(&self, rel: &Path) -> io::Result<()> {
+        self.mkdirs(rel, true)
+    }
+
+    fn mkdirs(&self, rel: &Path, private: bool) -> io::Result<()> {
+        let mode = if private {
+            Mode::S_IRWXU
+        } else {
+            Mode::from_bits_truncate(0o777)
+        };
         let mut cur = dup(self.fd.as_fd())?;
         for name in components(self.relative(rel)?) {
-            match mkdirat(&cur, name, Mode::from_bits_truncate(0o777)) {
+            match mkdirat(&cur, name, mode) {
                 Ok(()) | Err(Errno::EEXIST) => {}
                 Err(e) => return Err(e.into()),
             }
             cur = openat(&cur, name, dir_flags() | OFlag::O_NOFOLLOW, Mode::empty())?;
+            if private && fstat(&cur)?.st_mode & 0o077 != 0 {
+                fchmod(&cur, Mode::S_IRWXU)?;
+            }
         }
         Ok(())
     }

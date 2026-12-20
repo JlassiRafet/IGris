@@ -10,13 +10,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-22.04, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # rust-toolchain.toml pins the version; install it explicitly instead of relying on rustup's auto-install
       - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+      # The pinned sandbox runtime (srt) the sandbox tests run under; npm ci checks every
+      # package against the lockfile's integrity and runs no install scripts.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: crates/sandbox/srt
+      # srt's Linux tools. Changes nothing about AppArmor: on ubuntu-latest the system's
+      # user-namespace limit stays on and the tests check that srt then refuses and runs
+      # nothing; ubuntu-22.04 has no such limit and runs every test inside srt.
+      - name: srt's Linux tools
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap socat ripgrep
+          echo "bwrap $(bwrap --version); apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

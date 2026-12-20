@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "The sandbox runtime IGris runs agents under, pinned by exact version; npm ci checks the lockfile integrity.",
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.83"
+  }
+}
