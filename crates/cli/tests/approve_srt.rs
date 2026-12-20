@@ -16,8 +16,8 @@ use igris_sandbox::process::Group;
 use igris_sandbox::srt::{self, Os, Policy, Srt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::time::timeout;
 
 const TASK: &str = "t1-abcd";
@@ -49,6 +49,8 @@ struct Sandboxed {
     group: Group,
     stdin: ChildStdin,
     out: Lines<BufReader<ChildStdout>>,
+    /// srt's and the shim's, shown when the shim stops answering.
+    err: ChildStderr,
     mailbox: PathBuf,
     next: u64,
 }
@@ -97,11 +99,13 @@ impl Sandboxed {
             .unwrap();
         let stdin = group.child().stdin.take().unwrap();
         let out = BufReader::new(group.child().stdout.take().unwrap()).lines();
+        let err = group.child().stderr.take().unwrap();
         let mut sb = Sandboxed {
             _dir: dir,
             group,
             stdin,
             out,
+            err,
             mailbox: mailbox.dir().to_owned(),
             next: 1,
         };
@@ -144,8 +148,12 @@ impl Sandboxed {
             let line = timeout(LONG, self.out.next_line())
                 .await
                 .expect("no reply in time")
-                .unwrap()
-                .expect("the shim closed stdout");
+                .unwrap();
+            let Some(line) = line else {
+                let mut err = String::new();
+                let _ = timeout(Duration::from_secs(5), self.err.read_to_string(&mut err)).await;
+                panic!("the shim closed stdout; stderr:\n{err}");
+            };
             let v: Value = serde_json::from_str(&line).unwrap();
             if v["id"] == id {
                 return v;
