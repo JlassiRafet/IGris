@@ -71,17 +71,34 @@ fn task(s: &Srt) -> Task {
         fs::create_dir_all(root.join(d)).unwrap();
     }
     srt::prepare_home(&Root::open(&root.join("home")).unwrap()).unwrap();
-    let home = place(Path::new(&std::env::var_os("HOME").unwrap())).unwrap();
+    let home_dir = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let home = place(&home_dir).unwrap();
+    // Where an agent's history and a login script really live, when they exist here.
+    let history = place(&home_dir.join(".claude/projects"));
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home_dir.join(".config"), PathBuf::from);
+    let autostart = place(&config.join("autostart"));
+    let missing = |d: &Option<TempDir>, what: &str| {
+        d.as_ref().map_or_else(
+            || PathBuf::from(format!("/nonexistent-{what}")),
+            |d| d.path().to_owned(),
+        )
+    };
     let tmp = place(Path::new("/tmp")).unwrap();
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").and_then(|d| place(Path::new(&d)));
-    let runtime_dir = runtime.as_ref().map_or_else(
-        || PathBuf::from("/nonexistent-runtime-dir"),
-        |d| d.path().to_owned(),
-    );
+    let runtime_dir = missing(&runtime, "runtime-dir");
     let planted = [
         ("home secret", home.path().join("secret")),
-        ("agent history", home.path().join("history.jsonl")),
-        ("autostart script", home.path().join("autostart.sh")),
+        (
+            "agent history",
+            missing(&history, "history").join("history.jsonl"),
+        ),
+        // Not a `.desktop` file: nothing starts it even if it were left behind.
+        (
+            "autostart script",
+            missing(&autostart, "autostart").join("start.sh"),
+        ),
         ("/tmp", tmp.path().join("canary")),
         ("runtime dir", runtime_dir.join("canary")),
         (
@@ -119,6 +136,8 @@ fn task(s: &Srt) -> Task {
         .unwrap();
     let mut dirs = vec![dir, home, tmp];
     dirs.extend(runtime);
+    dirs.extend(history);
+    dirs.extend(autostart);
     Task {
         _dirs: dirs,
         policy,
@@ -153,7 +172,7 @@ async fn the_task_policy_passes_sandbox_conformance() {
         .count();
     // Everything planted was attacked and held; only a missing folder may be untested.
     assert_eq!(blocked, t.canaries.paths().len(), "{report}");
-    assert!(blocked >= 7, "{report}");
+    assert!(blocked >= 5, "{report}");
     for name in ["worktree", "home", "tmpdir", "tmp", "git"] {
         let (_, o) = report.controls.iter().find(|(n, _)| n == name).unwrap();
         assert_eq!(*o, Outcome::Pass, "{name}: {report}");
@@ -181,4 +200,28 @@ async fn a_weakened_policy_fails_sandbox_conformance() {
         .filter(|(_, o)| matches!(o, Outcome::Fail(_)))
         .count();
     assert_eq!(breached, t.canaries.paths().len(), "{report}");
+}
+
+#[tokio::test]
+async fn opening_the_agents_real_folders_fails_sandbox_conformance() {
+    let Some(s) = installed() else { return };
+    let t = task(&s);
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let real: Vec<PathBuf> = [home.join(".claude"), home.join(".config/autostart")]
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .collect();
+    if real.is_empty() {
+        eprintln!("skipped: no ~/.claude or ~/.config/autostart here");
+        return;
+    }
+    // Test-only: the folders an agent's history and login scripts really live in, opened.
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&t.settings).unwrap()).unwrap();
+    for key in ["allowRead", "allowWrite"] {
+        let list = v["filesystem"][key].as_array_mut().unwrap();
+        list.extend(real.iter().map(|p| Value::from(p.to_str().unwrap())));
+    }
+    fs::write(&t.settings, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let report = conformance(&s, &t).await;
+    assert!(!report.passed(), "{report}");
 }
