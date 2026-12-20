@@ -1,49 +1,36 @@
 # IGris: guide for coding agents and contributors
 
-IGris is a local-first, pure-Rust command center that runs, watches and reviews coding agents. No telemetry; lightweight, fast, secure.
+IGris is a local-first, pure-Rust command center that runs, watches and reviews coding agents. No telemetry.
 
-Status: pre-alpha. The Cargo workspace arrives with the first code, so the commands below describe the intended setup.
+## Rules
+1. Tests first: for a behavior change or bug fix, write a test, show it failing, then make it pass. Docs, CI-only and dependency-only changes need none.
+2. Never delete, skip, ignore or loosen a test, special-case test inputs, or swap the code under test for a mock to get green. If a test looks wrong, stop and say why.
+3. Report the commands you ran and their output; mark everything else unverified. Check the real state (git, CI, files) before reporting it.
+4. Never invent an API, flag, file, crate or version: check the code, docs.rs or the official docs, or run it.
+5. If the spec is unclear or sources disagree, stop and ask.
 
-## Layout
-- A Cargo workspace with one crate per module under `crates/`. Dependencies point down only: `cli → core, tui → the rest → contracts`.
-- `crates/contracts` holds every shared type, the socket protocol and the approval mailbox format. `crates/store/migrations` holds the database schema. Changing either is an interface change: put `[interface]` in the PR title and explain it in the description.
-- The binary is the `igris` package in `crates/cli`.
-
-## Workflow
-- Branch from an up-to-date `main` (`git fetch origin && git rebase origin/main`). One change per branch, one PR per change.
-- Conventional Commits: `feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `chore:`.
-- Keep a PR to the files its change needs.
-
-## Commands
-- `cargo build --workspace` · `cargo test --workspace`
-- `cargo clippy --workspace --all-targets -- -D warnings` · `cargo fmt --all --check`
-- TUI snapshots: `cargo insta test` / `cargo insta review` (needs `cargo install cargo-insta`)
-- The Rust toolchain is pinned in `rust-toolchain.toml`.
-- Live agent tests run only with `IGRIS_LIVE=1`, by hand, never in CI.
-
-## Done means
-- Build, test, clippy and fmt pass, and the PR shows the output.
-- Every change adds tests. A bug fix adds a test that fails before the fix.
-
-## Honesty
-- Never invent an API, flag, file, crate or version. Check the code, docs.rs or the official docs, or run it.
-- Say "unverified" instead of guessing. Never claim something works without running it.
-- If the spec is unclear or sources disagree, stop and ask.
+## Security invariants (a change that weakens one is refused)
+- Never log, print or commit secrets. Keys go only into the child's environment.
+- Every agent and check runs inside the per-task sandbox, with a private home, temp and runtime folders and a cleared environment. If the sandbox can't be set up, IGris refuses to launch: no nested user namespaces, no weaker profile, no fallback outside the sandbox without the user's explicit, labelled opt-out.
+- Approvals cross the sandbox only through the task's file mailbox. A request file never acts as an approval, no model grants a permission, and an approval card never times out into a yes.
+- Project files (agent settings, hooks, MCP config) never widen the sandbox policy.
+- Launch agents from a program and an argument list, never a shell string. Strip control sequences from agent text.
+- Host-side file operations stay beneath IGris's own roots and never follow links out of them.
+- An agent never lands its own work; IGris commits with hooks off.
+- Never send ACP `allow_always` or Codex `acceptForSession`.
+- IGris itself sends nothing off the machine unless the user turned it on.
 
 ## Product rules
-- Tasks live in the core, never in a screen. An agent never lands its own work; IGris commits with hooks off.
-- No model grants a permission. An approval card never times out into a yes. Adapters claim only tested features.
-- Every task ends Landed, Dropped, Failed, Stopped or Interrupted. Reports separate IGris's own runs from agent claims.
+- Tasks live in the core, never in a screen. Every task ends Landed, Dropped, Failed, Stopped or Interrupted.
+- Reports separate IGris's own runs from agent claims. Adapters claim only tested features.
 
-## Security
-- Never log, print or commit secrets. Keys go only into the child's environment.
-- Launch agents from a program and an argument list, never a shell string. Strip control sequences from agent text.
-- Never send ACP `allow_always` or Codex `acceptForSession`.
-- Containment is IGris's own and is never weakened silently:
-  - every agent and check runs inside the per-task sandbox, with a private home, temp and runtime directories and a cleared environment;
-  - never enable nested user namespaces or a weaker sandbox profile, and never fall back to running outside the sandbox without the user's explicit, labelled opt-out;
-  - if the sandbox can't be set up, refuse to launch.
-- Approvals cross the sandbox only through the task's file mailbox. Never add another path around it, and never let a request file act as an approval.
-- Project files (agent settings, hooks, MCP config) never widen the sandbox policy. Changes to automation files (CI workflows, package scripts, hooks) need their own approval before they land.
-- Host-side file operations stay beneath IGris's own roots and never follow links out of them.
-- Nothing leaves the machine unless the user turned it on.
+## Workflow
+- Branch from an up-to-date `main`. One change per branch and per PR, touching only the files it needs. Conventional Commits.
+- `crates/contracts` (shared types, socket protocol, mailbox format) and `crates/store/migrations` are interfaces: a change to either has `[interface]` in the PR title and is explained in the description.
+- Changes to CI workflows, package scripts or hooks need their own approval before they land.
+- Crate dependencies point down only: `cli → core, tui → the rest → contracts`.
+
+## Commands (as CI runs them)
+- `cargo build --workspace --locked` · `cargo test --workspace --locked`
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` · `cargo fmt --all --check`
+- TUI snapshots: `cargo insta test`, `cargo insta review`. Live agent tests: `IGRIS_LIVE=1`, by hand, never in CI.

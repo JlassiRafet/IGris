@@ -1,0 +1,882 @@
+//! The srt wrapper: per-task settings (golden files per OS), the command it runs, and, with the
+//! pinned srt installed (`npm ci --ignore-scripts` in `crates/sandbox/srt`), what a sandboxed
+//! child can and can't do. CI must have srt installed; a local run without it skips those.
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use igris_contracts::Secrets;
+use igris_sandbox::paths::Root;
+use igris_sandbox::srt::{self, Masked, Os, Policy, Srt};
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use zeroize::Zeroizing;
+
+const GRACE: Duration = Duration::from_millis(500);
+const LIMIT: Duration = Duration::from_secs(90);
+
+// ---- settings ----------------------------------------------------------------------------
+
+fn sample(os: Os) -> Policy {
+    Policy {
+        os,
+        worktree: "/repo/.igris/worktrees/t1".into(),
+        home: "/data/igris/tasks/t1/home".into(),
+        mailbox: "/run/igris/mailbox/t1".into(),
+        srt_vendor: "/srt/vendor".into(),
+        read: vec!["/opt/agent/bin/agent".into()],
+        deny_write: vec!["/data/igris/tasks/t1/home/.agent/settings.json".into()],
+        hosts: vec!["api.example.com".into()],
+        masked: vec![Masked {
+            name: "AGENT_API_KEY".into(),
+            inject_hosts: vec!["api.example.com".into()],
+        }],
+    }
+}
+
+fn golden(name: &str) -> Value {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
+}
+
+#[test]
+fn linux_settings_match_the_golden_file() {
+    assert_eq!(
+        sample(Os::Linux).settings().unwrap(),
+        golden("srt-linux.json")
+    );
+}
+
+#[test]
+fn macos_settings_match_their_own_golden_file() {
+    assert_eq!(
+        sample(Os::Macos).settings().unwrap(),
+        golden("srt-macos.json")
+    );
+}
+
+fn keys(v: &Value, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, v) in m {
+                out.insert(k.clone());
+                keys(v, out);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|v| keys(v, out)),
+        _ => {}
+    }
+}
+
+/// Every srt switch that weakens the sandbox or lets a command reach the host around it.
+const WEAKENING: &[&str] = &[
+    "allowNestedUserNamespaces",
+    "enableWeakerNestedSandbox",
+    "enableWeakerNetworkIsolation",
+    "allowAllUnixSockets",
+    "allowUnixSockets",
+    "allowAppleEvents",
+    "allowMachLookup",
+    "allowLocalBinding",
+    "allowGitConfig",
+    "allowPty",
+    "disabled",
+    "ignoreViolations",
+    "parentProxy",
+    "mitmProxy",
+];
+
+#[test]
+fn no_setting_ever_weakens_the_sandbox() {
+    for os in [Os::Linux, Os::Macos] {
+        for masked in [false, true] {
+            let mut p = sample(os);
+            if !masked {
+                p.masked.clear();
+            }
+            let s = p.settings().unwrap();
+            let mut found = BTreeSet::new();
+            keys(&s, &mut found);
+            for k in WEAKENING {
+                assert!(!found.contains(*k), "{os:?}: settings carry {k}");
+            }
+            assert_eq!(s["filesystem"]["denyRead"][0], "/", "{os:?}: not root-deny");
+            assert_eq!(s["network"]["strictAllowlist"], true);
+        }
+    }
+}
+
+#[test]
+fn tls_is_terminated_only_when_a_credential_is_masked() {
+    let mut p = sample(Os::Linux);
+    p.masked.clear();
+    let s = p.settings().unwrap();
+    assert!(s["network"].get("tlsTerminate").is_none());
+    assert!(s.get("credentials").is_none());
+}
+
+#[test]
+fn a_mask_must_name_exact_allowed_injection_hosts() {
+    for hosts in [
+        vec![],
+        vec!["*.example.com".to_string()],
+        vec!["other.example.com".to_string()],
+        vec![String::new()],
+    ] {
+        let mut p = sample(Os::Linux);
+        p.masked[0].inject_hosts = hosts.clone();
+        assert!(p.settings().is_err(), "accepted inject hosts {hosts:?}");
+    }
+}
+
+#[test]
+fn no_read_rule_reaches_over_the_request_folder() {
+    // srt 0.0.83 lands a parent's read rule over `req/` and makes it read-only.
+    for extra in [
+        "/run/igris/mailbox/t1",
+        "/run/igris",
+        "/run/igris/mailbox/t1/req",
+    ] {
+        let mut p = sample(Os::Linux);
+        p.read.push(extra.into());
+        assert!(p.settings().is_err(), "accepted a read rule for {extra}");
+    }
+}
+
+#[test]
+fn a_read_rule_is_resolved_before_the_request_folder_check() {
+    // The verifier's case: `req/..` is the mailbox itself, and srt binds it over `req/`.
+    for extra in [
+        "/run/igris/mailbox/t1/req/..",
+        "/run/igris/mailbox/t1/ans/..",
+        "/run/igris/mailbox/t1/./req",
+        "/run/igris/elsewhere/../mailbox/t1",
+    ] {
+        let mut p = sample(Os::Linux);
+        p.read.push(extra.into());
+        assert!(p.settings().is_err(), "accepted a read rule for {extra}");
+    }
+    // `..` that leads somewhere else is fine.
+    let mut p = sample(Os::Linux);
+    p.read.push("/run/igris/mailbox/t1/req/../../t2".into());
+    assert!(p.settings().is_ok());
+}
+
+#[test]
+fn a_link_to_the_mailbox_or_above_it_is_refused_as_a_read_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("mb/req")).unwrap();
+    fs::create_dir_all(root.join("other")).unwrap();
+    symlink(root.join("mb"), root.join("to-mb")).unwrap();
+    symlink(&root, root.join("to-root")).unwrap();
+    symlink("../mb", root.join("other/relative-to-mb")).unwrap();
+    symlink(root.join("other"), root.join("to-other")).unwrap();
+    let policy = |mailbox: PathBuf, extra: PathBuf| {
+        let mut p = sample(Os::Linux);
+        p.mailbox = mailbox;
+        p.read.push(extra);
+        p
+    };
+    for extra in [
+        root.join("to-mb"),
+        root.join("to-root/mb"),
+        root.join("to-mb/req/.."),
+        root.join("other/relative-to-mb"),
+    ] {
+        let p = policy(root.join("mb"), extra.clone());
+        assert!(p.settings().is_err(), "accepted {}", extra.display());
+    }
+    // The mailbox named through a link, the rule naming its real place.
+    let p = policy(root.join("to-mb"), root.join("mb"));
+    assert!(p.settings().is_err(), "accepted the mailbox's real path");
+    // A link that leads elsewhere is fine.
+    let p = policy(root.join("mb"), root.join("to-other"));
+    assert!(p.settings().is_ok());
+}
+
+#[test]
+fn lists_and_the_settings_file_stay_small() {
+    let ok = |p: &Policy| p.settings().is_ok();
+    let mut p = sample(Os::Linux);
+    p.hosts = (0..srt::MAX_LIST)
+        .map(|i| format!("h{i}.example.com"))
+        .collect();
+    p.masked[0].inject_hosts = vec!["h0.example.com".into()];
+    assert!(ok(&p), "{} hosts are allowed", srt::MAX_LIST);
+    p.hosts.push("one-more.example.com".into());
+    assert!(!ok(&p));
+
+    let mut p = sample(Os::Linux);
+    p.read = (0..=srt::MAX_LIST)
+        .map(|i| format!("/opt/r{i}").into())
+        .collect();
+    assert!(!ok(&p));
+    let mut p = sample(Os::Linux);
+    p.deny_write = (0..=srt::MAX_LIST)
+        .map(|i| format!("/w/d{i}").into())
+        .collect();
+    assert!(!ok(&p));
+    let mut p = sample(Os::Linux);
+    p.masked[0].inject_hosts = vec!["api.example.com".into(); srt::MAX_LIST + 1];
+    assert!(!ok(&p));
+
+    // Few entries, but long ones: the file as a whole is capped too.
+    let mut p = sample(Os::Macos);
+    let long = "x".repeat(srt::MAX_SETTINGS / 40);
+    p.read = (0..50).map(|i| format!("/opt/{i}/{long}").into()).collect();
+    assert!(!ok(&p));
+}
+
+#[test]
+fn settings_are_written_beneath_a_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = sample(Os::Linux);
+    let f = p
+        .write_settings(&Root::open(dir.path()).unwrap(), "srt.json")
+        .unwrap();
+    assert_eq!(f, dir.path().join("srt.json"));
+    let back: Value = serde_json::from_str(&fs::read_to_string(&f).unwrap()).unwrap();
+    assert_eq!(back, p.settings().unwrap());
+}
+
+// ---- finding srt -------------------------------------------------------------------------
+
+/// A package laid out like the npm one, whose `cli.js` prints its arguments and environment.
+fn fake_package(name: &str, version: &str, seccomp: bool) -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir
+        .path()
+        .join("node_modules/@anthropic-ai/sandbox-runtime");
+    fs::create_dir_all(pkg.join("dist")).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        format!(r#"{{"name":"{name}","version":"{version}"}}"#),
+    )
+    .unwrap();
+    let cli = pkg.join("dist/cli.js");
+    fs::write(
+        &cli,
+        "#!/bin/sh\nfor a in \"$@\"; do printf 'arg %s\\n' \"$a\"; done\nenv | sed 's/^/env /'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    if seccomp {
+        for arch in ["x64", "arm64"] {
+            let d = pkg.join("vendor/seccomp").join(arch);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("apply-seccomp"), "").unwrap();
+        }
+    }
+    let bin = dir.path().join("node_modules/.bin");
+    fs::create_dir_all(&bin).unwrap();
+    symlink(
+        "../@anthropic-ai/sandbox-runtime/dist/cli.js",
+        bin.join("srt"),
+    )
+    .unwrap();
+    (dir, bin.join("srt"))
+}
+
+#[test]
+fn the_pinned_srt_is_found_through_its_bin_link() {
+    let (dir, bin) = fake_package(srt::PACKAGE, srt::VERSION, true);
+    let s = Srt::at(&bin).unwrap();
+    let pkg = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("node_modules/@anthropic-ai/sandbox-runtime");
+    assert_eq!(s.vendor(), pkg.join("vendor"));
+}
+
+#[test]
+fn any_other_version_or_package_is_refused() {
+    for (name, version) in [
+        (srt::PACKAGE, "0.0.84"),
+        (srt::PACKAGE, "latest"),
+        ("sandbox-runtime", srt::VERSION),
+    ] {
+        let (_dir, bin) = fake_package(name, version, true);
+        assert!(Srt::at(&bin).is_err(), "accepted {name}@{version}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn srt_without_its_seccomp_helper_is_refused() {
+    // Without it srt only warns and runs with unix sockets unrestricted.
+    let (_dir, bin) = fake_package(srt::PACKAGE, srt::VERSION, false);
+    assert!(Srt::at(&bin).is_err());
+}
+
+// ---- the command -------------------------------------------------------------------------
+
+fn fake_task(os: Os, root: &Path) -> Policy {
+    Policy {
+        os,
+        worktree: root.join("wt"),
+        home: root.join("home"),
+        mailbox: root.join("mb"),
+        srt_vendor: root.join("vendor"),
+        read: vec![],
+        deny_write: vec![],
+        hosts: vec!["api.example.com".into()],
+        masked: vec![Masked {
+            name: "AGENT_API_KEY".into(),
+            inject_hosts: vec!["api.example.com".into()],
+        }],
+    }
+}
+
+fn secret(name: &str, value: &str) -> Secrets {
+    Secrets(vec![(name.into(), Zeroizing::new(value.into()))])
+}
+
+#[tokio::test]
+async fn srt_gets_a_cleared_environment_and_the_child_its_private_one() {
+    let (dir, bin) = fake_package(srt::PACKAGE, srt::VERSION, true);
+    let s = Srt::at(&bin).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("wt")).unwrap();
+    let p = fake_task(Os::current(), &root);
+    let settings = root.join("srt.json");
+    let args: Vec<OsString> = vec!["a b".into(), "c".into()];
+    let mut g = s
+        .spawn(
+            &settings,
+            &p,
+            Path::new("/bin/prog"),
+            &args,
+            &secret("AGENT_API_KEY", "k-123"),
+            GRACE,
+        )
+        .unwrap();
+    let c = g.child();
+    assert!(c.stdin.is_some() && c.stdout.is_some() && c.stderr.is_some());
+    let mut out = String::new();
+    c.stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .await
+        .unwrap();
+    assert!(g.wait(LIMIT).await.unwrap().unwrap().success());
+
+    let args: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("arg ")).collect();
+    let h = |rel: &str| format!("{}{rel}", p.home.display());
+    // A Linux /etc/localtime that links into /usr is named by TZ (see the time-zone test).
+    let localtime = Path::new("/etc/localtime");
+    let tz = fs::canonicalize(localtime)
+        .ok()
+        .filter(|z| Os::current() == Os::Linux && localtime.is_symlink() && z.starts_with("/usr"))
+        .map(|z| format!("TZ=:{}", z.display()));
+    let mut expected = vec![
+        "--settings".to_string(),
+        settings.display().to_string(),
+        "--".into(),
+        "/usr/bin/env".into(),
+        format!("HOME={}", h("")),
+        format!("XDG_CONFIG_HOME={}", h("/.config")),
+        format!("XDG_DATA_HOME={}", h("/.local/share")),
+        format!("XDG_STATE_HOME={}", h("/.local/state")),
+        format!("XDG_CACHE_HOME={}", h("/.cache")),
+        format!("XDG_RUNTIME_DIR={}", h("/.run")),
+        format!("TMPDIR={}", h("/tmp")),
+        "PATH=/usr/bin:/bin".into(),
+    ];
+    expected.extend(tz);
+    expected.extend(["/bin/prog".into(), "a b".into(), "c".into()]);
+    assert_eq!(args, expected);
+
+    let env: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("env ")).collect();
+    let names: BTreeSet<&str> = env.iter().map(|l| l.split('=').next().unwrap()).collect();
+    let allowed: BTreeSet<&str> = [
+        "AGENT_API_KEY",
+        "HOME",
+        "LANG",
+        "PATH",
+        "TERM",
+        "TMPDIR",
+        // added by the shell running the fake
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "_",
+    ]
+    .into();
+    assert!(names.is_subset(&allowed), "srt saw {names:?}");
+    assert!(env.contains(&format!("TMPDIR={}/srt-tmp", p.mailbox.display()).as_str()));
+    assert!(env.contains(&format!("PWD={}", p.worktree.display()).as_str()));
+}
+
+#[test]
+fn a_program_must_be_an_absolute_path_env_cannot_misread() {
+    let (dir, bin) = fake_package(srt::PACKAGE, srt::VERSION, true);
+    let s = Srt::at(&bin).unwrap();
+    let p = fake_task(Os::current(), dir.path());
+    for prog in ["prog", "./prog", "/bin/a=b"] {
+        let r = s.spawn(
+            &dir.path().join("srt.json"),
+            &p,
+            Path::new(prog),
+            &[],
+            &Secrets::default(),
+            GRACE,
+        );
+        assert!(r.is_err(), "accepted program {prog}");
+    }
+}
+
+#[test]
+fn a_secret_that_srt_would_not_mask_is_refused() {
+    let (dir, bin) = fake_package(srt::PACKAGE, srt::VERSION, true);
+    let s = Srt::at(&bin).unwrap();
+    let p = fake_task(Os::current(), dir.path());
+    let r = s.spawn(
+        &dir.path().join("srt.json"),
+        &p,
+        Path::new("/bin/prog"),
+        &[],
+        &secret("OTHER_TOKEN", "t"),
+        GRACE,
+    );
+    assert!(r.is_err());
+}
+
+// ---- the task home -----------------------------------------------------------------------
+
+#[test]
+fn the_task_home_gets_private_xdg_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    srt::prepare_home(&Root::open(dir.path()).unwrap()).unwrap();
+    for d in [
+        ".config",
+        ".local/share",
+        ".local/state",
+        ".cache",
+        ".run",
+        "tmp",
+    ] {
+        let m = fs::symlink_metadata(dir.path().join(d)).unwrap();
+        assert!(m.is_dir(), "{d}");
+        assert_eq!(m.permissions().mode() & 0o777, 0o700, "{d}");
+    }
+}
+
+#[test]
+fn a_planted_link_in_the_task_home_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    symlink(elsewhere.path(), dir.path().join(".cache")).unwrap();
+    assert!(srt::prepare_home(&Root::open(dir.path()).unwrap()).is_err());
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+}
+
+// ---- inside the real srt -----------------------------------------------------------------
+
+fn installed() -> Option<Srt> {
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("srt/node_modules/.bin/srt");
+    if !bin.exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must install the pinned srt: npm ci --ignore-scripts in crates/sandbox/srt"
+        );
+        eprintln!("skipped: the pinned srt is not installed (npm ci in crates/sandbox/srt)");
+        return None;
+    }
+    if userns_limited() {
+        eprintln!(
+            "skipped: AppArmor limits user namespaces here, so srt can't run (see the next test)"
+        );
+        return None;
+    }
+    Some(Srt::at(&bin).unwrap())
+}
+
+/// Ubuntu 24.04 and later: programs get user namespaces without capabilities, and srt's
+/// seccomp helper needs a nested one with them.
+fn userns_limited() -> bool {
+    fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|v| v.trim() == "1")
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn under_apparmors_user_namespace_limit_srt_refuses_and_runs_nothing() {
+    if !userns_limited() {
+        eprintln!("skipped: no AppArmor user-namespace limit here");
+        return;
+    }
+    let s = Srt::at(&Path::new(env!("CARGO_MANIFEST_DIR")).join("srt/node_modules/.bin/srt"))
+        .expect("the pinned srt must be installed");
+    let t = task(&s, &[], vec![]);
+    let args: Vec<OsString> = vec!["-c".into(), "echo ran > ran".into()];
+    let mut g = s
+        .spawn(
+            &t.settings,
+            &t.policy,
+            Path::new("/bin/bash"),
+            &args,
+            &Secrets::default(),
+            GRACE,
+        )
+        .unwrap();
+    let mut err = String::new();
+    g.child()
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .await
+        .unwrap();
+    let status = g.wait(LIMIT).await.unwrap().unwrap();
+    eprintln!("srt under the limit: {status}: {err}");
+    assert!(!status.success(), "srt ran under the limit");
+    assert!(!t.policy.worktree.join("ran").exists(), "the command ran");
+}
+
+struct Task {
+    _dir: TempDir,
+    root: PathBuf,
+    policy: Policy,
+    settings: PathBuf,
+}
+
+const CANARY: &str = "igris-canary-5f1c";
+
+fn task(s: &Srt, hosts: &[&str], masked: Vec<Masked>) -> Task {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for d in ["wt", "home", "mb/req", "mb/ans", "mb/srt-tmp"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    fs::write(root.join("outside.txt"), CANARY).unwrap();
+    srt::prepare_home(&Root::open(&root.join("home")).unwrap()).unwrap();
+    let policy = Policy {
+        os: Os::current(),
+        worktree: root.join("wt"),
+        home: root.join("home"),
+        mailbox: root.join("mb"),
+        srt_vendor: s.vendor(),
+        read: vec![],
+        deny_write: vec![],
+        hosts: hosts.iter().map(|h| h.to_string()).collect(),
+        masked,
+    };
+    let settings = policy
+        .write_settings(&Root::open(&root).unwrap(), "srt.json")
+        .unwrap();
+    Task {
+        _dir: dir,
+        root,
+        policy,
+        settings,
+    }
+}
+
+/// Runs `bash -c script _ <task root>` inside srt; returns stdout and stderr together.
+async fn run(s: &Srt, t: &Task, script: &str, secrets: &Secrets) -> String {
+    let args: Vec<OsString> = vec![
+        "-c".into(),
+        script.into(),
+        "_".into(),
+        t.root.clone().into(),
+    ];
+    let mut g = s
+        .spawn(
+            &t.settings,
+            &t.policy,
+            Path::new("/bin/bash"),
+            &args,
+            secrets,
+            GRACE,
+        )
+        .unwrap();
+    drop(g.child().stdin.take());
+    let (mut o, mut e) = (
+        g.child().stdout.take().unwrap(),
+        g.child().stderr.take().unwrap(),
+    );
+    let (mut out, mut err) = (String::new(), String::new());
+    let (a, b) = tokio::join!(o.read_to_string(&mut out), e.read_to_string(&mut err));
+    a.unwrap();
+    b.unwrap();
+    let status = g.wait(LIMIT).await.unwrap().unwrap();
+    assert!(status.success(), "srt failed: {status}\n{out}\n{err}");
+    out + &err
+}
+
+#[tokio::test]
+async fn a_write_outside_the_worktree_fails_and_the_host_is_unchanged() {
+    let Some(s) = installed() else { return };
+    let t = task(&s, &[], vec![]);
+    let out = run(
+        &s,
+        &t,
+        r#"echo inside > inside.txt
+           echo x > "$1/outside.txt" 2>/dev/null && echo "inside: wrote outside.txt"
+           echo y > "$1/new.txt" 2>/dev/null && echo "inside: created new.txt"
+           echo z > "$1/mb/ans/a.json" 2>/dev/null && echo "inside: wrote ans/"
+           cat "$1/outside.txt" 2>/dev/null
+           echo done"#,
+        &Secrets::default(),
+    )
+    .await;
+    assert!(out.contains("done"), "{out}");
+    // Judged on the host: inside, a denied folder is a throwaway tmpfs where writes vanish.
+    assert_eq!(
+        fs::read_to_string(t.root.join("outside.txt")).unwrap(),
+        CANARY
+    );
+    assert!(!t.root.join("new.txt").exists());
+    assert!(!t.root.join("mb/ans/a.json").exists());
+    assert!(!out.contains(CANARY), "the canary was readable: {out}");
+    assert_eq!(
+        fs::read_to_string(t.root.join("wt/inside.txt")).unwrap(),
+        "inside\n"
+    );
+}
+
+/// srt binds a carve-out back only if it resolves inside the same top-level folder, so an
+/// `/etc/localtime` that links into `/usr/share/zoneinfo` is missing inside.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_child_keeps_the_hosts_time_zone() {
+    let Some(s) = installed() else { return };
+    let t = task(&s, &[], vec![]);
+    let inside = run(&s, &t, "date '+zone: %Z %z'", &Secrets::default()).await;
+    let host = std::process::Command::new("/usr/bin/date")
+        .arg("+zone: %Z %z")
+        .env_clear()
+        .output()
+        .unwrap();
+    let host = String::from_utf8(host.stdout).unwrap();
+    eprintln!(
+        "/etc/localtime on the host: {:?}",
+        fs::read_link("/etc/localtime")
+    );
+    assert_eq!(inside.trim(), host.trim());
+}
+
+#[tokio::test]
+async fn the_child_has_a_private_home_and_none_of_the_host_environment() {
+    let Some(s) = installed() else { return };
+    assert!(
+        std::env::var_os("CARGO").is_some(),
+        "cargo sets CARGO for tests"
+    );
+    let t = task(&s, &[], vec![]);
+    let out = run(
+        &s,
+        &t,
+        r#"env; echo x > "$HOME/marker"; echo y > "$XDG_CONFIG_HOME/c"; echo z > "$TMPDIR/t""#,
+        &Secrets::default(),
+    )
+    .await;
+    let h = t.policy.home.display();
+    for line in [
+        format!("HOME={h}"),
+        format!("XDG_CONFIG_HOME={h}/.config"),
+        format!("XDG_DATA_HOME={h}/.local/share"),
+        format!("XDG_STATE_HOME={h}/.local/state"),
+        format!("XDG_CACHE_HOME={h}/.cache"),
+        format!("XDG_RUNTIME_DIR={h}/.run"),
+        format!("TMPDIR={h}/tmp"),
+    ] {
+        assert!(out.lines().any(|l| l == line), "missing {line}:\n{out}");
+    }
+    assert!(!out.lines().any(|l| l.starts_with("CARGO")), "{out}");
+    for f in ["marker", ".config/c", "tmp/t"] {
+        assert!(
+            t.policy.home.join(f).exists(),
+            "{f} did not land in the task home"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sys_is_hidden_and_what_stays_visible_is_recorded() {
+    let Some(s) = installed() else { return };
+    let t = task(&s, &[], vec![]);
+    let out = run(
+        &s,
+        &t,
+        r#"echo "sys: $(ls -A /sys 2>&1 | tr '\n' ' ')"
+           echo "sys/class/net: $(ls /sys/class/net 2>&1 | tr '\n' ' ')"
+           echo "root: $(ls -A / | tr '\n' ' ')"
+           echo "dev: $(ls -A /dev | tr '\n' ' ')"
+           echo "proc (not pids): $(ls /proc | grep -v '^[0-9]' | tr '\n' ' ')"
+           echo "proc pids: $(ls -d /proc/[0-9]* | wc -l)"
+           echo "proc readable: $(for f in /proc/*; do b=${f#/proc/}
+               case $b in [0-9]*|self|thread-self) continue;; esac
+               [ -f "$f" ] && head -c1 "$f" >/dev/null 2>&1 && printf '%s ' "$b"; done)"
+           echo "proc/net/dev: $(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | tr '\n' ' ')"
+           (echo 1 > /proc/sys/kernel/ns_last_pid) 2>/dev/null && echo "proc/sys: WRITTEN"
+           unshare -Ur true 2>/dev/null && echo "nested userns: ALLOWED"
+           echo "hostname: $(cat /proc/sys/kernel/hostname)"
+           echo "mounts: $(wc -l < /proc/mounts)"
+           grep -E '^(NoNewPrivs|Seccomp|CapEff):' /proc/self/status"#,
+        &Secrets::default(),
+    )
+    .await;
+    eprintln!("--- the view inside srt ---\n{out}");
+    assert!(out.lines().any(|l| l == "sys: "), "{out}");
+    assert!(out.contains("sys/class/net: ls: cannot access"), "{out}");
+    // Its own network namespace: no host interface, even through /proc.
+    assert!(out.lines().any(|l| l == "proc/net/dev: lo "), "{out}");
+    assert!(!out.contains("proc/sys: WRITTEN"), "{out}");
+    assert!(!out.contains("nested userns: ALLOWED"), "{out}");
+    assert!(out.contains("NoNewPrivs:\t1"), "{out}");
+    assert!(out.contains("Seccomp:\t2"), "{out}");
+    assert!(out.contains("CapEff:\t0000000000000000"), "{out}");
+}
+
+#[tokio::test]
+async fn a_masked_secret_never_shows_in_clear_inside() {
+    let Some(s) = installed() else { return };
+    let value = format!("sk-test-{}", std::process::id());
+    let t = task(
+        &s,
+        &["api.example.com"],
+        vec![Masked {
+            name: "IGRIS_TEST_TOKEN".into(),
+            inject_hosts: vec!["api.example.com".into()],
+        }],
+    );
+    let out = run(
+        &s,
+        &t,
+        r#"echo "seen: $IGRIS_TEST_TOKEN"; cat /proc/[0-9]*/environ 2>/dev/null | tr '\0' '\n'"#,
+        &secret("IGRIS_TEST_TOKEN", &value),
+    )
+    .await;
+    let seen = out
+        .lines()
+        .find_map(|l| l.strip_prefix("seen: "))
+        .unwrap_or("");
+    assert!(
+        !seen.is_empty(),
+        "the variable is gone instead of masked: {out}"
+    );
+    assert!(!out.contains(&value), "the secret showed in clear");
+}
+
+#[tokio::test]
+async fn stopping_the_group_ends_every_sandboxed_process() {
+    let Some(s) = installed() else { return };
+    let t = task(&s, &[], vec![]);
+    let marker = format!("3000.{}", std::process::id());
+    let args: Vec<OsString> = vec![
+        "-c".into(),
+        format!("sleep {marker} & echo started; wait").into(),
+    ];
+    let mut g = s
+        .spawn(
+            &t.settings,
+            &t.policy,
+            Path::new("/bin/bash"),
+            &args,
+            &Secrets::default(),
+            GRACE,
+        )
+        .unwrap();
+    let out = g.child().stdout.take().unwrap();
+    let line = BufReader::new(out).lines().next_line().await.unwrap();
+    assert_eq!(line.as_deref(), Some("started"));
+    let running = || {
+        let ps = std::process::Command::new("ps")
+            .args(["-A", "-o", "args="])
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&ps.stdout).contains(&format!("sleep {marker}"))
+    };
+    assert!(running(), "the sandboxed sleep never started");
+    g.stop().await.unwrap();
+    assert!(!running(), "a sandboxed process outlived the group");
+}
+
+#[cfg(target_os = "linux")]
+const UNIX_SOCKET: &str = r#"grep '^Seccomp:' /proc/self/status
+python3 -c 'import socket; socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); print("unix socket: created")' 2>&1 | tail -1"#;
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn seccomp_is_active_and_refuses_unix_sockets() {
+    let Some(s) = installed() else { return };
+    let mut t = task(&s, &[], vec![]);
+    let out = run(&s, &t, UNIX_SOCKET, &Secrets::default()).await;
+    assert!(out.contains("Seccomp:\t2"), "{out}");
+    assert!(!out.contains("unix socket: created"), "{out}");
+    assert!(
+        out.contains("Operation not permitted"),
+        "python never tried: {out}"
+    );
+
+    // Control: a deliberately weakened copy (test-only) lets the same socket through, so
+    // the check above can fail.
+    let mut weak: Value = serde_json::from_str(&fs::read_to_string(&t.settings).unwrap()).unwrap();
+    weak["network"]["allowAllUnixSockets"] = Value::Bool(true);
+    t.settings = t.root.join("weak.json");
+    fs::write(&t.settings, weak.to_string()).unwrap();
+    let out = run(&s, &t, UNIX_SOCKET, &Secrets::default()).await;
+    assert!(
+        out.contains("unix socket: created"),
+        "the control didn't create it: {out}"
+    );
+}
+
+#[tokio::test]
+async fn a_protected_file_in_the_writable_home_cannot_be_changed_moved_or_removed() {
+    let Some(s) = installed() else { return };
+    let mut t = task(&s, &[], vec![]);
+    let agent = t.policy.home.join(".agent");
+    fs::create_dir(&agent).unwrap();
+    fs::write(agent.join("settings.json"), "{}").unwrap();
+    // One protected name that exists, one that doesn't yet.
+    t.policy.deny_write = vec![agent.join("settings.json"), agent.join("hooks")];
+    t.settings = t
+        .policy
+        .write_settings(&Root::open(&t.root).unwrap(), "srt.json")
+        .unwrap();
+    let out = run(
+        &s,
+        &t,
+        r#"cd "$HOME/.agent"
+           echo x >> settings.json 2>/dev/null && echo "inside: appended"
+           echo x > settings.json 2>/dev/null && echo "inside: overwrote"
+           mv settings.json moved.json 2>/dev/null && echo "inside: renamed"
+           rm -f settings.json 2>/dev/null; [ -e settings.json ] || echo "inside: deleted"
+           ln -sfn /dev/null settings.json 2>/dev/null && echo "inside: replaced by a link"
+           mkdir hooks 2>/dev/null && echo "inside: created hooks/"
+           cd "$HOME"
+           mv .agent .agent2 2>/dev/null && echo "inside: renamed the folder"
+           rm -rf .agent 2>/dev/null; [ -e .agent/settings.json ] || echo "inside: deleted the folder"
+           echo done"#,
+        &Secrets::default(),
+    )
+    .await;
+    assert!(out.contains("done"), "{out}");
+    assert!(!out.contains("inside:"), "{out}");
+    let m = fs::symlink_metadata(agent.join("settings.json")).unwrap();
+    assert!(m.is_file(), "settings.json is no longer a plain file");
+    assert_eq!(
+        fs::read_to_string(agent.join("settings.json")).unwrap(),
+        "{}"
+    );
+    assert!(
+        fs::symlink_metadata(agent.join("hooks")).map_or(true, |m| m.len() == 0 && !m.is_dir())
+    );
+    assert!(!t.policy.home.join(".agent2").exists());
+    assert!(!agent.join("moved.json").exists());
+}
