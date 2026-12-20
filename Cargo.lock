@@ -713,6 +713,7 @@ dependencies = [
  "clap",
  "igris-contracts",
  "igris-core",
+ "igris-sandbox",
  "igris-tui",
  "nix 0.32.0",
  "notify",
