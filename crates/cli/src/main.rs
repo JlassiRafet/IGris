@@ -1,3 +1,4 @@
+mod approve;
 mod client;
 mod out;
 
@@ -28,6 +29,13 @@ enum Command {
     /// Attack the given canaries from inside a sandbox and check what must still work
     #[command(hide = true, name = "sandbox-probe")]
     SandboxProbe { canaries: Vec<std::path::PathBuf> },
+    /// Answer Claude's permission prompts through a task's mailbox (an MCP stdio server)
+    #[command(hide = true)]
+    McpApprove {
+        /// The task's mailbox folder, holding req/ and ans/
+        #[arg(long)]
+        mailbox: std::path::PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -51,6 +59,7 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Some(Command::McpApprove { mailbox }) => approve::main(&mailbox),
         None => tui(),
     }
 }
