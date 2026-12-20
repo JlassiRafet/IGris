@@ -152,6 +152,58 @@ fn no_read_rule_reaches_over_the_request_folder() {
 }
 
 #[test]
+fn a_read_rule_is_resolved_before_the_request_folder_check() {
+    // The verifier's case: `req/..` is the mailbox itself, and srt binds it over `req/`.
+    for extra in [
+        "/run/igris/mailbox/t1/req/..",
+        "/run/igris/mailbox/t1/ans/..",
+        "/run/igris/mailbox/t1/./req",
+        "/run/igris/elsewhere/../mailbox/t1",
+    ] {
+        let mut p = sample(Os::Linux);
+        p.read.push(extra.into());
+        assert!(p.settings().is_err(), "accepted a read rule for {extra}");
+    }
+    // `..` that leads somewhere else is fine.
+    let mut p = sample(Os::Linux);
+    p.read.push("/run/igris/mailbox/t1/req/../../t2".into());
+    assert!(p.settings().is_ok());
+}
+
+#[test]
+fn a_link_to_the_mailbox_or_above_it_is_refused_as_a_read_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("mb/req")).unwrap();
+    fs::create_dir_all(root.join("other")).unwrap();
+    symlink(root.join("mb"), root.join("to-mb")).unwrap();
+    symlink(&root, root.join("to-root")).unwrap();
+    symlink("../mb", root.join("other/relative-to-mb")).unwrap();
+    symlink(root.join("other"), root.join("to-other")).unwrap();
+    let policy = |mailbox: PathBuf, extra: PathBuf| {
+        let mut p = sample(Os::Linux);
+        p.mailbox = mailbox;
+        p.read.push(extra);
+        p
+    };
+    for extra in [
+        root.join("to-mb"),
+        root.join("to-root/mb"),
+        root.join("to-mb/req/.."),
+        root.join("other/relative-to-mb"),
+    ] {
+        let p = policy(root.join("mb"), extra.clone());
+        assert!(p.settings().is_err(), "accepted {}", extra.display());
+    }
+    // The mailbox named through a link, the rule naming its real place.
+    let p = policy(root.join("to-mb"), root.join("mb"));
+    assert!(p.settings().is_err(), "accepted the mailbox's real path");
+    // A link that leads elsewhere is fine.
+    let p = policy(root.join("mb"), root.join("to-other"));
+    assert!(p.settings().is_ok());
+}
+
+#[test]
 fn lists_and_the_settings_file_stay_small() {
     let ok = |p: &Policy| p.settings().is_ok();
     let mut p = sample(Os::Linux);

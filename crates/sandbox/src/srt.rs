@@ -11,10 +11,11 @@
 //!
 //! There is no path around srt here: if srt can't set the sandbox up, it refuses to run.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -134,11 +135,15 @@ impl Policy {
         read.extend([&*self.worktree, &*self.home, &ans, &tmp]);
         read.extend(vendor.map(PathBuf::as_path));
         read.extend(self.read.iter().map(PathBuf::as_path));
-        if let Some(p) = read.iter().find(|p| req.starts_with(p)) {
-            return Err(refused(format!(
-                "a read rule for {} would make the request folder read-only",
-                p.display()
-            )));
+        // Compared where srt will bind them: `req/..` or a link to the mailbox is the mailbox.
+        let req_at = resolved(&req)?;
+        for p in &read {
+            if req_at.starts_with(resolved(p)?) {
+                return Err(refused(format!(
+                    "a read rule for {} would make the request folder read-only",
+                    p.display()
+                )));
+            }
         }
         let mut network = json!({
             "allowedDomains": self.hosts,
@@ -327,6 +332,50 @@ impl Srt {
             .stderr(Stdio::piped());
         Group::spawn(cmd, grace)
     }
+}
+
+/// `path` as the kernel reaches it: `.` and `..` gone and every link that exists followed;
+/// a missing tail stays as written.
+fn resolved(path: &Path) -> io::Result<PathBuf> {
+    fn names(p: &Path) -> impl Iterator<Item = OsString> + '_ {
+        p.components().filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_owned()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        })
+    }
+    if !path.is_absolute() {
+        return Err(refused(format!(
+            "{} is not an absolute path",
+            path.display()
+        )));
+    }
+    let mut todo: VecDeque<OsString> = names(path).collect();
+    let mut out = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(name) = todo.pop_front() {
+        if name == ".." {
+            out.pop();
+            continue;
+        }
+        let next = out.join(&name);
+        if !fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
+            out = next;
+            continue;
+        }
+        links += 1;
+        if links > 40 {
+            return Err(refused(format!("{} loops through links", path.display())));
+        }
+        let target = fs::read_link(&next)?;
+        if target.is_absolute() {
+            out = PathBuf::from("/");
+        }
+        let rest = std::mem::take(&mut todo);
+        todo.extend(names(&target));
+        todo.extend(rest);
+    }
+    Ok(out)
 }
 
 fn strings(paths: &[&Path]) -> io::Result<Vec<String>> {
