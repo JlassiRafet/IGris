@@ -643,6 +643,7 @@ dependencies = [
  "clap",
  "igris-contracts",
  "igris-core",
+ "igris-sandbox",
  "igris-tui",
  "portable-pty",
  "serde_json",

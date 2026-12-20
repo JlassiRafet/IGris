@@ -25,6 +25,9 @@ enum Command {
     /// Run the background core
     #[command(hide = true)]
     Core,
+    /// Attack the given canaries from inside a sandbox and check what must still work
+    #[command(hide = true, name = "sandbox-probe")]
+    SandboxProbe { canaries: Vec<std::path::PathBuf> },
 }
 
 fn main() -> ExitCode {
@@ -40,6 +43,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::SandboxProbe { canaries }) => {
+            print!(
+                "{}{}",
+                igris_sandbox::probe::attack(&canaries),
+                igris_sandbox::probe::controls()
+            );
+            ExitCode::SUCCESS
+        }
         None => tui(),
     }
 }
