@@ -392,6 +392,8 @@ async fn srt_gets_a_cleared_environment_and_the_child_its_private_one() {
         format!("XDG_RUNTIME_DIR={}", h("/.run")),
         format!("TMPDIR={}", h("/tmp")),
         "PATH=/usr/bin:/bin".into(),
+        format!("GIT_DIR={}", h("/.igris-git")),
+        format!("GIT_WORK_TREE={}", p.worktree.display()),
     ];
     expected.extend(tz);
     expected.extend(["/bin/prog".into(), "a b".into(), "c".into()]);

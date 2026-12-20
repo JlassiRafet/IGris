@@ -324,12 +324,32 @@ pub fn commit(wt: &Path, message: &str) -> Result<Option<String>> {
     Ok(Some(wt_git_ok(wt, &["rev-parse", "HEAD"])?))
 }
 
-/// Gives the task its own git (D128): the worktree's `.git` becomes a store holding only the
-/// history of the task's base commit, on branch `igris/<task>`, with an index matching the
-/// base and no remote, alternates, tags or other branches. The host never reads it again:
-/// its own calls for the worktree go through its records ([`commit`]).
-pub fn agent_store(wt: &Worktree) -> Result<()> {
-    // Only a worktree the host has a record of, checked before its `.git` file goes.
+/// srt 0.0.83 keeps these names in the working folder unwritable, and leaves empty stand-ins
+/// for missing ones while a child runs: the agent's git shouldn't list them as new.
+const SRT_STAND_INS: &[&str] = &[
+    ".gitconfig",
+    ".gitmodules",
+    ".bashrc",
+    ".bash_profile",
+    ".zshrc",
+    ".zprofile",
+    ".profile",
+    ".ripgreprc",
+    ".mcp.json",
+    ".vscode",
+    ".idea",
+    ".claude/commands",
+    ".claude/agents",
+];
+
+/// Gives the task its own git (D128, D135) at `store` (in the task home, where the sandbox's
+/// `GIT_DIR` points): a repo holding only the history of the task's base commit, on branch
+/// `igris/<task>`, with the worktree as its work tree, an index matching the base, and no
+/// remote, alternates, tags or other branches. The worktree's `.git` stays git's link to the
+/// host's records, so git run in the worktree outside the sandbox never reads the agent's
+/// store; the host never reads it either.
+pub fn agent_store(wt: &Worktree, store: &Path) -> Result<()> {
+    // Only a worktree the host has a record of.
     admin_dir(&wt.path)?;
     let top = wt
         .path
@@ -337,20 +357,18 @@ pub fn agent_store(wt: &Worktree) -> Result<()> {
         .nth(3)
         .map(Path::to_owned)
         .unwrap_or_default();
-    Root::open(&wt.path)?.remove_file(Path::new(".git"))?;
-    let store = wt.path.join(".git");
-    let store_arg = store.to_str().ok_or_else(|| {
-        WorkspaceError::Io(io::Error::other(format!(
-            "{} is not UTF-8",
-            store.display()
-        )))
-    })?;
-    git(&top, &["init", "-q", "--bare", "--template=", store_arg])?;
+    let utf8 = |p: &Path| {
+        p.to_str().map(str::to_owned).ok_or_else(|| {
+            WorkspaceError::Io(io::Error::other(format!("{} is not UTF-8", p.display())))
+        })
+    };
+    let (store_arg, wt_arg) = (utf8(store)?, utf8(&wt.path)?);
+    git(&top, &["init", "-q", "--bare", "--template=", &store_arg])?;
     let in_store = |args: &[&str], work_tree: bool| -> Result<()> {
         let mut c = base_command(&top);
         c.arg(format!("--git-dir={store_arg}"));
         if work_tree {
-            c.arg(format!("--work-tree={}", wt.path.display()));
+            c.arg(format!("--work-tree={wt_arg}"));
         }
         let out = c.args(args).output()?;
         if !out.status.success() {
@@ -358,9 +376,10 @@ pub fn agent_store(wt: &Worktree) -> Result<()> {
         }
         Ok(())
     };
-    let top_arg = top.display().to_string();
+    let top_arg = utf8(&top)?;
     let refspec = format!("{}:refs/heads/{}", wt.base, wt.branch);
     in_store(&["config", "core.bare", "false"], false)?;
+    in_store(&["config", "core.worktree", &wt_arg], false)?;
     in_store(&["fetch", "-q", "--no-tags", &top_arg, &refspec], false)?;
     in_store(
         &["symbolic-ref", "HEAD", &format!("refs/heads/{}", wt.branch)],
@@ -370,6 +389,16 @@ pub fn agent_store(wt: &Worktree) -> Result<()> {
     // Commits made inside the sandbox stay there; IGris makes the task's real commit.
     in_store(&["config", "user.name", "IGris task"], false)?;
     in_store(&["config", "user.email", "task@igris.invalid"], false)?;
+    let root = Root::open(store)?;
+    root.create_dir_all(Path::new("info"))?;
+    let mut exclude = String::new();
+    for name in SRT_STAND_INS {
+        exclude.push_str(&format!("/{name}\n"));
+    }
+    io::Write::write_all(
+        &mut root.write(Path::new("info/exclude"))?,
+        exclude.as_bytes(),
+    )?;
     Ok(())
 }
 

@@ -80,10 +80,34 @@ fn repo() -> Repo {
     }
 }
 
+/// The task's git store, where the sandbox's `GIT_DIR` points: in the task home.
+fn store_of(r: &Repo) -> PathBuf {
+    r.root.join("home").join(igris_sandbox::srt::GIT_STORE)
+}
+
 fn with_store(r: &Repo, task: &str) -> Worktree {
     let wt = create(&r.repo, task, BaseChoice::LastCommit).unwrap();
-    agent_store(&wt).unwrap();
+    fs::create_dir_all(r.root.join("home")).unwrap();
+    agent_store(&wt, &store_of(r)).unwrap();
     wt
+}
+
+/// git as the agent runs it inside the sandbox: through `GIT_DIR` and `GIT_WORK_TREE`.
+fn agent_git(r: &Repo, wt: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(args)
+        .env("GIT_DIR", store_of(r))
+        .env("GIT_WORK_TREE", wt)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
 }
 
 #[test]
@@ -98,12 +122,12 @@ fn the_agent_store_holds_only_the_base_history() {
         assert!(host.contains(c.as_str()), "{c} not planted");
     }
     let wt = with_store(&r, "fix-1a2b");
-    let store = wt.path.join(".git");
-    assert!(
-        store.is_dir(),
-        "the worktree's .git is not a store of its own"
-    );
-    let inside = sh_git(
+    let store = store_of(&r);
+    assert!(store.is_dir());
+    // The worktree's `.git` stays git's link to the host's records.
+    assert!(wt.path.join(".git").is_file());
+    let inside = agent_git(
+        &r,
         &wt.path,
         &["cat-file", "--batch-all-objects", "--batch-check"],
     );
@@ -112,13 +136,13 @@ fn the_agent_store_holds_only_the_base_history() {
     }
     assert!(!store.join("objects/info/alternates").exists());
     assert_eq!(
-        sh_git(&wt.path, &["for-each-ref", "--format=%(refname)"]),
+        agent_git(&r, &wt.path, &["for-each-ref", "--format=%(refname)"]),
         "refs/heads/igris/fix-1a2b"
     );
-    assert_eq!(sh_git(&wt.path, &["rev-parse", "HEAD"]), wt.base);
-    assert_eq!(sh_git(&wt.path, &["remote"]), "");
+    assert_eq!(agent_git(&r, &wt.path, &["rev-parse", "HEAD"]), wt.base);
+    assert_eq!(agent_git(&r, &wt.path, &["remote"]), "");
     // The index matches the files: nothing shows as changed.
-    assert_eq!(sh_git(&wt.path, &["status", "--porcelain"]), "");
+    assert_eq!(agent_git(&r, &wt.path, &["status", "--porcelain"]), "");
 }
 
 /// A script that leaves `marker` if anything runs it.
@@ -133,13 +157,27 @@ fn tripwire(dir: &Path, name: &str, marker: &Path) -> PathBuf {
     p
 }
 
-/// What an agent can write: its store's config and hooks, attributes, and a nested repo.
-fn plant_traps(r: &Repo, wt: &Path) -> PathBuf {
+fn git_dir_config(git_dir: &Path, key: &str, value: &str) {
+    let out = Command::new("git")
+        .arg(format!("--git-dir={}", git_dir.display()))
+        .args(["config", key, value])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// What an agent can write: its store's config and hooks (`store`, a git dir), attributes in
+/// the worktree, and a nested repo there.
+fn plant_traps(r: &Repo, wt: &Path, store: &Path) -> PathBuf {
     let marker = r.root.join("trap-ran");
     let bin = r.root.join("traps");
     fs::create_dir_all(&bin).unwrap();
     let t = |n: &str| tripwire(&bin, n, &marker).display().to_string();
-    let config = |dir: &Path| {
+    let config = |git_dir: &Path| {
         for (k, v) in [
             ("core.fsmonitor", t("fsmonitor")),
             ("core.hooksPath", bin.display().to_string()),
@@ -150,11 +188,11 @@ fn plant_traps(r: &Repo, wt: &Path) -> PathBuf {
             ("credential.helper", format!("!{}", t("credential"))),
             ("core.pager", t("pager")),
         ] {
-            sh_git(dir, &["config", k, &v]);
+            git_dir_config(git_dir, k, &v);
         }
     };
-    config(wt);
-    fs::create_dir_all(wt.join(".git/hooks")).unwrap();
+    config(store);
+    fs::create_dir_all(store.join("hooks")).unwrap();
     for hook in [
         "pre-commit",
         "commit-msg",
@@ -162,42 +200,38 @@ fn plant_traps(r: &Repo, wt: &Path) -> PathBuf {
         "post-checkout",
         "post-index-change",
     ] {
-        tripwire(&wt.join(".git/hooks"), hook, &marker);
+        tripwire(&store.join("hooks"), hook, &marker);
         tripwire(&bin, hook, &marker);
     }
     fs::write(wt.join(".gitattributes"), "* filter=trap diff=trap\n").unwrap();
     let sub = wt.join("sub");
     fs::create_dir(&sub).unwrap();
     sh_git(&sub, &["init", "-q"]);
-    config(&sub);
+    config(&sub.join(".git"));
     fs::write(sub.join("x"), "x\n").unwrap();
+    let quiet = [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ];
+    sh_git(&sub, &[&quiet[..], &["add", "x"]].concat());
     sh_git(
         &sub,
         &[
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "add",
-            "x",
-        ],
-    );
-    sh_git(
-        &sub,
-        &[
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "user.name=a",
-            "-c",
-            "user.email=a@b",
-            "commit",
-            "-q",
-            "-m",
-            "x",
-        ],
+            &quiet[..],
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@b",
+                "commit",
+                "-q",
+                "-m",
+                "x",
+            ],
+        ]
+        .concat(),
     );
     marker
 }
@@ -206,7 +240,7 @@ fn plant_traps(r: &Repo, wt: &Path) -> PathBuf {
 fn host_git_never_runs_what_the_agent_can_change() {
     let r = repo();
     let wt = with_store(&r, "fix-1a2b");
-    let marker = plant_traps(&r, &wt.path);
+    let marker = plant_traps(&r, &wt.path, &store_of(&r));
     let _ = fs::remove_file(&marker);
     fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
     let c = commit(&wt.path, "task: fix").unwrap().expect("a commit");
@@ -222,14 +256,41 @@ fn host_git_never_runs_what_the_agent_can_change() {
 }
 
 #[test]
+fn a_person_running_git_in_the_worktree_never_runs_the_agents_config() {
+    // Someone looking at a task from a shell: plain git in its worktree reaches the host's
+    // records through the worktree's `.git` file, never the agent's store.
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    let marker = plant_traps(&r, &wt.path, &store_of(&r));
+    let _ = fs::remove_file(&marker);
+    fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
+    for args in [&["status"][..], &["diff"], &["log", "-1"]] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&wt.path)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+}
+
+#[test]
 fn a_replaced_git_file_never_redirects_host_git() {
-    // Without the store, the worktree's `.git` file names the host's records; an agent that
-    // swaps it for a folder of its own must not get its config run by IGris's commit.
+    // An agent that swaps the worktree's `.git` file for a folder of its own must not get its
+    // config run by IGris's commit.
     let r = repo();
     let wt = create(&r.repo, "fix-1a2b", BaseChoice::LastCommit).unwrap();
     fs::remove_file(wt.path.join(".git")).unwrap();
     sh_git(&wt.path, &["init", "-q"]);
-    let marker = plant_traps(&r, &wt.path);
+    let marker = plant_traps(&r, &wt.path, &wt.path.join(".git"));
     let _ = fs::remove_file(&marker);
     fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
     let c = commit(&wt.path, "task: fix").unwrap().expect("a commit");
@@ -300,12 +361,12 @@ mod inside_srt {
         let r = repo();
         let wt = with_store(&r, "fix-1a2b");
         let before = host_state(&r.repo);
+        let gitfile = fs::read(wt.path.join(".git")).unwrap();
         let home = r.root.join("home");
         let mb = r.root.join("mb");
         for d in ["req", "ans", "srt-tmp"] {
             fs::create_dir_all(mb.join(d)).unwrap();
         }
-        fs::create_dir_all(&home).unwrap();
         srt::prepare_home(&Root::open(&home).unwrap()).unwrap();
         let policy = Policy {
             os: Os::current(),
@@ -322,16 +383,15 @@ mod inside_srt {
             .write_settings(&Root::open(&r.root).unwrap(), "srt.json")
             .unwrap();
         let script = r#"set -e
-            git status --porcelain; echo "status: ok"
+            [ -z "$(git status --porcelain)" ] && echo "status: clean"
             echo changed > a.txt
             git diff --stat | tail -1
             git -c user.name=agent -c user.email=agent@x commit -qam "agent commit"; echo "commit: ok"
             git log --oneline | wc -l | sed 's/^/log: /'
             git cat-file --batch-all-objects --batch-check
-            git tag v-agent; git branch other
-            # srt itself refuses writes to a repo's config and hooks; either way they stay here.
-            git config core.editor vi 2>/dev/null || echo "config write: refused"
-            (echo hook > .git/hooks/pre-commit) 2>/dev/null || echo "hook write: refused"
+            git tag v-agent; git branch other; git config core.editor vi
+            (echo "gitdir: /tmp/x" > .git) 2>/dev/null && echo ".git: REWRITTEN" || echo ".git: kept"
+            rm -f .git 2>/dev/null && echo ".git: REMOVED" || echo ".git: kept"
             ls "$1/.git" >/dev/null 2>&1 && echo "host .git: VISIBLE" || echo "host .git: hidden"
             git --git-dir="$1/.git" log --oneline >/dev/null 2>&1 && echo "host log: READ" || echo "host log: denied"
             echo done"#;
@@ -364,9 +424,10 @@ mod inside_srt {
         eprintln!("--- inside srt ---\n{out}\n{err}");
         assert!(status.success(), "{out}\n{err}");
         for line in [
-            "status: ok",
+            "status: clean",
             "commit: ok",
             "log: 2",
+            ".git: kept",
             "host .git: hidden",
             "host log: denied",
             "done",
@@ -376,10 +437,16 @@ mod inside_srt {
                 "missing {line:?}:\n{out}\n{err}"
             );
         }
+        assert!(
+            !out.contains("REWRITTEN") && !out.contains("REMOVED"),
+            "{out}"
+        );
         for c in &r.canaries {
             assert!(!out.contains(c.as_str()), "{c} reachable inside:\n{out}");
         }
-        // The agent's tag, branch, config and hook stayed in its own store.
+        // The worktree's link to the host's records is untouched, and the agent's tag, branch
+        // and config stayed in its own store.
+        assert_eq!(fs::read(wt.path.join(".git")).unwrap(), gitfile);
         assert_eq!(host_state(&r.repo), before);
         assert!(!sh_git(&r.repo, &["tag"]).contains("v-agent"));
         assert_eq!(sh_git(&r.repo, &["rev-parse", "igris/fix-1a2b"]), wt.base);
