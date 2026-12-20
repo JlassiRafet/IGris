@@ -58,7 +58,9 @@ struct Sandboxed {
 impl Sandboxed {
     /// The task's folders, its mailbox (emptied) and the shim running inside srt.
     async fn start(s: &Srt) -> (Sandboxed, Mailbox) {
-        let dir = tempfile::tempdir().unwrap();
+        // srt's proxy sockets live in the mailbox's `srt-tmp/`, and a socket path has at most
+        // 104 bytes on macOS: macOS's per-user temp folder is too deep for that.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let root = dir.path().canonicalize().unwrap();
         for d in ["runtime", "wt", "home"] {
             fs::create_dir_all(root.join(d)).unwrap();
