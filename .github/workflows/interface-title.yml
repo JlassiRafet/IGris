@@ -1,0 +1,29 @@
+name: interface-title
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+permissions:
+  contents: read
+jobs:
+  interface-title:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: "[interface] in the title when contracts or migrations change"
+        # The title goes through env, never into the script text.
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          changed=$(git diff --name-only "$BASE...$HEAD" -- crates/contracts crates/store/migrations)
+          if [ -z "$changed" ]; then echo "no interface files changed"; exit 0; fi
+          printf 'interface files changed:\n%s\n' "$changed"
+          case "$TITLE" in
+            *"[interface]"*) echo "title has [interface]" ;;
+            *) echo "::error::this PR changes crates/contracts or crates/store/migrations; put [interface] in its title"; exit 1 ;;
+          esac
