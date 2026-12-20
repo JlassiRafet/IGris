@@ -72,16 +72,87 @@ fn git_code(dir: &Path, args: &[&str]) -> Result<(Option<i32>, String)> {
 }
 
 fn raw(dir: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
+    base_command(dir).args(args).output()
+}
+
+/// git in `dir` with hooks and fsmonitor off (both are commands git would run). `-c` reaches
+/// every git this one starts, nested repos included.
+fn base_command(dir: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C")
         .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ])
         // An inherited GIT_DIR or GIT_INDEX_FILE would point every call at another repo.
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
+        .env_remove("GIT_INDEX_FILE");
+    c
+}
+
+/// git for a task worktree through the host's own records of it, never through the
+/// worktree's `.git`, which the agent can write.
+fn wt_output(wt: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let admin = admin_dir(wt)?;
+    Ok(base_command(wt)
+        .arg(format!("--git-dir={}", admin.display()))
+        .arg(format!("--work-tree={}", wt.display()))
+        .args(args)
+        .output()?)
+}
+
+fn wt_git(wt: &Path, args: &[&str]) -> Result<(Option<i32>, String)> {
+    let out = wt_output(wt, args)?;
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(git_error(args, &out));
+    }
+    Ok((
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
+    ))
+}
+
+fn wt_git_ok(wt: &Path, args: &[&str]) -> Result<String> {
+    let out = wt_output(wt, args)?;
+    if !out.status.success() {
+        return Err(git_error(args, &out));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+}
+
+/// The host's record (`<common dir>/worktrees/<name>`) of task worktree `wt`, found from the
+/// host's side: `wt` must be `<repo>/.igris/worktrees/<task>`, and the record's `gitdir`
+/// must name `wt/.git`.
+fn admin_dir(wt: &Path) -> Result<PathBuf> {
+    let task = wt.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    check_task_id(task)?;
+    let top = wt
+        .ancestors()
+        .nth(3)
+        .ok_or_else(|| WorkspaceError::BadTaskId(task.into()))?;
+    if top.join(WORKTREES).join(task) != wt {
+        return Err(WorkspaceError::BadTaskId(task.into()));
+    }
+    let common = PathBuf::from(git(
+        top,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?);
+    let want = fs::canonicalize(wt)?.join(".git");
+    for entry in fs::read_dir(common.join("worktrees"))? {
+        let admin = entry?.path();
+        match fs::read_to_string(admin.join("gitdir")) {
+            Ok(s) if Path::new(s.trim_end()) == want => return Ok(admin),
+            _ => {}
+        }
+    }
+    Err(WorkspaceError::Git {
+        args: "worktree".into(),
+        stderr: format!("no worktree record for {}", wt.display()),
+    })
 }
 
 /// NUL-separated path list from git (`-z`).
@@ -233,12 +304,73 @@ pub fn single_links(wt: &Path) -> Result<Vec<PathBuf>> {
 /// nothing changed.
 pub fn commit(wt: &Path, message: &str) -> Result<Option<String>> {
     single_links(wt)?;
-    git(wt, &["add", "-A"])?;
-    if git(wt, &["status", "--porcelain"])?.is_empty() {
+    // Never step into a nested repo: its config is the agent's.
+    wt_git_ok(wt, &["-c", "diff.ignoreSubmodules=all", "add", "-A"])?;
+    if wt_git(wt, &["diff", "--cached", "--quiet"])?.0 == Some(0) {
         return Ok(None);
     }
-    git(wt, &["commit", "-q", "--no-verify", "-m", message])?;
-    Ok(Some(git(wt, &["rev-parse", "HEAD"])?))
+    wt_git_ok(
+        wt,
+        &[
+            "-c",
+            "diff.ignoreSubmodules=all",
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            message,
+        ],
+    )?;
+    Ok(Some(wt_git_ok(wt, &["rev-parse", "HEAD"])?))
+}
+
+/// Gives the task its own git (D128): the worktree's `.git` becomes a store holding only the
+/// history of the task's base commit, on branch `igris/<task>`, with an index matching the
+/// base and no remote, alternates, tags or other branches. The host never reads it again:
+/// its own calls for the worktree go through its records ([`commit`]).
+pub fn agent_store(wt: &Worktree) -> Result<()> {
+    // Only a worktree the host has a record of, checked before its `.git` file goes.
+    admin_dir(&wt.path)?;
+    let top = wt
+        .path
+        .ancestors()
+        .nth(3)
+        .map(Path::to_owned)
+        .unwrap_or_default();
+    Root::open(&wt.path)?.remove_file(Path::new(".git"))?;
+    let store = wt.path.join(".git");
+    let store_arg = store.to_str().ok_or_else(|| {
+        WorkspaceError::Io(io::Error::other(format!(
+            "{} is not UTF-8",
+            store.display()
+        )))
+    })?;
+    git(&top, &["init", "-q", "--bare", "--template=", store_arg])?;
+    let in_store = |args: &[&str], work_tree: bool| -> Result<()> {
+        let mut c = base_command(&top);
+        c.arg(format!("--git-dir={store_arg}"));
+        if work_tree {
+            c.arg(format!("--work-tree={}", wt.path.display()));
+        }
+        let out = c.args(args).output()?;
+        if !out.status.success() {
+            return Err(git_error(args, &out));
+        }
+        Ok(())
+    };
+    let top_arg = top.display().to_string();
+    let refspec = format!("{}:refs/heads/{}", wt.base, wt.branch);
+    in_store(&["config", "core.bare", "false"], false)?;
+    in_store(&["fetch", "-q", "--no-tags", &top_arg, &refspec], false)?;
+    in_store(
+        &["symbolic-ref", "HEAD", &format!("refs/heads/{}", wt.branch)],
+        false,
+    )?;
+    in_store(&["read-tree", &wt.base], true)?;
+    // Commits made inside the sandbox stay there; IGris makes the task's real commit.
+    in_store(&["config", "user.name", "IGris task"], false)?;
+    in_store(&["config", "user.email", "task@igris.invalid"], false)?;
+    Ok(())
 }
 
 /// Commits only `path` (for example `igris.toml`), leaving anything else the user staged

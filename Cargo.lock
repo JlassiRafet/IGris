@@ -739,6 +739,7 @@ dependencies = [
  "igris-sandbox",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
