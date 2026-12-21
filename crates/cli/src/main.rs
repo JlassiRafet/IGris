@@ -26,6 +26,9 @@ enum Command {
     /// Run the background core
     #[command(hide = true)]
     Core,
+    /// Attack the given canaries from inside a sandbox and check what must still work
+    #[command(hide = true, name = "sandbox-probe")]
+    SandboxProbe { canaries: Vec<std::path::PathBuf> },
     /// Answer Claude's permission prompts through a task's mailbox (an MCP stdio server)
     #[command(hide = true)]
     McpApprove {
@@ -48,6 +51,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::SandboxProbe { canaries }) => {
+            print!(
+                "{}{}",
+                igris_sandbox::probe::attack(&canaries),
+                igris_sandbox::probe::controls()
+            );
+            ExitCode::SUCCESS
+        }
         Some(Command::McpApprove { mailbox }) => approve::main(&mailbox),
         None => tui(),
     }
