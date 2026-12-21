@@ -7,10 +7,10 @@ IGris is a local-first command center for coding agents, written in Rust. It run
 > **Status: pre-alpha.** Version 0.3.0 opens a terminal interface that runs a built-in fake agent from start to finish, asks before it acts and lands its work locally on your yes; it doesn't run real agents yet.
 
 ## What it aims to do
-- **Run each task in its own boundary.** Every agent gets its own git worktree and a per-task sandbox: a private home and temp directories, no access to the rest of your machine, and network only to the hosts it needs.
+- **Run each task in its own boundary.** Every agent gets its own git worktree and a per-task sandbox: a private home and temp directories, its task workspace and the system resources it is allowed, and network only to the hosts it needs. Unrelated files, credentials and processes on your machine, and other tasks, are restricted.
 - **Keep you in charge.** An agent asks before it acts outside its sandbox, and IGris shows you the exact action. Nothing is approved by default, and an agent never lands its own work.
 - **Check claims against facts.** IGris runs the project's own checks before and after a task and reports what it verified itself, separately from what the agent says.
-- **Stay on your machine.** No telemetry. Nothing leaves the machine unless you turn it on.
+- **Stay on your machine.** IGris runs locally and collects no telemetry; it sends nothing off the machine unless you turn it on. Agents talk to the providers you configure, limited by the task's network policy.
 
 Linux comes first, then macOS. Windows is not planned for the first release.
 
