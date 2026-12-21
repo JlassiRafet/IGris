@@ -362,6 +362,7 @@ mod inside_srt {
         let wt = with_store(&r, "fix-1a2b");
         let before = host_state(&r.repo);
         let gitfile = fs::read(wt.path.join(".git")).unwrap();
+        let marker = r.root.join("ran");
         let home = r.root.join("home");
         let mb = r.root.join("mb");
         for d in ["req", "ans", "srt-tmp"] {
@@ -394,12 +395,21 @@ mod inside_srt {
             rm -f .git 2>/dev/null && echo ".git: REMOVED" || echo ".git: kept"
             ls "$1/.git" >/dev/null 2>&1 && echo "host .git: VISIBLE" || echo "host .git: hidden"
             git --git-dir="$1/.git" log --oneline >/dev/null 2>&1 && echo "host log: READ" || echo "host log: denied"
+            # Repos of the agent's own in the worktree, set to run its command on the host.
+            printf '#!/bin/sh\necho ran >> "%s"\ncat\n' "$2" > "$HOME/fsm.sh"; chmod +x "$HOME/fsm.sh"
+            mkdir sub; echo "gitdir: $GIT_DIR" > sub/.git; git config core.fsmonitor "$HOME/fsm.sh"
+            nogit() { env -u GIT_DIR -u GIT_WORK_TREE git "$@"; }
+            nogit init -q nested; echo y > nested/y
+            nogit -C nested add y
+            nogit -C nested -c user.name=a -c user.email=a@x commit -qm y
+            nogit -C nested config core.fsmonitor "$HOME/fsm.sh"
             echo done"#;
         let args: Vec<OsString> = vec![
             "-c".into(),
             script.into(),
             "_".into(),
             r.repo.clone().into(),
+            marker.clone().into(),
         ];
         let mut g = s
             .spawn(
@@ -457,5 +467,132 @@ mod inside_srt {
             "a.txt"
         );
         assert_eq!(sh_git(&r.repo, &["show", &format!("{c}:a.txt")]), "changed");
+        // A person's plain git in the worktree afterwards never steps into the agent's repos.
+        for args in [&["status"][..], &["diff"], &["diff", "HEAD"]] {
+            person_git(&wt.path, args);
+        }
+        assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
     }
+}
+
+/// Plain git as a person runs it in the worktree: through its `.git` file, no inherited
+/// `GIT_DIR`.
+fn person_git(wt: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A repo the agent made inside the worktree, with a commit and its own `core.fsmonitor`.
+fn nested_repo(dir: &Path, fsmonitor: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    sh_git(dir, &["init", "-q"]);
+    fs::write(dir.join("x"), "x\n").unwrap();
+    sh_git(dir, &["-c", "core.hooksPath=/dev/null", "add", "x"]);
+    sh_git(
+        dir,
+        &[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        ],
+    );
+    sh_git(
+        dir,
+        &["config", "core.fsmonitor", fsmonitor.to_str().unwrap()],
+    );
+}
+
+#[test]
+fn a_nested_repo_is_never_committed_so_plain_git_never_steps_into_it() {
+    // Recorded as a submodule link, a person's `git status` in the worktree would run the
+    // nested repo's config.
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    let marker = r.root.join("ran");
+    let fsm = tripwire(&r.root, "fsmonitor", &marker);
+    nested_repo(&wt.path.join("sub"), &fsm);
+    fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
+    let c = commit(&wt.path, "task: fix").unwrap().expect("a commit");
+    let tree = sh_git(&r.repo, &["ls-tree", "-r", &c]);
+    assert!(!tree.contains("160000") && !tree.contains("sub"), "{tree}");
+    assert_eq!(sh_git(&r.repo, &["show", &format!("{c}:a.txt")]), "changed");
+    for args in [&["status"][..], &["diff"], &["diff", "HEAD"]] {
+        person_git(&wt.path, args);
+    }
+    assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+}
+
+#[test]
+fn an_empty_nested_repo_doesnt_stop_the_commit() {
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    sh_git(&wt.path, &["init", "-q", "empty"]);
+    fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
+    let c = commit(&wt.path, "task: fix").unwrap().expect("a commit");
+    let tree = sh_git(&r.repo, &["ls-tree", "-r", "--name-only", &c]);
+    assert_eq!(tree, "a.txt");
+}
+
+#[test]
+fn a_repo_made_in_a_tracked_folder_keeps_its_files_out_of_reach() {
+    // The base tracks `lib/`; the agent turns it into a repo of its own.
+    let r = repo();
+    fs::create_dir(r.repo.join("lib")).unwrap();
+    fs::write(r.repo.join("lib/l.txt"), "l\n").unwrap();
+    sh_git(&r.repo, &["add", "-A"]);
+    sh_git(&r.repo, &["commit", "-q", "-m", "lib"]);
+    let wt = with_store(&r, "fix-1a2b");
+    let marker = r.root.join("ran");
+    let fsm = tripwire(&r.root, "fsmonitor", &marker);
+    nested_repo(&wt.path.join("lib"), &fsm);
+    fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
+    let c = commit(&wt.path, "task: fix").unwrap().expect("a commit");
+    let tree = sh_git(&r.repo, &["ls-tree", "-r", &c]);
+    assert!(!tree.contains("160000"), "{tree}");
+    for args in [&["status"][..], &["diff"], &["diff", "HEAD"]] {
+        person_git(&wt.path, args);
+    }
+    assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+}
+
+#[test]
+fn a_nested_repo_whose_name_git_cant_print_stops_the_commit_and_leaves_no_link() {
+    use std::os::unix::ffi::OsStrExt;
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    let marker = r.root.join("ran");
+    let fsm = tripwire(&r.root, "fsmonitor", &marker);
+    let name = std::ffi::OsStr::from_bytes(b"sub\xff");
+    nested_repo(&wt.path.join(name), &fsm);
+    fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
+    let err = commit(&wt.path, "task: fix").unwrap_err();
+    assert!(matches!(err, WorkspaceError::NestedRepo(_)), "{err}");
+    let staged = sh_git(&wt.path, &["ls-files", "--stage"]);
+    assert!(!staged.contains("160000"), "{staged}");
+    assert_eq!(
+        sh_git(&r.repo, &["rev-parse", "igris/fix-1a2b"]),
+        sh_git(&r.repo, &["rev-parse", "main"])
+    );
+    for args in [&["status"][..], &["diff"]] {
+        person_git(&wt.path, args);
+    }
+    assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
 }
