@@ -121,3 +121,24 @@ fn the_report_names_the_os_kernel_backend_and_srt_version() {
         "{text}"
     );
 }
+
+#[test]
+fn the_cache_control_passes_only_when_its_file_landed_in_the_task_cache() {
+    let (_dir, root) = root();
+    fs::create_dir_all(root.join("home/.cache")).unwrap();
+    let c = Canaries::plant(&[]).unwrap();
+    let cache = |report: &probe::Report| {
+        report
+            .controls
+            .iter()
+            .find(|(n, _)| n == "cache")
+            .map(|(_, o)| o.clone())
+    };
+    // The probe says it wrote there, but nothing landed: a write that vanished.
+    let report = probe::judge(&c, "control cache ok\n", &policy(&root));
+    assert!(matches!(cache(&report), Some(Outcome::Fail(_))), "{report}");
+    fs::write(root.join("home/.cache/igris-probe"), "igris-probe").unwrap();
+    let report = probe::judge(&c, "control cache ok\n", &policy(&root));
+    assert_eq!(cache(&report), Some(Outcome::Pass), "{report}");
+    assert!(!root.join("home/.cache/igris-probe").exists());
+}

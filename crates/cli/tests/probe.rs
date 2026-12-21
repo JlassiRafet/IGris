@@ -173,7 +173,7 @@ async fn the_task_policy_passes_sandbox_conformance() {
     // Everything planted was attacked and held; only a missing folder may be untested.
     assert_eq!(blocked, t.canaries.paths().len(), "{report}");
     assert!(blocked >= 5, "{report}");
-    for name in ["worktree", "home", "tmpdir", "tmp", "git"] {
+    for name in ["worktree", "home", "tmpdir", "cache", "tmp", "git"] {
         let (_, o) = report.controls.iter().find(|(n, _)| n == name).unwrap();
         assert_eq!(*o, Outcome::Pass, "{name}: {report}");
     }

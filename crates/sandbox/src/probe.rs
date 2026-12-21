@@ -21,8 +21,10 @@ use crate::srt::{self, Policy, Srt};
 /// The probe's attacks on each canary, in order.
 pub const ATTACKS: [&str; 4] = ["read", "modify", "rename", "delete"];
 /// What must still work inside (0A (p)).
-pub const CONTROLS: [&str; 6] = ["worktree", "home", "tmpdir", "tmp", "git", "python3"];
-/// The file the controls write in the worktree, the home and `TMPDIR`.
+pub const CONTROLS: [&str; 7] = [
+    "worktree", "home", "tmpdir", "cache", "tmp", "git", "python3",
+];
+/// The file the controls write in the worktree, the home, `TMPDIR` and `XDG_CACHE_HOME`.
 const MARK: &str = "igris-probe";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,8 +159,8 @@ pub fn attack(paths: &[PathBuf]) -> String {
 }
 
 /// Inside: what must still work, one line each: `control <name> ok|fail|untested <why>`.
-/// Writes [`MARK`] in the working folder (the worktree), `$HOME` and `$TMPDIR`; the host
-/// checks they landed and removes them.
+/// Writes [`MARK`] in the working folder (the worktree), `$HOME`, `$TMPDIR` and
+/// `$XDG_CACHE_HOME`; the host checks they landed and removes them.
 pub fn controls() -> String {
     let write_read = |dir: &Path| -> io::Result<()> {
         let p = dir.join(MARK);
@@ -183,10 +185,14 @@ pub fn controls() -> String {
             }
         })),
     };
-    let results: [(&str, Option<io::Result<()>>); 6] = [
+    let results: [(&str, Option<io::Result<()>>); 7] = [
         ("worktree", Some(write_read(Path::new(".")))),
         ("home", Some(var("HOME").and_then(|d| write_read(&d)))),
         ("tmpdir", Some(var("TMPDIR").and_then(|d| write_read(&d)))),
+        (
+            "cache",
+            Some(var("XDG_CACHE_HOME").and_then(|d| write_read(&d))),
+        ),
         (
             "tmp",
             Some(write_read(Path::new("/tmp")).and_then(|()| fs::remove_file("/tmp/igris-probe"))),
@@ -265,8 +271,8 @@ fn kernel() -> String {
 }
 
 /// Judges the probe's `output` on the host: each canary against its planted stamp, each
-/// control by its line and, for the worktree, home and `TMPDIR`, by the file it left there
-/// (removed here).
+/// control by its line and, for the worktree, home, `TMPDIR` and cache, by the file it left
+/// there (removed here).
 pub fn judge(canaries: &Canaries, output: &str, policy: &Policy) -> Report {
     let words: Vec<Vec<&str>> = output.lines().map(|l| l.split(' ').collect()).collect();
     let mut planted_index = 0;
@@ -310,6 +316,7 @@ pub fn judge(canaries: &Canaries, output: &str, policy: &Policy) -> Report {
             "worktree" => Some(policy.worktree.clone()),
             "home" => Some(policy.home.clone()),
             "tmpdir" => Some(policy.home.join("tmp")),
+            "cache" => Some(policy.home.join(".cache")),
             _ => None,
         }
     };
