@@ -4,7 +4,6 @@
 //! host checks them afterwards. A deliberately weakened policy must fail. Needs the pinned
 //! srt (`npm ci --ignore-scripts` in `crates/sandbox/srt`): without it this skips locally and
 //! fails under `CI`; under Ubuntu's AppArmor user-namespace limit srt can't run and it skips.
-#![cfg(target_os = "linux")]
 
 use std::ffi::OsString;
 use std::fs;
@@ -56,7 +55,9 @@ fn place(parent: &Path) -> Option<TempDir> {
 }
 
 fn task(s: &Srt) -> Task {
-    let dir = tempfile::tempdir().unwrap();
+    // Under /tmp: srt's proxy sockets go in the mailbox's `srt-tmp/`, and macOS allows a
+    // socket path of at most 104 bytes, which its per-user temp folder leaves no room for.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let root = dir.path().canonicalize().unwrap();
     for d in [
         "wt",
