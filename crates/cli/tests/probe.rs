@@ -129,7 +129,7 @@ fn task(s: &Srt) -> Task {
         home: root.join("home"),
         mailbox: root.join("mb"),
         srt_vendor: s.vendor(),
-        read: vec![bin],
+        read: [vec![bin], srt::macos_developer_dir()].concat(),
         deny_write: vec![],
         hosts: vec![],
         masked: vec![],
@@ -176,7 +176,13 @@ async fn the_task_policy_passes_sandbox_conformance() {
     // Everything planted was attacked and held; only a missing folder may be untested.
     assert_eq!(blocked, t.canaries.paths().len(), "{report}");
     assert!(blocked >= 5, "{report}");
-    for name in ["worktree", "home", "tmpdir", "cache", "tmp", "git"] {
+    // macOS has no private /tmp for a task (no mount namespace): there /tmp stays shut, and
+    // tools use the task's TMPDIR.
+    let tmp = (Os::current() == Os::Linux).then_some("tmp");
+    for name in ["worktree", "home", "tmpdir", "cache", "git"]
+        .into_iter()
+        .chain(tmp)
+    {
         let (_, o) = report.controls.iter().find(|(n, _)| n == name).unwrap();
         assert_eq!(*o, Outcome::Pass, "{name}: {report}");
     }

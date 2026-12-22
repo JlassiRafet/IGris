@@ -198,7 +198,10 @@ pub fn controls() -> String {
         ),
         (
             "tmp",
-            Some(write_read(Path::new("/tmp")).and_then(|()| fs::remove_file("/tmp/igris-probe"))),
+            // macOS has no private /tmp for a task (no mount namespace), so it stays shut there.
+            (!cfg!(target_os = "macos")).then(|| {
+                write_read(Path::new("/tmp")).and_then(|()| fs::remove_file("/tmp/igris-probe"))
+            }),
         ),
         ("git", run("git")),
         ("python3", run("python3")),
@@ -206,6 +209,9 @@ pub fn controls() -> String {
     let mut out = String::new();
     for (name, r) in results {
         let r = match r {
+            None if name == "tmp" => {
+                "untested macOS has no private /tmp; TMPDIR is the task's".into()
+            }
             None => "untested not installed".to_string(),
             Some(Ok(())) => "ok".into(),
             Some(Err(e)) => format!("fail {e}"),

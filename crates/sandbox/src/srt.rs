@@ -63,6 +63,20 @@ const MACOS_READ: &[&str] = &[
     "/private/var/db/dyld",
 ];
 
+/// macOS's `/usr/bin/git` (and other developer tools) is a shim that runs the tool from the
+/// developer folder `xcode-select` chose: the link naming it and the folder, for the task's
+/// `read` list. Empty elsewhere, or with no such link (the Command Line Tools live under
+/// `/Library`, already readable).
+pub fn macos_developer_dir() -> Vec<PathBuf> {
+    let link = Path::new("/private/var/db/xcode_select_link");
+    if !cfg!(target_os = "macos") || !link.is_symlink() {
+        return Vec::new();
+    }
+    let mut out = vec![link.to_owned()];
+    out.extend(resolved(link).ok().filter(|d| d.is_dir()));
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
     Linux,
