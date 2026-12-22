@@ -420,25 +420,40 @@ pub fn agent_store(wt: &Worktree, store: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removes every entry named `.git` below the worktree's root (files, folders and links,
-/// never a link's target; folder links aren't walked into) and returns their paths, sorted.
-/// The root's own `.git`, git's link to the host's records, stays. Run after the agent has
-/// exited: a `.git` of the agent's in a subfolder would make plain git a person runs there
-/// read the agent's config.
+/// Removes what would make plain git a person runs in a subfolder of the worktree read a repo
+/// of the agent's, and returns the paths removed, sorted: every entry named `.git` in any
+/// letter case below the root (files, folders and links, never a link's target), and the
+/// `HEAD` of any folder git would take for a repo by its shape (`HEAD` with `objects/` and
+/// `refs/`, or with `commondir`). Folder links aren't walked into; a folder the owner can't
+/// list or enter is made so first. The root's own `.git`, git's link to the host's records,
+/// stays. Best effort for a folder the agent wrote (D137): run after the agent has exited.
 pub fn remove_nested_git(wt: &Path) -> Result<Vec<PathBuf>> {
     let root = Root::open(wt)?;
     let mut found = Vec::new();
     let mut dirs = vec![wt.to_owned()];
     while let Some(dir) = dirs.pop() {
+        let mode = fs::symlink_metadata(&dir)?.mode();
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode | 0o700))?;
+        }
+        if dir != wt {
+            let is = |name: &str, folder: bool| {
+                fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_dir() == folder)
+            };
+            if fs::symlink_metadata(dir.join("HEAD")).is_ok_and(|m| !m.is_dir())
+                && ((is("objects", true) && is("refs", true)) || is("commondir", false))
+            {
+                found.push(dir.join("HEAD"));
+            }
+        }
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            let kind = entry.file_type()?;
-            if entry.file_name() == ".git" {
+            if entry.file_name().eq_ignore_ascii_case(".git") {
                 if dir != wt {
                     found.push(path);
                 }
-            } else if kind.is_dir() {
+            } else if entry.file_type()?.is_dir() {
                 dirs.push(path);
             }
         }

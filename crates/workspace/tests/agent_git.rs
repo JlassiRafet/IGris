@@ -730,3 +730,42 @@ fn a_git_file_in_a_subfolder_is_gone_after_the_commit() {
     }
     assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
 }
+
+#[test]
+fn a_folder_shaped_like_a_bare_repo_loses_its_head() {
+    // Git takes a folder holding HEAD, objects/ and refs/ for a repo, with no `.git` name.
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    let marker = r.root.join("ran");
+    let fsm = tripwire(&r.root, "fsmonitor", &marker);
+    let sub = wt.path.join("sub");
+    sh_git(&wt.path, &["init", "-q", "--bare", "sub"]);
+    git_dir_config(&sub, "core.bare", "false");
+    git_dir_config(&sub, "core.worktree", sub.to_str().unwrap());
+    git_dir_config(&sub, "core.fsmonitor", fsm.to_str().unwrap());
+    let removed = remove_nested_git(&wt.path).unwrap();
+    assert_eq!(removed, [sub.join("HEAD")]);
+    person_git(&sub, &["status"]);
+    assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+}
+
+#[test]
+fn a_git_entry_in_a_folder_igris_cant_list_is_removed_too() {
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    fs::create_dir_all(wt.path.join("locked/src")).unwrap();
+    fs::write(wt.path.join("locked/src/.git"), "gitdir: /nowhere\n").unwrap();
+    fs::set_permissions(wt.path.join("locked"), fs::Permissions::from_mode(0o300)).unwrap();
+    let removed = remove_nested_git(&wt.path).unwrap();
+    assert_eq!(removed, [wt.path.join("locked/src/.git")]);
+}
+
+#[test]
+fn a_git_entry_in_any_letter_case_is_removed() {
+    // Case-insensitive disks (macOS by default) open `.GIT` as `.git`.
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    fs::create_dir_all(wt.path.join("src/.GIT")).unwrap();
+    let removed = remove_nested_git(&wt.path).unwrap();
+    assert_eq!(removed, [wt.path.join("src/.GIT")]);
+}
