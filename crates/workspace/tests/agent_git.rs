@@ -299,7 +299,8 @@ fn a_replaced_git_file_never_redirects_host_git() {
 }
 
 #[test]
-fn removing_a_task_with_a_store_leaves_nothing() {
+/// The store lives in the task home, which goes with the task's other folders, not here.
+fn removing_a_task_with_a_store_removes_its_worktree_and_record() {
     let r = repo();
     let wt = with_store(&r, "fix-1a2b");
     remove(&r.repo, "fix-1a2b").unwrap();
@@ -595,4 +596,68 @@ fn a_nested_repo_whose_name_git_cant_print_stops_the_commit_and_leaves_no_link()
         person_git(&wt.path, args);
     }
     assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+}
+
+#[test]
+fn a_base_with_submodule_links_gets_no_agent_store() {
+    // A person's plain git in the worktree steps into a submodule folder the agent could fill
+    // with a repo of its own, so such a base isn't given to an agent yet.
+    let r = repo();
+    let head = sh_git(&r.repo, &["rev-parse", "HEAD"]);
+    sh_git(
+        &r.repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},vendor/lib"),
+        ],
+    );
+    sh_git(&r.repo, &["commit", "-q", "-m", "submodule"]);
+    let wt = create(&r.repo, "fix-1a2b", BaseChoice::LastCommit).unwrap();
+    fs::create_dir_all(r.root.join("home")).unwrap();
+    let err = agent_store(&wt, &store_of(&r)).unwrap_err();
+    assert!(matches!(err, WorkspaceError::Submodules(_)), "{err}");
+    assert!(err.to_string().contains("vendor/lib"), "{err}");
+    assert!(!store_of(&r).exists());
+}
+
+#[test]
+fn an_existing_store_is_never_reused() {
+    // The agent may have written the old one's config.
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    let marker = r.root.join("ran");
+    let ssh = r.root.join("ssh");
+    fs::write(
+        &ssh,
+        format!("#!/bin/sh\necho ssh >> '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let store = store_of(&r);
+    git_dir_config(&store, "core.sshCommand", ssh.to_str().unwrap());
+    git_dir_config(&store, "url.ssh://x/r.insteadOf", r.repo.to_str().unwrap());
+    // So that a second fetch would go ahead: another branch checked out, no objects.
+    agent_git(
+        &r,
+        &wt.path,
+        &["symbolic-ref", "HEAD", "refs/heads/elsewhere"],
+    );
+    fs::remove_dir_all(store.join("objects")).unwrap();
+    fs::create_dir_all(store.join("objects/pack")).unwrap();
+    assert!(agent_store(&wt, &store).is_err());
+    assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+}
+
+#[test]
+fn a_link_at_the_store_path_is_refused() {
+    let r = repo();
+    let wt = create(&r.repo, "fix-1a2b", BaseChoice::LastCommit).unwrap();
+    let elsewhere = r.root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::create_dir_all(r.root.join("home")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, store_of(&r)).unwrap();
+    assert!(agent_store(&wt, &store_of(&r)).is_err());
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 }

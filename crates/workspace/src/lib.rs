@@ -40,6 +40,8 @@ pub enum WorkspaceError {
     NotAFile { path: PathBuf, kind: &'static str },
     #[error("the task holds a git repository of its own, which IGris doesn't commit: {0}")]
     NestedRepo(String),
+    #[error("the task's base has submodule links, which agents can't be given yet: {0}")]
+    Submodules(String),
 }
 
 pub type Result<T> = std::result::Result<T, WorkspaceError>;
@@ -398,6 +400,19 @@ pub fn agent_store(wt: &Worktree, store: &Path) -> Result<()> {
         })
     };
     let (store_arg, wt_arg) = (utf8(store)?, utf8(&wt.path)?);
+    // A person's plain git in the worktree steps into a submodule folder, which the agent
+    // could fill with a repo of its own: such a base isn't given to an agent yet.
+    let links: Vec<String> = git(&top, &["ls-tree", "-r", "-z", &wt.base])?
+        .split('\0')
+        .filter(|e| e.starts_with("160000 "))
+        .filter_map(|e| e.split_once('\t').map(|(_, p)| p.to_owned()))
+        .collect();
+    if !links.is_empty() {
+        return Err(WorkspaceError::Submodules(links.join(", ")));
+    }
+    // A new folder, never one already there: an old store's config is the agent's, and a
+    // link would lead elsewhere.
+    fs::create_dir(store)?;
     git(&top, &["init", "-q", "--bare", "--template=", &store_arg])?;
     let in_store = |args: &[&str], work_tree: bool| -> Result<()> {
         let mut c = base_command(&top);
