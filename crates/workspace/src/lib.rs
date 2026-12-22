@@ -438,15 +438,34 @@ pub fn agent_store(wt: &Worktree, store: &Path) -> Result<()> {
 /// the first is returned once all else is done. Best effort for a folder the agent wrote
 /// (D137): run after the agent has exited.
 pub fn remove_nested_git(wt: &Path) -> Result<Vec<PathBuf>> {
+    walk(wt, &[])
+}
+
+fn walk(wt: &Path, agent_dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let fd = nix::fcntl::open(wt, dir_flags(), Mode::empty()).map_err(io::Error::from)?;
     let mut found = Vec::new();
     let mut errors = Vec::new();
-    clean(fd, wt, 0, &mut found, &mut errors);
+    clean(fd, wt, 0, agent_dirs, &mut found, &mut errors);
     found.sort();
     match errors.into_iter().next() {
         Some(e) => Err(e.into()),
         None => Ok(found),
     }
+}
+
+/// The cleanup to run after every agent run, failed ones too, before anything else reads the
+/// worktree (D137): what `remove_nested_git` removes, and every link in the worktree that
+/// leads into one of `agent_dirs` or to a folder holding one. `agent_dirs` are the folders
+/// the agent could write besides the worktree (its task home, which holds its git store, and
+/// srt's temp folder), so plain git a person runs through such a link never reads a repo
+/// the agent left there. A link that leads nowhere stays: nothing is behind it, and the
+/// cleanup after a later run checks it again. Returns the paths removed, sorted.
+pub fn clean_after_run(wt: &Path, agent_dirs: &[&Path]) -> Result<Vec<PathBuf>> {
+    let dirs: Vec<PathBuf> = agent_dirs
+        .iter()
+        .map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()))
+        .collect();
+    walk(wt, &dirs)
 }
 
 /// Deeper than this, the walk stops with an error: one descriptor is open per level.
@@ -501,6 +520,7 @@ fn clean(
     dir: OwnedFd,
     path: &Path,
     depth: usize,
+    agent_dirs: &[PathBuf],
     found: &mut Vec<PathBuf>,
     errors: &mut Vec<io::Error>,
 ) {
@@ -530,16 +550,37 @@ fn clean(
                 Ok(()) => found.push(at),
                 Err(e) => fail(errors, e, &at),
             }
+        } else if !agent_dirs.is_empty() && is_link(dir, name) {
+            if leads_into(&at, agent_dirs) {
+                match unlinkat(dir, name.as_os_str(), UnlinkatFlags::NoRemoveDir) {
+                    Ok(()) => found.push(at),
+                    Err(e) => fail(errors, e, &at),
+                }
+            }
         } else if is_dir(dir, name) {
             if depth + 1 >= MAX_DEPTH {
                 fail(errors, Errno::ELOOP, &at);
                 continue;
             }
             match open_child(dir, name) {
-                Ok(child) => clean(child, &at, depth + 1, found, errors),
+                Ok(child) => clean(child, &at, depth + 1, agent_dirs, found, errors),
                 Err(e) => fail(errors, e, &at),
             }
         }
+    }
+}
+
+fn is_link(parent: BorrowedFd, name: &OsStr) -> bool {
+    fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .is_ok_and(|st| SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFLNK)
+}
+
+/// Whether the link at `at` ends in, or above, one of `dirs` (canonical). One that can't be
+/// followed to its end for another reason than a missing target counts as leading there.
+fn leads_into(at: &Path, dirs: &[PathBuf]) -> bool {
+    match fs::canonicalize(at) {
+        Ok(t) => dirs.iter().any(|d| t.starts_with(d) || d.starts_with(&t)),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
     }
 }
 

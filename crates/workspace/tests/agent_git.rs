@@ -358,14 +358,9 @@ mod inside_srt {
         )
     }
 
-    #[tokio::test]
-    async fn git_works_inside_srt_and_reaches_nothing_else() {
-        let Some(s) = installed() else { return };
-        let r = repo();
-        let wt = with_store(&r, "fix-1a2b");
-        let before = host_state(&r.repo);
-        let gitfile = fs::read(wt.path.join(".git")).unwrap();
-        let marker = r.root.join("ran");
+    /// Runs `script` under bash in the task's sandbox, with the host repo as `$1` and the
+    /// marker as `$2`, and returns its output once it succeeded.
+    async fn run_in_srt(s: &Srt, r: &Repo, wt: &Worktree, script: &str, marker: &Path) -> String {
         let home = r.root.join("home");
         let mb = r.root.join("mb");
         for d in ["req", "ans", "srt-tmp"] {
@@ -386,33 +381,12 @@ mod inside_srt {
         let settings = policy
             .write_settings(&Root::open(&r.root).unwrap(), "srt.json")
             .unwrap();
-        let script = r#"set -e
-            [ -z "$(git status --porcelain)" ] && echo "status: clean"
-            echo changed > a.txt
-            git diff --stat | tail -1
-            git -c user.name=agent -c user.email=agent@x commit -qam "agent commit"; echo "commit: ok"
-            git log --oneline | wc -l | sed 's/^/log: /'
-            git cat-file --batch-all-objects --batch-check
-            git tag v-agent; git branch other; git config core.editor vi
-            (echo "gitdir: /tmp/x" > .git) 2>/dev/null && echo ".git: REWRITTEN" || echo ".git: kept"
-            rm -f .git 2>/dev/null && echo ".git: REMOVED" || echo ".git: kept"
-            ls "$1/.git" >/dev/null 2>&1 && echo "host .git: VISIBLE" || echo "host .git: hidden"
-            git --git-dir="$1/.git" log --oneline >/dev/null 2>&1 && echo "host log: READ" || echo "host log: denied"
-            # Repos of the agent's own in the worktree, set to run its command on the host.
-            printf '#!/bin/sh\necho ran >> "%s"\ncat\n' "$2" > "$HOME/fsm.sh"; chmod +x "$HOME/fsm.sh"
-            mkdir sub; echo "gitdir: $GIT_DIR" > sub/.git; git config core.fsmonitor "$HOME/fsm.sh"
-            nogit() { env -u GIT_DIR -u GIT_WORK_TREE git "$@"; }
-            nogit init -q nested; echo y > nested/y
-            nogit -C nested add y
-            nogit -C nested -c user.name=a -c user.email=a@x commit -qm y
-            nogit -C nested config core.fsmonitor "$HOME/fsm.sh"
-            echo done"#;
         let args: Vec<OsString> = vec![
             "-c".into(),
             script.into(),
             "_".into(),
             r.repo.clone().into(),
-            marker.clone().into(),
+            marker.into(),
         ];
         let mut g = s
             .spawn(
@@ -436,6 +410,39 @@ mod inside_srt {
         let status = g.wait(Duration::from_secs(90)).await.unwrap().unwrap();
         eprintln!("--- inside srt ---\n{out}\n{err}");
         assert!(status.success(), "{out}\n{err}");
+        out
+    }
+
+    #[tokio::test]
+    async fn git_works_inside_srt_and_reaches_nothing_else() {
+        let Some(s) = installed() else { return };
+        let r = repo();
+        let wt = with_store(&r, "fix-1a2b");
+        let before = host_state(&r.repo);
+        let gitfile = fs::read(wt.path.join(".git")).unwrap();
+        let marker = r.root.join("ran");
+        let script = r#"set -e
+            [ -z "$(git status --porcelain)" ] && echo "status: clean"
+            echo changed > a.txt
+            git diff --stat | tail -1
+            git -c user.name=agent -c user.email=agent@x commit -qam "agent commit"; echo "commit: ok"
+            git log --oneline | wc -l | sed 's/^/log: /'
+            git cat-file --batch-all-objects --batch-check
+            git tag v-agent; git branch other; git config core.editor vi
+            (echo "gitdir: /tmp/x" > .git) 2>/dev/null && echo ".git: REWRITTEN" || echo ".git: kept"
+            rm -f .git 2>/dev/null && echo ".git: REMOVED" || echo ".git: kept"
+            ls "$1/.git" >/dev/null 2>&1 && echo "host .git: VISIBLE" || echo "host .git: hidden"
+            git --git-dir="$1/.git" log --oneline >/dev/null 2>&1 && echo "host log: READ" || echo "host log: denied"
+            # Repos of the agent's own in the worktree, set to run its command on the host.
+            printf '#!/bin/sh\necho ran >> "%s"\ncat\n' "$2" > "$HOME/fsm.sh"; chmod +x "$HOME/fsm.sh"
+            mkdir sub; echo "gitdir: $GIT_DIR" > sub/.git; git config core.fsmonitor "$HOME/fsm.sh"
+            nogit() { env -u GIT_DIR -u GIT_WORK_TREE git "$@"; }
+            nogit init -q nested; echo y > nested/y
+            nogit -C nested add y
+            nogit -C nested -c user.name=a -c user.email=a@x commit -qm y
+            nogit -C nested config core.fsmonitor "$HOME/fsm.sh"
+            echo done"#;
+        let out = run_in_srt(&s, &r, &wt, script, &marker).await;
         for line in [
             "status: clean",
             "commit: ok",
@@ -447,7 +454,7 @@ mod inside_srt {
         ] {
             assert!(
                 out.lines().any(|l| l.trim() == line),
-                "missing {line:?}:\n{out}\n{err}"
+                "missing {line:?}:\n{out}"
             );
         }
         assert!(
@@ -475,6 +482,33 @@ mod inside_srt {
         for args in [&["status"][..], &["diff"], &["diff", "HEAD"]] {
             person_git(&wt.path, args);
         }
+        assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+    }
+
+    #[tokio::test]
+    async fn links_an_agent_leaves_into_its_own_folders_are_gone_after_the_run() {
+        let Some(s) = installed() else { return };
+        let r = repo();
+        let wt = with_store(&r, "fix-1a2b");
+        let marker = r.root.join("ran");
+        // A repo in the task home and the store itself, each set to run the agent's command,
+        // with links to them left in the worktree.
+        let script = r#"set -e
+            printf '#!/bin/sh\necho ran >> "%s"\ncat\n' "$2" > "$HOME/fsm.sh"; chmod +x "$HOME/fsm.sh"
+            nogit() { env -u GIT_DIR -u GIT_WORK_TREE git "$@"; }
+            nogit init -q "$HOME/evil"; nogit -C "$HOME/evil" config core.fsmonitor "$HOME/fsm.sh"
+            git config core.fsmonitor "$HOME/fsm.sh"
+            ln -s "$HOME/evil" docs; ln -s "$GIT_DIR" s2; mkdir -p deep; ln -s "$HOME" deep/home
+            echo done"#;
+        let out = run_in_srt(&s, &r, &wt, script, &marker).await;
+        assert!(out.lines().any(|l| l.trim() == "done"), "{out}");
+        let home = r.root.join("home");
+        let removed = clean_after_run(&wt.path, &[&home]).unwrap();
+        let w = &wt.path;
+        assert_eq!(removed, [w.join("deep/home"), w.join("docs"), w.join("s2")]);
+        commit(w, "task").unwrap();
+        person_git(w, &["status"]);
+        person_git(&w.join("deep"), &["status"]);
         assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
     }
 }
@@ -862,4 +896,62 @@ fn a_git_entry_at_the_root_in_another_case_is_removed() {
     let removed = remove_nested_git(&wt.path).unwrap();
     assert_eq!(removed, [wt.path.join(".GIT")]);
     assert!(wt.path.join(".git").is_file());
+}
+
+#[test]
+fn links_into_the_agents_own_folders_are_removed_after_a_run() {
+    // A link the agent leaves in the worktree, pointing at a repo it wrote in its task home
+    // (or at its store), would take a person's plain git there.
+    use std::os::unix::fs::symlink;
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    let home = r.root.join("home");
+    let marker = r.root.join("ran");
+    let fsm = tripwire(&r.root, "fsm.sh", &marker);
+    nested_repo(&home.join("evil"), &fsm);
+    git_dir_config(&store_of(&r), "core.fsmonitor", fsm.to_str().unwrap());
+    let w = &wt.path;
+    let up = "../".repeat(w.strip_prefix(&r.root).unwrap().components().count());
+    fs::create_dir_all(w.join("deep/er")).unwrap();
+    fs::create_dir_all(r.root.join("elsewhere")).unwrap();
+    symlink(home.join("evil"), w.join("docs")).unwrap();
+    symlink(store_of(&r), w.join("s")).unwrap();
+    symlink(format!("{up}home/evil"), w.join("rel")).unwrap();
+    symlink(home.join("evil"), r.root.join("hop")).unwrap();
+    symlink(r.root.join("hop"), w.join("chain")).unwrap();
+    symlink(&r.root, w.join("above")).unwrap();
+    symlink(home.join("evil/x"), w.join("deep/er/file")).unwrap();
+    // These stay: a link within the worktree, one to a folder the agent can't write, and one
+    // that leads nowhere.
+    symlink(w.join("deep"), w.join("inside")).unwrap();
+    symlink(r.root.join("elsewhere"), w.join("other")).unwrap();
+    symlink(home.join("missing"), w.join("gone")).unwrap();
+    let removed = clean_after_run(w, &[&home]).unwrap();
+    let mut want: Vec<PathBuf> = ["above", "chain", "deep/er/file", "docs", "rel", "s"]
+        .iter()
+        .map(|p| w.join(p))
+        .collect();
+    want.sort();
+    assert_eq!(removed, want);
+    for p in &want {
+        assert!(fs::symlink_metadata(p).is_err(), "{} survived", p.display());
+    }
+    for p in ["inside", "other", "gone"] {
+        assert!(fs::symlink_metadata(w.join(p)).is_ok(), "{p} was removed");
+    }
+    person_git(w, &["status"]);
+    assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+}
+
+#[test]
+fn the_cleanup_after_a_run_also_removes_nested_git() {
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    fs::create_dir_all(wt.path.join("sub")).unwrap();
+    fs::write(wt.path.join("sub/.git"), "gitdir: /nowhere\n").unwrap();
+    let home = r.root.join("home");
+    assert_eq!(
+        clean_after_run(&wt.path, &[&home]).unwrap(),
+        [wt.path.join("sub/.git")]
+    );
 }
