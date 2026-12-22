@@ -591,6 +591,9 @@ fn a_nested_repo_whose_name_git_cant_print_loses_its_git_too() {
     let marker = r.root.join("ran");
     let fsm = tripwire(&r.root, "fsmonitor", &marker);
     let name = std::ffi::OsStr::from_bytes(b"sub\xff");
+    if fs::create_dir(wt.path.join(name)).is_err() {
+        return; // the disk takes only UTF-8 names (APFS): no such repo can exist there
+    }
     nested_repo(&wt.path.join(name), &fsm);
     fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
     let c = commit(&wt.path, "task: fix").unwrap().expect("a commit");

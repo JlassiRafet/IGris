@@ -3,7 +3,7 @@
 //! `igris_sandbox::paths::Root`.
 
 use std::ffi::{OsStr, OsString};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use nix::dir::Dir;
 use nix::errno::Errno;
@@ -456,14 +456,14 @@ fn dir_flags() -> OFlag {
     OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
 }
 
-fn is_dir(parent: &OwnedFd, name: &OsStr) -> bool {
+fn is_dir(parent: BorrowedFd, name: &OsStr) -> bool {
     fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)
         .is_ok_and(|st| SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR)
 }
 
 /// Opens folder `name` beneath `parent` (never a link), giving its owner full access first if
 /// that's what stops it. Only called after `is_dir`, with the agent gone.
-fn open_child(parent: &OwnedFd, name: &OsStr) -> nix::Result<OwnedFd> {
+fn open_child(parent: BorrowedFd, name: &OsStr) -> nix::Result<OwnedFd> {
     match openat(parent, name, dir_flags(), Mode::empty()) {
         Err(Errno::EACCES) => {
             let st = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
@@ -484,13 +484,17 @@ fn own(fd: &OwnedFd) -> nix::Result<()> {
     Ok(())
 }
 
-fn names(fd: &OwnedFd) -> nix::Result<Vec<OsString>> {
+/// The folder's entries, read once through its own descriptor (no shared copy of it), and
+/// the folder, whose descriptor the caller goes on using.
+fn list(fd: OwnedFd) -> nix::Result<(Dir, Vec<OsString>)> {
     use std::os::unix::ffi::OsStrExt;
-    let mut dir = Dir::from_fd(fd.try_clone().map_err(|_| Errno::EMFILE)?)?;
-    dir.iter()
+    let mut dir = Dir::from_fd(fd)?;
+    let names = dir
+        .iter()
         .map(|e| e.map(|e| OsStr::from_bytes(e.file_name().to_bytes()).to_owned()))
         .filter(|n| !matches!(n.as_ref().map(|n| n.as_bytes()), Ok(b".") | Ok(b"..")))
-        .collect()
+        .collect::<nix::Result<_>>()?;
+    Ok((dir, names))
 }
 
 fn clean(
@@ -503,17 +507,18 @@ fn clean(
     if let Err(e) = own(&dir) {
         return fail(errors, e, path);
     }
-    let names = match names(&dir) {
-        Ok(n) => n,
+    let (dir, names) = match list(dir) {
+        Ok(l) => l,
         Err(e) => return fail(errors, e, path),
     };
+    let dir = dir.as_fd();
     let has = |n: &str| names.iter().any(|x| x == n);
     if depth > 0
         && has("HEAD")
         && (has("objects") || has("refs") || has("commondir"))
-        && !is_dir(&dir, OsStr::new("HEAD"))
+        && !is_dir(dir, OsStr::new("HEAD"))
     {
-        match unlinkat(&dir, "HEAD", UnlinkatFlags::NoRemoveDir) {
+        match unlinkat(dir, "HEAD", UnlinkatFlags::NoRemoveDir) {
             Ok(()) => found.push(path.join("HEAD")),
             Err(e) => fail(errors, e, &path.join("HEAD")),
         }
@@ -521,16 +526,16 @@ fn clean(
     for name in &names {
         let at = path.join(name);
         if name.eq_ignore_ascii_case(".git") && !(depth == 0 && name == ".git") {
-            match remove_all(&dir, name) {
+            match remove_all(dir, name) {
                 Ok(()) => found.push(at),
                 Err(e) => fail(errors, e, &at),
             }
-        } else if is_dir(&dir, name) {
+        } else if is_dir(dir, name) {
             if depth + 1 >= MAX_DEPTH {
                 fail(errors, Errno::ELOOP, &at);
                 continue;
             }
-            match open_child(&dir, name) {
+            match open_child(dir, name) {
                 Ok(child) => clean(child, &at, depth + 1, found, errors),
                 Err(e) => fail(errors, e, &at),
             }
@@ -543,14 +548,15 @@ fn fail(errors: &mut Vec<io::Error>, e: nix::Error, at: &Path) {
 }
 
 /// Removes `name` beneath `parent` and, for a folder, everything in it, never following links.
-fn remove_all(parent: &OwnedFd, name: &OsStr) -> nix::Result<()> {
+fn remove_all(parent: BorrowedFd, name: &OsStr) -> nix::Result<()> {
     if !is_dir(parent, name) {
         return unlinkat(parent, name, UnlinkatFlags::NoRemoveDir);
     }
     let fd = open_child(parent, name)?;
     own(&fd)?;
-    for child in names(&fd)? {
-        remove_all(&fd, &child)?;
+    let (dir, children) = list(fd)?;
+    for child in children {
+        remove_all(dir.as_fd(), &child)?;
     }
     unlinkat(parent, name, UnlinkatFlags::RemoveDir)
 }
