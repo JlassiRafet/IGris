@@ -445,7 +445,7 @@ fn walk(wt: &Path, agent_dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let fd = nix::fcntl::open(wt, dir_flags(), Mode::empty()).map_err(io::Error::from)?;
     let mut found = Vec::new();
     let mut errors = Vec::new();
-    clean(fd, wt, 0, agent_dirs, &mut found, &mut errors);
+    clean(fd, wt, agent_dirs, &mut found, &mut errors);
     found.sort();
     match errors.into_iter().next() {
         Some(e) => Err(e.into()),
@@ -468,9 +468,6 @@ pub fn clean_after_run(wt: &Path, agent_dirs: &[&Path]) -> Result<Vec<PathBuf>> 
         .collect();
     walk(wt, &dirs)
 }
-
-/// Deeper than this, the walk stops with an error: one descriptor is open per level.
-const MAX_DEPTH: usize = 256;
 
 fn dir_flags() -> OFlag {
     OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
@@ -517,57 +514,143 @@ fn list(fd: OwnedFd) -> nix::Result<(Dir, Vec<OsString>)> {
     Ok((dir, names))
 }
 
+/// One folder of the walk: its entries, read once, and how far the walk got through them.
+struct Level {
+    path: PathBuf,
+    names: Vec<OsString>,
+    next: usize,
+    /// The folder's device and inode, to check the way back up leads to it.
+    id: (u64, u64),
+    /// Everything in it goes, then the folder itself (inside a `.git` folder).
+    removing: bool,
+    /// The folder is a `.git` folder: named in the result once it's gone.
+    report: bool,
+}
+
+fn identity(dir: &Dir) -> nix::Result<(u64, u64)> {
+    let st = fstat(dir)?;
+    // `st_dev` is signed on macOS.
+    #[allow(clippy::unnecessary_cast)]
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
+/// Gives the folder's owner full access, lists it, and keeps it as the current folder.
+fn enter(fd: OwnedFd, path: PathBuf, removing: bool, report: bool) -> nix::Result<(Dir, Level)> {
+    own(&fd)?;
+    let (dir, names) = list(fd)?;
+    let id = identity(&dir)?;
+    let level = Level {
+        path,
+        names,
+        next: 0,
+        id,
+        removing,
+        report,
+    };
+    Ok((dir, level))
+}
+
+/// The walk behind `remove_nested_git` and `clean_after_run`. It holds one folder open at a
+/// time, going back up through `..` (checked against the folder it left), so no depth is too
+/// deep; it runs with the agent gone, so nothing moves the folders meanwhile.
 fn clean(
-    dir: OwnedFd,
-    path: &Path,
-    depth: usize,
+    fd: OwnedFd,
+    root: &Path,
     agent_dirs: &[PathBuf],
     found: &mut Vec<PathBuf>,
     errors: &mut Vec<io::Error>,
 ) {
-    if let Err(e) = own(&dir) {
-        return fail(errors, e, path);
-    }
-    let (dir, names) = match list(dir) {
+    let (mut cur, first) = match enter(fd, root.to_owned(), false, false) {
         Ok(l) => l,
-        Err(e) => return fail(errors, e, path),
+        Err(e) => return fail(errors, e, root),
     };
-    let dir = dir.as_fd();
-    let has = |n: &str| names.iter().any(|x| x == n);
-    if depth > 0
-        && has("HEAD")
-        && (has("objects") || has("refs") || has("commondir"))
-        && !is_dir(dir, OsStr::new("HEAD"))
-    {
-        match unlinkat(dir, "HEAD", UnlinkatFlags::NoRemoveDir) {
-            Ok(()) => found.push(path.join("HEAD")),
-            Err(e) => fail(errors, e, &path.join("HEAD")),
-        }
-    }
-    for name in &names {
-        let at = path.join(name);
-        if name.eq_ignore_ascii_case(".git") && !(depth == 0 && name == ".git") {
-            match remove_all(dir, name) {
-                Ok(()) => found.push(at),
-                Err(e) => fail(errors, e, &at),
+    let mut stack = vec![first];
+    while let Some(top) = stack.last_mut() {
+        if top.next == top.names.len() {
+            let done = stack.pop().expect("a level");
+            let Some(parent) = stack.last() else { break };
+            let up = openat(cur.as_fd(), "..", dir_flags(), Mode::empty())
+                .and_then(Dir::from_fd)
+                .and_then(|d| match identity(&d)? == parent.id {
+                    true => Ok(d),
+                    false => Err(Errno::ESTALE),
+                });
+            cur = match up {
+                Ok(d) => d,
+                // Lost the way back up: stop rather than act on the wrong folder.
+                Err(e) => return fail(errors, e, &parent.path),
+            };
+            if done.removing {
+                let name = done.path.file_name().expect("a named folder");
+                match unlinkat(cur.as_fd(), name, UnlinkatFlags::RemoveDir) {
+                    Ok(()) if done.report => found.push(done.path),
+                    Ok(()) => {}
+                    Err(e) => fail(errors, e, &done.path),
+                }
             }
-        } else if !agent_dirs.is_empty() && is_link(dir, name) {
+            continue;
+        }
+        let name = top.names[top.next].clone();
+        top.next += 1;
+        let at = top.path.join(&name);
+        let dir = cur.as_fd();
+        let removing = top.removing;
+        let is_git = name.eq_ignore_ascii_case(".git") && !(stack.len() == 1 && name == ".git");
+        let descend = if removing || is_git {
+            if is_dir(dir, &name) {
+                Some((true, is_git && !removing))
+            } else {
+                match unlinkat(dir, name.as_os_str(), UnlinkatFlags::NoRemoveDir) {
+                    Ok(()) if !removing => found.push(at.clone()),
+                    Ok(()) => {}
+                    Err(e) => fail(errors, e, &at),
+                }
+                None
+            }
+        } else if !agent_dirs.is_empty() && is_link(dir, &name) {
             if leads_into(&at, agent_dirs) {
                 match unlinkat(dir, name.as_os_str(), UnlinkatFlags::NoRemoveDir) {
-                    Ok(()) => found.push(at),
+                    Ok(()) => found.push(at.clone()),
                     Err(e) => fail(errors, e, &at),
                 }
             }
-        } else if is_dir(dir, name) {
-            if depth + 1 >= MAX_DEPTH {
-                fail(errors, Errno::ELOOP, &at);
-                continue;
+            None
+        } else if is_dir(dir, &name) {
+            Some((false, false))
+        } else {
+            None
+        };
+        let Some((removing, report)) = descend else {
+            continue;
+        };
+        let child = open_child(dir, &name).and_then(|fd| enter(fd, at.clone(), removing, report));
+        match child {
+            Ok((d, mut level)) => {
+                if !removing {
+                    bare_head(&d, &mut level, found, errors);
+                }
+                cur = d;
+                stack.push(level);
             }
-            match open_child(dir, name) {
-                Ok(child) => clean(child, &at, depth + 1, agent_dirs, found, errors),
-                Err(e) => fail(errors, e, &at),
-            }
+            Err(e) => fail(errors, e, &at),
         }
+    }
+}
+
+/// Takes `HEAD` from a folder git could take for a repo by its shape: `HEAD` (not a folder)
+/// beside `objects`, `refs` or `commondir` of any kind.
+fn bare_head(dir: &Dir, level: &mut Level, found: &mut Vec<PathBuf>, errors: &mut Vec<io::Error>) {
+    let has = |n: &str| level.names.iter().any(|x| x == n);
+    if has("HEAD")
+        && (has("objects") || has("refs") || has("commondir"))
+        && !is_dir(dir.as_fd(), OsStr::new("HEAD"))
+    {
+        let at = level.path.join("HEAD");
+        match unlinkat(dir.as_fd(), "HEAD", UnlinkatFlags::NoRemoveDir) {
+            Ok(()) => found.push(at),
+            Err(e) => fail(errors, e, &at),
+        }
+        level.names.retain(|n| n != "HEAD");
     }
 }
 
@@ -576,31 +659,51 @@ fn is_link(parent: BorrowedFd, name: &OsStr) -> bool {
         .is_ok_and(|st| SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFLNK)
 }
 
-/// Whether the link at `at` ends in, or above, one of `dirs` (canonical). One that can't be
-/// followed to its end for another reason than a missing target counts as leading there.
+/// Whether the link at `at` ends in, or above, one of `dirs` (canonical), its end there
+/// yet or not. One that can't be followed for another reason counts as leading there.
 fn leads_into(at: &Path, dirs: &[PathBuf]) -> bool {
-    match fs::canonicalize(at) {
-        Ok(t) => dirs.iter().any(|d| t.starts_with(d) || d.starts_with(&t)),
-        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    let mut hops = 40;
+    match follow(at, &mut hops) {
+        Some(t) => dirs.iter().any(|d| t.starts_with(d) || d.starts_with(&t)),
+        None => true,
     }
+}
+
+/// The path `p` leads to, every link on the way followed, where its end may not exist yet:
+/// the part that exists, resolved, then the rest as written. `None` past 40 links or when a
+/// part can't be read.
+fn follow(p: &Path, hops: &mut u32) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::from("/");
+    for c in p.components() {
+        match c {
+            Component::RootDir => out = PathBuf::from("/"),
+            Component::CurDir => {}
+            // `out` holds no links, so its parent is the real one.
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(n) => {
+                let next = out.join(n);
+                match fs::symlink_metadata(&next) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        *hops = hops.checked_sub(1)?;
+                        let t = fs::read_link(&next).ok()?;
+                        out = follow(&out.join(t), hops)?;
+                    }
+                    Ok(_) => out = next,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => out = next,
+                    Err(_) => return None,
+                }
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
 }
 
 fn fail(errors: &mut Vec<io::Error>, e: nix::Error, at: &Path) {
     errors.push(io::Error::other(format!("{}: {e}", at.display())));
-}
-
-/// Removes `name` beneath `parent` and, for a folder, everything in it, never following links.
-fn remove_all(parent: BorrowedFd, name: &OsStr) -> nix::Result<()> {
-    if !is_dir(parent, name) {
-        return unlinkat(parent, name, UnlinkatFlags::NoRemoveDir);
-    }
-    let fd = open_child(parent, name)?;
-    own(&fd)?;
-    let (dir, children) = list(fd)?;
-    for child in children {
-        remove_all(dir.as_fd(), &child)?;
-    }
-    unlinkat(parent, name, UnlinkatFlags::RemoveDir)
 }
 
 /// Commits only `path` (for example `igris.toml`), leaving anything else the user staged

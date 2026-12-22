@@ -921,13 +921,15 @@ fn links_into_the_agents_own_folders_are_removed_after_a_run() {
     symlink(r.root.join("hop"), w.join("chain")).unwrap();
     symlink(&r.root, w.join("above")).unwrap();
     symlink(home.join("evil/x"), w.join("deep/er/file")).unwrap();
+    // Leading nowhere yet still counts: a repo could be made there later.
+    symlink(home.join("missing"), w.join("gone")).unwrap();
     // These stay: a link within the worktree, one to a folder the agent can't write, and one
-    // that leads nowhere.
+    // that leads nowhere outside the agent's folders.
     symlink(w.join("deep"), w.join("inside")).unwrap();
     symlink(r.root.join("elsewhere"), w.join("other")).unwrap();
-    symlink(home.join("missing"), w.join("gone")).unwrap();
+    symlink(r.root.join("elsewhere/missing"), w.join("nowhere")).unwrap();
     let removed = clean_after_run(w, &[&home]).unwrap();
-    let mut want: Vec<PathBuf> = ["above", "chain", "deep/er/file", "docs", "rel", "s"]
+    let mut want: Vec<PathBuf> = ["above", "chain", "deep/er/file", "docs", "gone", "rel", "s"]
         .iter()
         .map(|p| w.join(p))
         .collect();
@@ -936,7 +938,7 @@ fn links_into_the_agents_own_folders_are_removed_after_a_run() {
     for p in &want {
         assert!(fs::symlink_metadata(p).is_err(), "{} survived", p.display());
     }
-    for p in ["inside", "other", "gone"] {
+    for p in ["inside", "other", "nowhere"] {
         assert!(fs::symlink_metadata(w.join(p)).is_ok(), "{p} was removed");
     }
     person_git(w, &["status"]);
@@ -974,5 +976,54 @@ fn links_into_any_tasks_home_or_mailbox_are_removed_when_their_roots_are_given()
     let removed = clean_after_run(w, &[&homes, &mailboxes]).unwrap();
     assert_eq!(removed, [w.join("to-other"), w.join("to-req")]);
     person_git(w, &["status"]);
+    assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+}
+
+#[test]
+fn a_link_into_another_tasks_folder_that_leads_nowhere_yet_is_removed() {
+    // Another task's agent could make a repo at the missing end later.
+    use std::os::unix::fs::symlink;
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    let homes = r.root.join("homes");
+    fs::create_dir_all(homes.join("other-task")).unwrap();
+    let w = &wt.path;
+    let up = "../".repeat(w.strip_prefix(&r.root).unwrap().components().count());
+    symlink(homes.join("other-task/later"), w.join("abs")).unwrap();
+    symlink(format!("{up}homes/other-task/later"), w.join("rel")).unwrap();
+    symlink(homes.join("not-yet/a/b"), w.join("deeper")).unwrap();
+    symlink(homes.join("other-task/later"), r.root.join("hop")).unwrap();
+    symlink(r.root.join("hop/x"), w.join("chain")).unwrap();
+    symlink(r.root.join("elsewhere/missing"), w.join("kept")).unwrap();
+    let removed = clean_after_run(w, &[&homes]).unwrap();
+    let mut want: Vec<PathBuf> = ["abs", "chain", "deeper", "rel"]
+        .iter()
+        .map(|p| w.join(p))
+        .collect();
+    want.sort();
+    assert_eq!(removed, want);
+    assert!(fs::symlink_metadata(w.join("kept")).is_ok());
+}
+
+#[test]
+fn a_git_entry_deeper_than_open_folders_allow_is_removed_and_the_commit_goes_on() {
+    // More levels than the descriptors a process may hold open (256 on macOS, 1024 on Linux).
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    let marker = r.root.join("ran");
+    let fsm = tripwire(&r.root, "fsm.sh", &marker);
+    let mut dir = Root::open(&wt.path).unwrap();
+    for _ in 0..1500 {
+        dir.create_dir_all(Path::new("d")).unwrap();
+        dir = dir.open_dir(Path::new("d")).unwrap();
+    }
+    let bottom = wt.path.join("d/".repeat(1500));
+    nested_repo(&bottom.join("n"), &fsm);
+    fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
+    let removed = remove_nested_git(&wt.path).unwrap();
+    assert_eq!(removed, [bottom.join("n/.git")]);
+    let c = commit(&wt.path, "task: deep").unwrap().expect("a commit");
+    assert!(sh_git(&r.repo, &["ls-tree", "-r", "--name-only", &c]).ends_with("/n/x"));
+    person_git(&bottom.join("n"), &["status"]);
     assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
 }
