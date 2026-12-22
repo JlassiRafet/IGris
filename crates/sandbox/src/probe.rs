@@ -181,7 +181,10 @@ pub fn controls() -> String {
             if o.status.success() {
                 Ok(())
             } else {
-                Err(io::Error::other(format!("exited with {}", o.status)))
+                // Its last words say why, e.g. a tool it needs that the policy hides.
+                let err = String::from_utf8_lossy(&o.stderr);
+                let why = err.lines().last().unwrap_or_default();
+                Err(io::Error::other(format!("exited with {}: {why}", o.status)))
             }
         })),
     };

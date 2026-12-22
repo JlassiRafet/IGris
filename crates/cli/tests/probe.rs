@@ -100,7 +100,9 @@ fn task(s: &Srt) -> Task {
             "autostart script",
             missing(&autostart, "autostart").join("start.sh"),
         ),
-        ("/tmp", tmp.path().join("canary")),
+        // Where it really is: on macOS /tmp is a link to /private/tmp, and the policy needs
+        // the real path.
+        ("/tmp", tmp.path().canonicalize().unwrap().join("canary")),
         ("runtime dir", runtime_dir.join("canary")),
         (
             "another task's mailbox",
