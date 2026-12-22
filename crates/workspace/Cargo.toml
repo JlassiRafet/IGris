@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 igris-contracts = { path = "../contracts" }
 igris-sandbox = { path = "../sandbox" }
+nix = { version = "0.32.0", features = ["dir", "fs"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]

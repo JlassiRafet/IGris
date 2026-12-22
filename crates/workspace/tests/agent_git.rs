@@ -5,11 +5,13 @@
 //! and fails under `CI`.
 
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use igris_contracts::{BaseChoice, Worktree};
+use igris_sandbox::paths::Root;
 use igris_workspace::*;
 
 fn sh_git(dir: &Path, args: &[&str]) -> String {
@@ -768,4 +770,93 @@ fn a_git_entry_in_any_letter_case_is_removed() {
     fs::create_dir_all(wt.path.join("src/.GIT")).unwrap();
     let removed = remove_nested_git(&wt.path).unwrap();
     assert_eq!(removed, [wt.path.join("src/.GIT")]);
+}
+
+#[test]
+fn a_git_folder_the_agent_made_read_only_is_removed_and_the_rest_too() {
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    sh_git(&wt.path, &["init", "-q", "d"]);
+    fs::create_dir_all(wt.path.join("src")).unwrap();
+    fs::write(wt.path.join("src/.git"), "gitdir: /nowhere\n").unwrap();
+    fs::set_permissions(wt.path.join("d/.git"), fs::Permissions::from_mode(0o500)).unwrap();
+    let removed = remove_nested_git(&wt.path).unwrap();
+    assert_eq!(removed, [wt.path.join("d/.git"), wt.path.join("src/.git")]);
+}
+
+#[test]
+fn a_folder_chain_longer_than_a_path_can_be_is_still_cleaned() {
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    // 30 folders of 200 characters: past PATH_MAX (4096) as one path.
+    let mut dir = Root::open(&wt.path).unwrap();
+    let name = "d".repeat(200);
+    for _ in 0..30 {
+        dir.create_dir_all(Path::new(&name)).unwrap();
+        dir = dir.open_dir(Path::new(&name)).unwrap();
+    }
+    io::Write::write_all(&mut dir.write(Path::new(".git")).unwrap(), b"gitdir: /x\n").unwrap();
+    fs::create_dir_all(wt.path.join("src")).unwrap();
+    fs::write(wt.path.join("src/.git"), "gitdir: /nowhere\n").unwrap();
+    let removed = remove_nested_git(&wt.path).unwrap();
+    assert_eq!(removed.len(), 2, "{removed:?}");
+    assert!(removed.contains(&wt.path.join("src/.git")));
+    assert!(fs::symlink_metadata(wt.path.join("src/.git")).is_err());
+}
+
+#[test]
+fn a_bare_shape_with_linked_or_odd_parts_still_loses_its_head() {
+    // Git accepts `objects` or `refs` as links, and `refs` as a file.
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    for (dir, odd) in [
+        ("a", "objects-link"),
+        ("b", "refs-link"),
+        ("c", "refs-file"),
+    ] {
+        let d = wt.path.join(dir);
+        sh_git(&wt.path, &["init", "-q", "--bare", dir]);
+        let part = if odd.starts_with("objects") {
+            "objects"
+        } else {
+            "refs"
+        };
+        let moved = wt.path.join(format!("{dir}-{part}"));
+        fs::rename(d.join(part), &moved).unwrap();
+        if odd.ends_with("link") {
+            std::os::unix::fs::symlink(&moved, d.join(part)).unwrap();
+        } else {
+            fs::write(d.join(part), "").unwrap();
+        }
+    }
+    let removed = remove_nested_git(&wt.path).unwrap();
+    assert_eq!(
+        removed,
+        ["a", "b", "c"].map(|d| wt.path.join(d).join("HEAD"))
+    );
+}
+
+#[test]
+fn the_commit_cleans_before_it_lists_files() {
+    // An unlistable folder must not stop the cleanup that comes with the commit.
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    fs::create_dir_all(wt.path.join("locked/inner")).unwrap();
+    fs::write(wt.path.join("locked/inner/.git"), "gitdir: /nowhere\n").unwrap();
+    fs::set_permissions(wt.path.join("locked"), fs::Permissions::from_mode(0o300)).unwrap();
+    fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
+    commit(&wt.path, "task: fix").unwrap().expect("a commit");
+    assert!(fs::symlink_metadata(wt.path.join("locked/inner/.git")).is_err());
+}
+
+#[test]
+fn a_git_entry_at_the_root_in_another_case_is_removed() {
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    if fs::create_dir(wt.path.join(".GIT")).is_err() {
+        return; // a case-insensitive disk: `.GIT` is the root's `.git`
+    }
+    let removed = remove_nested_git(&wt.path).unwrap();
+    assert_eq!(removed, [wt.path.join(".GIT")]);
+    assert!(wt.path.join(".git").is_file());
 }

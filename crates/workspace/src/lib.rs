@@ -2,7 +2,14 @@
 //! `igris/<task>`, commits and merges with the repo's hooks off, and removal through
 //! `igris_sandbox::paths::Root`.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::os::fd::OwnedFd;
+
+use nix::dir::Dir;
+use nix::errno::Errno;
+use nix::fcntl::{AtFlags, OFlag, openat};
+use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmod, fchmodat, fstat, fstatat};
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -305,10 +312,11 @@ pub fn single_links(wt: &Path) -> Result<Vec<PathBuf>> {
 /// Commits everything in the worktree with hooks off. Returns the new commit, or `None` when
 /// nothing changed.
 pub fn commit(wt: &Path, message: &str) -> Result<Option<String>> {
-    single_links(wt)?;
     // No repo of the agent's survives below the root: not committed as a submodule link, and
-    // never stepped into by plain git a person runs in the worktree.
+    // never stepped into by plain git a person runs in the worktree. First, so a folder the
+    // agent made unlistable doesn't stop it.
     remove_nested_git(wt)?;
+    single_links(wt)?;
     // Never step into a nested repo: its config is the agent's.
     wt_git_ok(wt, &["-c", "diff.ignoreSubmodules=all", "add", "-A"])?;
     if wt_git(wt, &["diff", "--cached", "--quiet"])?.0 == Some(0) {
@@ -422,51 +430,129 @@ pub fn agent_store(wt: &Worktree, store: &Path) -> Result<()> {
 
 /// Removes what would make plain git a person runs in a subfolder of the worktree read a repo
 /// of the agent's, and returns the paths removed, sorted: every entry named `.git` in any
-/// letter case below the root (files, folders and links, never a link's target), and the
-/// `HEAD` of any folder git would take for a repo by its shape (`HEAD` with `objects/` and
-/// `refs/`, or with `commondir`). Folder links aren't walked into; a folder the owner can't
-/// list or enter is made so first. The root's own `.git`, git's link to the host's records,
-/// stays. Best effort for a folder the agent wrote (D137): run after the agent has exited.
+/// letter case below the root (files, folders and links, never a link's target; at the root,
+/// all but `.git` itself, git's link to the host's records), and the `HEAD` of any folder git
+/// could take for a repo by its shape (`HEAD` beside `objects`, `refs` or `commondir` of any
+/// kind). Walks by descriptor, so no path is too long, never into folder links, and makes
+/// folders the owner can't list, enter or change so first. One failure doesn't stop the rest:
+/// the first is returned once all else is done. Best effort for a folder the agent wrote
+/// (D137): run after the agent has exited.
 pub fn remove_nested_git(wt: &Path) -> Result<Vec<PathBuf>> {
-    let root = Root::open(wt)?;
+    let fd = nix::fcntl::open(wt, dir_flags(), Mode::empty()).map_err(io::Error::from)?;
     let mut found = Vec::new();
-    let mut dirs = vec![wt.to_owned()];
-    while let Some(dir) = dirs.pop() {
-        let mode = fs::symlink_metadata(&dir)?.mode();
-        if mode & 0o700 != 0o700 {
-            fs::set_permissions(&dir, fs::Permissions::from_mode(mode | 0o700))?;
-        }
-        if dir != wt {
-            let is = |name: &str, folder: bool| {
-                fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_dir() == folder)
-            };
-            if fs::symlink_metadata(dir.join("HEAD")).is_ok_and(|m| !m.is_dir())
-                && ((is("objects", true) && is("refs", true)) || is("commondir", false))
-            {
-                found.push(dir.join("HEAD"));
-            }
-        }
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if entry.file_name().eq_ignore_ascii_case(".git") {
-                if dir != wt {
-                    found.push(path);
-                }
-            } else if entry.file_type()?.is_dir() {
-                dirs.push(path);
-            }
-        }
-    }
+    let mut errors = Vec::new();
+    clean(fd, wt, 0, &mut found, &mut errors);
     found.sort();
-    for p in &found {
-        if fs::symlink_metadata(p)?.is_dir() {
-            root.remove_dir_all(p)?;
-        } else {
-            root.remove_file(p)?;
+    match errors.into_iter().next() {
+        Some(e) => Err(e.into()),
+        None => Ok(found),
+    }
+}
+
+/// Deeper than this, the walk stops with an error: one descriptor is open per level.
+const MAX_DEPTH: usize = 256;
+
+fn dir_flags() -> OFlag {
+    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+}
+
+fn is_dir(parent: &OwnedFd, name: &OsStr) -> bool {
+    fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .is_ok_and(|st| SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR)
+}
+
+/// Opens folder `name` beneath `parent` (never a link), giving its owner full access first if
+/// that's what stops it. Only called after `is_dir`, with the agent gone.
+fn open_child(parent: &OwnedFd, name: &OsStr) -> nix::Result<OwnedFd> {
+    match openat(parent, name, dir_flags(), Mode::empty()) {
+        Err(Errno::EACCES) => {
+            let st = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+            let mode = Mode::from_bits_truncate(st.st_mode) | Mode::S_IRWXU;
+            fchmodat(parent, name, mode, FchmodatFlags::NoFollowSymlink)
+                .or_else(|_| fchmodat(parent, name, mode, FchmodatFlags::FollowSymlink))?;
+            openat(parent, name, dir_flags(), Mode::empty())
+        }
+        r => r,
+    }
+}
+
+fn own(fd: &OwnedFd) -> nix::Result<()> {
+    let mode = Mode::from_bits_truncate(fstat(fd)?.st_mode);
+    if !mode.contains(Mode::S_IRWXU) {
+        fchmod(fd, mode | Mode::S_IRWXU)?;
+    }
+    Ok(())
+}
+
+fn names(fd: &OwnedFd) -> nix::Result<Vec<OsString>> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut dir = Dir::from_fd(fd.try_clone().map_err(|_| Errno::EMFILE)?)?;
+    dir.iter()
+        .map(|e| e.map(|e| OsStr::from_bytes(e.file_name().to_bytes()).to_owned()))
+        .filter(|n| !matches!(n.as_ref().map(|n| n.as_bytes()), Ok(b".") | Ok(b"..")))
+        .collect()
+}
+
+fn clean(
+    dir: OwnedFd,
+    path: &Path,
+    depth: usize,
+    found: &mut Vec<PathBuf>,
+    errors: &mut Vec<io::Error>,
+) {
+    if let Err(e) = own(&dir) {
+        return fail(errors, e, path);
+    }
+    let names = match names(&dir) {
+        Ok(n) => n,
+        Err(e) => return fail(errors, e, path),
+    };
+    let has = |n: &str| names.iter().any(|x| x == n);
+    if depth > 0
+        && has("HEAD")
+        && (has("objects") || has("refs") || has("commondir"))
+        && !is_dir(&dir, OsStr::new("HEAD"))
+    {
+        match unlinkat(&dir, "HEAD", UnlinkatFlags::NoRemoveDir) {
+            Ok(()) => found.push(path.join("HEAD")),
+            Err(e) => fail(errors, e, &path.join("HEAD")),
         }
     }
-    Ok(found)
+    for name in &names {
+        let at = path.join(name);
+        if name.eq_ignore_ascii_case(".git") && !(depth == 0 && name == ".git") {
+            match remove_all(&dir, name) {
+                Ok(()) => found.push(at),
+                Err(e) => fail(errors, e, &at),
+            }
+        } else if is_dir(&dir, name) {
+            if depth + 1 >= MAX_DEPTH {
+                fail(errors, Errno::ELOOP, &at);
+                continue;
+            }
+            match open_child(&dir, name) {
+                Ok(child) => clean(child, &at, depth + 1, found, errors),
+                Err(e) => fail(errors, e, &at),
+            }
+        }
+    }
+}
+
+fn fail(errors: &mut Vec<io::Error>, e: nix::Error, at: &Path) {
+    errors.push(io::Error::other(format!("{}: {e}", at.display())));
+}
+
+/// Removes `name` beneath `parent` and, for a folder, everything in it, never following links.
+fn remove_all(parent: &OwnedFd, name: &OsStr) -> nix::Result<()> {
+    if !is_dir(parent, name) {
+        return unlinkat(parent, name, UnlinkatFlags::NoRemoveDir);
+    }
+    let fd = open_child(parent, name)?;
+    own(&fd)?;
+    for child in names(&fd)? {
+        remove_all(&fd, &child)?;
+    }
+    unlinkat(parent, name, UnlinkatFlags::RemoveDir)
 }
 
 /// Commits only `path` (for example `igris.toml`), leaving anything else the user staged
