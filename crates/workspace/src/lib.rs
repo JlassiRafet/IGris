@@ -459,8 +459,9 @@ fn walk(wt: &Path, agent_dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 /// through such a link never reads a repo an agent left there. `agent_dirs` must hold every
 /// folder any agent can write besides this worktree: pass the folders that hold all tasks'
 /// homes (with their git stores) and all tasks' mailboxes (`req/` and srt's temp folder are
-/// writable), not only this task's, so a link into another task's folders goes too. A link that leads nowhere stays: nothing is behind it, and the
-/// cleanup after a later run checks it again. Returns the paths removed, sorted.
+/// writable), not only this task's, so a link into another task's folders goes too. Where
+/// a link leads counts whether its end exists yet or not: an agent could make a repo there
+/// later. Returns the paths removed, sorted.
 pub fn clean_after_run(wt: &Path, agent_dirs: &[&Path]) -> Result<Vec<PathBuf>> {
     let dirs: Vec<PathBuf> = agent_dirs
         .iter()
