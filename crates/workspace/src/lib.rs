@@ -455,10 +455,11 @@ fn walk(wt: &Path, agent_dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 /// The cleanup to run after every agent run, failed ones too, before anything else reads the
 /// worktree (D137): what `remove_nested_git` removes, and every link in the worktree that
-/// leads into one of `agent_dirs` or to a folder holding one. `agent_dirs` are the folders
-/// the agent could write besides the worktree (its task home, which holds its git store, and
-/// srt's temp folder), so plain git a person runs through such a link never reads a repo
-/// the agent left there. A link that leads nowhere stays: nothing is behind it, and the
+/// leads into one of `agent_dirs` or to a folder holding one, so plain git a person runs
+/// through such a link never reads a repo an agent left there. `agent_dirs` must hold every
+/// folder any agent can write besides this worktree: pass the folders that hold all tasks'
+/// homes (with their git stores) and all tasks' mailboxes (`req/` and srt's temp folder are
+/// writable), not only this task's, so a link into another task's folders goes too. A link that leads nowhere stays: nothing is behind it, and the
 /// cleanup after a later run checks it again. Returns the paths removed, sorted.
 pub fn clean_after_run(wt: &Path, agent_dirs: &[&Path]) -> Result<Vec<PathBuf>> {
     let dirs: Vec<PathBuf> = agent_dirs

@@ -955,3 +955,24 @@ fn the_cleanup_after_a_run_also_removes_nested_git() {
         [wt.path.join("sub/.git")]
     );
 }
+
+#[test]
+fn links_into_any_tasks_home_or_mailbox_are_removed_when_their_roots_are_given() {
+    // The agent can also write its mailbox's `req/`, and another task's agent its own home:
+    // the caller passes the folders holding every task's homes and mailboxes.
+    use std::os::unix::fs::symlink;
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    let (homes, mailboxes) = (r.root.join("homes"), r.root.join("mailbox"));
+    let marker = r.root.join("ran");
+    let fsm = tripwire(&r.root, "fsm.sh", &marker);
+    nested_repo(&mailboxes.join("fix-1a2b/req/evil"), &fsm);
+    nested_repo(&homes.join("other-task/evil"), &fsm);
+    let w = &wt.path;
+    symlink(mailboxes.join("fix-1a2b/req/evil"), w.join("to-req")).unwrap();
+    symlink(homes.join("other-task/evil"), w.join("to-other")).unwrap();
+    let removed = clean_after_run(w, &[&homes, &mailboxes]).unwrap();
+    assert_eq!(removed, [w.join("to-other"), w.join("to-req")]);
+    person_git(w, &["status"]);
+    assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+}
