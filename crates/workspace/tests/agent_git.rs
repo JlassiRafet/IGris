@@ -463,9 +463,10 @@ mod inside_srt {
         assert_eq!(sh_git(&r.repo, &["rev-parse", "igris/fix-1a2b"]), wt.base);
         // IGris's own commit of the task holds the agent's change and nothing srt left behind.
         let c = commit(&wt.path, "task").unwrap().expect("a commit");
+        // The agent's nested repos lost their `.git`; their files are plain files now.
         assert_eq!(
             sh_git(&r.repo, &["ls-tree", "-r", "--name-only", &c]),
-            "a.txt"
+            "a.txt\nnested/y"
         );
         assert_eq!(sh_git(&r.repo, &["show", &format!("{c}:a.txt")]), "changed");
         // A person's plain git in the worktree afterwards never steps into the agent's repos.
@@ -522,7 +523,7 @@ fn nested_repo(dir: &Path, fsmonitor: &Path) {
 }
 
 #[test]
-fn a_nested_repo_is_never_committed_so_plain_git_never_steps_into_it() {
+fn a_nested_repo_loses_its_git_so_plain_git_never_steps_into_it() {
     // Recorded as a submodule link, a person's `git status` in the worktree would run the
     // nested repo's config.
     let r = repo();
@@ -532,8 +533,14 @@ fn a_nested_repo_is_never_committed_so_plain_git_never_steps_into_it() {
     nested_repo(&wt.path.join("sub"), &fsm);
     fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
     let c = commit(&wt.path, "task: fix").unwrap().expect("a commit");
+    // Its `.git` is removed (Rafet, 22 Dec 2026); its files are committed as plain files.
     let tree = sh_git(&r.repo, &["ls-tree", "-r", &c]);
-    assert!(!tree.contains("160000") && !tree.contains("sub"), "{tree}");
+    assert!(!tree.contains("160000"), "{tree}");
+    assert!(
+        tree.contains("100644 blob") && tree.contains("\tsub/x"),
+        "{tree}"
+    );
+    assert!(fs::symlink_metadata(wt.path.join("sub/.git")).is_err());
     assert_eq!(sh_git(&r.repo, &["show", &format!("{c}:a.txt")]), "changed");
     for args in [&["status"][..], &["diff"], &["diff", "HEAD"]] {
         person_git(&wt.path, args);
@@ -575,7 +582,7 @@ fn a_repo_made_in_a_tracked_folder_keeps_its_files_out_of_reach() {
 }
 
 #[test]
-fn a_nested_repo_whose_name_git_cant_print_stops_the_commit_and_leaves_no_link() {
+fn a_nested_repo_whose_name_git_cant_print_loses_its_git_too() {
     use std::os::unix::ffi::OsStrExt;
     let r = repo();
     let wt = with_store(&r, "fix-1a2b");
@@ -584,14 +591,10 @@ fn a_nested_repo_whose_name_git_cant_print_stops_the_commit_and_leaves_no_link()
     let name = std::ffi::OsStr::from_bytes(b"sub\xff");
     nested_repo(&wt.path.join(name), &fsm);
     fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
-    let err = commit(&wt.path, "task: fix").unwrap_err();
-    assert!(matches!(err, WorkspaceError::NestedRepo(_)), "{err}");
-    let staged = sh_git(&wt.path, &["ls-files", "--stage"]);
-    assert!(!staged.contains("160000"), "{staged}");
-    assert_eq!(
-        sh_git(&r.repo, &["rev-parse", "igris/fix-1a2b"]),
-        sh_git(&r.repo, &["rev-parse", "main"])
-    );
+    let c = commit(&wt.path, "task: fix").unwrap().expect("a commit");
+    let tree = sh_git(&r.repo, &["ls-tree", "-r", &c]);
+    assert!(!tree.contains("160000"), "{tree}");
+    assert!(fs::symlink_metadata(wt.path.join(name).join(".git")).is_err());
     for args in [&["status"][..], &["diff"]] {
         person_git(&wt.path, args);
     }
@@ -660,4 +663,70 @@ fn a_link_at_the_store_path_is_refused() {
     std::os::unix::fs::symlink(&elsewhere, store_of(&r)).unwrap();
     assert!(agent_store(&wt, &store_of(&r)).is_err());
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+#[test]
+fn every_git_entry_below_the_worktree_root_is_removed_and_named() {
+    // Decision (Rafet, 22 Dec 2026): after an agent's run IGris removes any `.git` below the
+    // worktree's root, so plain git a person runs in a subfolder can't reach the agent's.
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    let root_link = fs::read(wt.path.join(".git")).unwrap();
+    let outside = r.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep"), "keep\n").unwrap();
+    fs::create_dir_all(wt.path.join("src")).unwrap();
+    fs::write(
+        wt.path.join("src/.git"),
+        format!("gitdir: {}\n", store_of(&r).display()),
+    )
+    .unwrap();
+    sh_git(&wt.path, &["init", "-q", "newdir"]);
+    fs::create_dir_all(wt.path.join("deep/a/b/.git/hooks")).unwrap();
+    fs::create_dir_all(wt.path.join("linked")).unwrap();
+    std::os::unix::fs::symlink(&outside, wt.path.join("linked/.git")).unwrap();
+    // A link to a folder is never walked into.
+    std::os::unix::fs::symlink(&outside, wt.path.join("to-outside")).unwrap();
+    fs::create_dir_all(outside.join(".git")).unwrap();
+    let removed = remove_nested_git(&wt.path).unwrap();
+    let rel: Vec<String> = removed
+        .iter()
+        .map(|p| p.strip_prefix(&wt.path).unwrap().display().to_string())
+        .collect();
+    assert_eq!(
+        rel,
+        ["deep/a/b/.git", "linked/.git", "newdir/.git", "src/.git"]
+    );
+    for p in &removed {
+        assert!(fs::symlink_metadata(p).is_err(), "{}", p.display());
+    }
+    assert_eq!(fs::read(wt.path.join(".git")).unwrap(), root_link);
+    assert_eq!(fs::read_to_string(outside.join("keep")).unwrap(), "keep\n");
+    assert!(outside.join(".git").is_dir());
+    assert!(wt.path.join("newdir").is_dir());
+}
+
+#[test]
+fn a_git_file_in_a_subfolder_is_gone_after_the_commit() {
+    // The verifier's case: a `.git` file naming the agent's store, in a tracked folder and a
+    // new one, then a person's plain git in that folder.
+    let r = repo();
+    fs::create_dir(r.repo.join("src")).unwrap();
+    fs::write(r.repo.join("src/s.txt"), "s\n").unwrap();
+    sh_git(&r.repo, &["add", "-A"]);
+    sh_git(&r.repo, &["commit", "-q", "-m", "src"]);
+    let wt = with_store(&r, "fix-1a2b");
+    let marker = r.root.join("ran");
+    let fsm = tripwire(&r.root, "fsmonitor", &marker);
+    git_dir_config(&store_of(&r), "core.fsmonitor", fsm.to_str().unwrap());
+    let gitfile = format!("gitdir: {}\n", store_of(&r).display());
+    fs::write(wt.path.join("src/.git"), &gitfile).unwrap();
+    fs::create_dir(wt.path.join("newdir")).unwrap();
+    fs::write(wt.path.join("newdir/.git"), &gitfile).unwrap();
+    fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
+    commit(&wt.path, "task: fix").unwrap().expect("a commit");
+    for dir in ["src", "newdir", "."] {
+        person_git(&wt.path.join(dir), &["status"]);
+    }
+    assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
 }

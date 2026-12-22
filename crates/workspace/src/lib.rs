@@ -38,8 +38,6 @@ pub enum WorkspaceError {
     BadTaskId(String),
     #[error("{} is a {kind}; only regular files are copied", .path.display())]
     NotAFile { path: PathBuf, kind: &'static str },
-    #[error("the task holds a git repository of its own, which IGris doesn't commit: {0}")]
-    NestedRepo(String),
     #[error("the task's base has submodule links, which agents can't be given yet: {0}")]
     Submodules(String),
 }
@@ -308,41 +306,11 @@ pub fn single_links(wt: &Path) -> Result<Vec<PathBuf>> {
 /// nothing changed.
 pub fn commit(wt: &Path, message: &str) -> Result<Option<String>> {
     single_links(wt)?;
-    // A repo the agent made in the worktree is never added: recorded as a submodule link,
-    // plain git a person runs in the worktree would step into it and run its config. Git
-    // lists such a repo as `dir/` among the untracked files, without looking inside.
-    let others = wt_git_ok(wt, &["ls-files", "-z", "--others", "--exclude-standard"])?;
-    let excludes: Vec<String> = others
-        .split('\0')
-        .filter_map(|p| p.strip_suffix('/'))
-        .map(|p| format!(":(exclude,literal){p}"))
-        .collect();
-    let mut add = vec!["-c", "diff.ignoreSubmodules=all", "add", "-A", "--", "."];
-    add.extend(excludes.iter().map(String::as_str));
+    // No repo of the agent's survives below the root: not committed as a submodule link, and
+    // never stepped into by plain git a person runs in the worktree.
+    remove_nested_git(wt)?;
     // Never step into a nested repo: its config is the agent's.
-    wt_git_ok(wt, &add)?;
-    // Whatever slipped past (a name git couldn't print as UTF-8), no new link is committed.
-    // `hash` is the field holding the object id: `ls-files --stage` gives mode, id, stage;
-    // `ls-tree` gives mode, type, id.
-    let links = |args: &[&str], hash: usize| -> Result<Vec<String>> {
-        let mut v: Vec<String> = wt_git_ok(wt, args)?
-            .split('\0')
-            .filter(|e| e.starts_with("160000 "))
-            .map(|e| {
-                let (meta, path) = e.split_once('\t').unwrap_or((e, ""));
-                format!("{} {path}", meta.split(' ').nth(hash).unwrap_or_default())
-            })
-            .collect();
-        v.sort();
-        Ok(v)
-    };
-    let staged = links(&["ls-files", "-z", "--stage"], 1)?;
-    let base = links(&["ls-tree", "-r", "-z", "HEAD"], 2)?;
-    if staged != base {
-        wt_git_ok(wt, &["reset", "-q"])?;
-        let new: Vec<String> = staged.into_iter().filter(|l| !base.contains(l)).collect();
-        return Err(WorkspaceError::NestedRepo(new.join(", ")));
-    }
+    wt_git_ok(wt, &["-c", "diff.ignoreSubmodules=all", "add", "-A"])?;
     if wt_git(wt, &["diff", "--cached", "--quiet"])?.0 == Some(0) {
         return Ok(None);
     }
@@ -450,6 +418,40 @@ pub fn agent_store(wt: &Worktree, store: &Path) -> Result<()> {
         exclude.as_bytes(),
     )?;
     Ok(())
+}
+
+/// Removes every entry named `.git` below the worktree's root (files, folders and links,
+/// never a link's target; folder links aren't walked into) and returns their paths, sorted.
+/// The root's own `.git`, git's link to the host's records, stays. Run after the agent has
+/// exited: a `.git` of the agent's in a subfolder would make plain git a person runs there
+/// read the agent's config.
+pub fn remove_nested_git(wt: &Path) -> Result<Vec<PathBuf>> {
+    let root = Root::open(wt)?;
+    let mut found = Vec::new();
+    let mut dirs = vec![wt.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if entry.file_name() == ".git" {
+                if dir != wt {
+                    found.push(path);
+                }
+            } else if kind.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    found.sort();
+    for p in &found {
+        if fs::symlink_metadata(p)?.is_dir() {
+            root.remove_dir_all(p)?;
+        } else {
+            root.remove_file(p)?;
+        }
+    }
+    Ok(found)
 }
 
 /// Commits only `path` (for example `igris.toml`), leaving anything else the user staged
