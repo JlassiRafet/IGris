@@ -159,6 +159,27 @@ async fn conformance(s: &Srt, t: &Task) -> Report {
         .await
         .unwrap();
     eprintln!("{report}");
+    // DEBUG (T22, removed before review): what macOS's sandbox saw.
+    if cfg!(target_os = "macos") {
+        eprintln!(
+            "DEBUG settings: {}",
+            fs::read_to_string(&t.settings).unwrap()
+        );
+        eprintln!("DEBUG developer dir: {:?}", srt::macos_developer_dir());
+        for cmd in [["xcode-select", "-p"], ["ls", "-l"]] {
+            let mut c = std::process::Command::new(cmd[0]);
+            c.arg(cmd[1]);
+            if cmd[0] == "ls" {
+                c.arg("/private/var/db/xcode_select_link");
+            }
+            let o = c.output().unwrap();
+            eprintln!(
+                "DEBUG {cmd:?}: {} {}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+    }
     report
 }
 
