@@ -585,7 +585,8 @@ fn clean(
                 let name = done.path.file_name().expect("a named folder");
                 match unlinkat(cur.as_fd(), name, UnlinkatFlags::RemoveDir) {
                     Ok(()) if done.report => found.push(done.path),
-                    Ok(()) => {}
+                    // Already gone: something else removed it after the listing.
+                    Ok(()) | Err(Errno::ENOENT) => {}
                     Err(e) => fail(errors, e, &done.path),
                 }
             }
@@ -603,7 +604,7 @@ fn clean(
             } else {
                 match unlinkat(dir, name.as_os_str(), UnlinkatFlags::NoRemoveDir) {
                     Ok(()) if !removing => found.push(at.clone()),
-                    Ok(()) => {}
+                    Ok(()) | Err(Errno::ENOENT) => {}
                     Err(e) => fail(errors, e, &at),
                 }
                 None

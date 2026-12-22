@@ -209,6 +209,9 @@ fn plant_traps(r: &Repo, wt: &Path, store: &Path) -> PathBuf {
     let sub = wt.join("sub");
     fs::create_dir(&sub).unwrap();
     sh_git(&sub, &["init", "-q"]);
+    // No background maintenance: it would write into the repo while the cleanup removes it.
+    sh_git(&sub, &["config", "maintenance.auto", "false"]);
+    sh_git(&sub, &["config", "gc.auto", "0"]);
     config(&sub.join(".git"));
     fs::write(sub.join("x"), "x\n").unwrap();
     let quiet = [
@@ -535,6 +538,9 @@ fn person_git(wt: &Path, args: &[&str]) {
 fn nested_repo(dir: &Path, fsmonitor: &Path) {
     fs::create_dir_all(dir).unwrap();
     sh_git(dir, &["init", "-q"]);
+    // No background maintenance: it would write into the repo while the test removes it.
+    sh_git(dir, &["config", "maintenance.auto", "false"]);
+    sh_git(dir, &["config", "gc.auto", "0"]);
     fs::write(dir.join("x"), "x\n").unwrap();
     sh_git(dir, &["-c", "core.hooksPath=/dev/null", "add", "x"]);
     sh_git(
@@ -1007,17 +1013,20 @@ fn a_link_into_another_tasks_folder_that_leads_nowhere_yet_is_removed() {
 
 #[test]
 fn a_git_entry_deeper_than_open_folders_allow_is_removed_and_the_commit_goes_on() {
-    // More levels than the descriptors a process may hold open (256 on macOS, 1024 on Linux).
+    // More levels than the descriptors a process may hold open by default (256 on macOS,
+    // 1024 on Linux). macOS takes paths of at most 1024 bytes, so git can't be run deeper
+    // there.
+    let levels = if cfg!(target_os = "macos") { 300 } else { 1500 };
     let r = repo();
     let wt = with_store(&r, "fix-1a2b");
     let marker = r.root.join("ran");
     let fsm = tripwire(&r.root, "fsm.sh", &marker);
     let mut dir = Root::open(&wt.path).unwrap();
-    for _ in 0..1500 {
+    for _ in 0..levels {
         dir.create_dir_all(Path::new("d")).unwrap();
         dir = dir.open_dir(Path::new("d")).unwrap();
     }
-    let bottom = wt.path.join("d/".repeat(1500));
+    let bottom = wt.path.join("d/".repeat(levels));
     nested_repo(&bottom.join("n"), &fsm);
     fs::write(wt.path.join("a.txt"), "changed\n").unwrap();
     let removed = remove_nested_git(&wt.path).unwrap();
