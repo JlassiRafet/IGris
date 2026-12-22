@@ -159,26 +159,9 @@ async fn conformance(s: &Srt, t: &Task) -> Report {
         .await
         .unwrap();
     eprintln!("{report}");
-    // DEBUG (T22, removed before review): what macOS's sandbox saw.
+    // DEBUG (T22, removed before review): why git fails under the macOS policy.
     if cfg!(target_os = "macos") {
-        eprintln!(
-            "DEBUG settings: {}",
-            fs::read_to_string(&t.settings).unwrap()
-        );
-        eprintln!("DEBUG developer dir: {:?}", srt::macos_developer_dir());
-        for cmd in [["xcode-select", "-p"], ["ls", "-l"]] {
-            let mut c = std::process::Command::new(cmd[0]);
-            c.arg(cmd[1]);
-            if cmd[0] == "ls" {
-                c.arg("/private/var/db/xcode_select_link");
-            }
-            let o = c.output().unwrap();
-            eprintln!(
-                "DEBUG {cmd:?}: {} {}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-        }
+        debug_git(s, t).await;
     }
     report
 }
@@ -254,4 +237,80 @@ async fn opening_the_agents_real_folders_fails_sandbox_conformance() {
     fs::write(&t.settings, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     let report = conformance(&s, &t).await;
     assert!(!report.passed(), "{report}");
+}
+
+/// DEBUG (T22, removed before review): runs git under the task policy with extra read paths.
+async fn debug_git(s: &Srt, t: &Task) {
+    use tokio::io::AsyncReadExt;
+    let dev = srt::macos_developer_dir();
+    let app: Vec<PathBuf> = dev
+        .last()
+        .and_then(|d| d.ancestors().nth(2))
+        .map(Path::to_owned)
+        .into_iter()
+        .collect();
+    let folders = vec![PathBuf::from("/private/var/folders")];
+    let both = [app.clone(), folders.clone()].concat();
+    let root = t.settings.parent().unwrap().to_owned();
+    let script = "git --version; echo \"rc=$?\"; xcrun --find git; echo \"rc=$?\"; \
+        xcode-select -p; echo \"rc=$?\"; echo \"DEVELOPER_DIR=$DEVELOPER_DIR TMPDIR=$TMPDIR\"";
+    for (name, extra) in [
+        ("as is", vec![]),
+        ("+app", app),
+        ("+folders", folders),
+        ("+both", both),
+    ] {
+        let mut policy = t.policy.clone();
+        policy.read.extend(extra);
+        let file = format!("debug-{}.json", name.replace(['+', ' '], "_"));
+        let settings = policy
+            .write_settings(&Root::open(&root).unwrap(), &file)
+            .unwrap();
+        let args: Vec<OsString> = vec!["-c".into(), script.into()];
+        let mut g = s
+            .spawn(
+                &settings,
+                &policy,
+                Path::new("/bin/sh"),
+                &args,
+                &igris_contracts::Secrets::default(),
+                Duration::from_millis(500),
+            )
+            .unwrap();
+        drop(g.child().stdin.take());
+        let (mut o, mut e) = (
+            g.child().stdout.take().unwrap(),
+            g.child().stderr.take().unwrap(),
+        );
+        let (mut out, mut err) = (String::new(), String::new());
+        let _ = tokio::join!(o.read_to_string(&mut out), e.read_to_string(&mut err));
+        let _ = g.wait(LIMIT).await;
+        eprintln!("DEBUG git [{name}]:\n{out}\n{err}\n---");
+    }
+    let o = std::process::Command::new("/usr/bin/log")
+        .args([
+            "show",
+            "--last",
+            "3m",
+            "--style",
+            "compact",
+            "--predicate",
+            "sender == \"Sandbox\" OR eventMessage CONTAINS[c] \"deny\"",
+        ])
+        .output();
+    if let Ok(o) = o {
+        let text = String::from_utf8_lossy(&o.stdout);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                let l = l.to_lowercase();
+                l.contains("deny") && (l.contains("git") || l.contains("xc") || l.contains("sh"))
+            })
+            .collect();
+        eprintln!(
+            "DEBUG sandbox log ({} lines):\n{}",
+            lines.len(),
+            lines[lines.len().saturating_sub(60)..].join("\n")
+        );
+    }
 }
