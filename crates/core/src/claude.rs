@@ -113,6 +113,7 @@ pub(crate) fn prepare(
     wt: &Worktree,
     model: Option<&str>,
 ) -> Result<Launch, String> {
+    os_supported(Os::current())?;
     // The pinned srt with every file as npm installed it, never another copy.
     let srt_dir = cfg.paths.srt();
     let srt = srt::installed(&srt_dir).map_err(|e| {
@@ -363,6 +364,32 @@ async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<A
     }
     let code = status.and_then(|s| s.code());
     let _ = tx.send(AgentEvent::Exited { code }).await;
+}
+
+/// Claude Code runs on Linux only in this version (D147): its protected config was tested
+/// inside srt there, not on macOS.
+fn os_supported(os: Os) -> Result<(), String> {
+    match os {
+        Os::Linux => Ok(()),
+        Os::Macos => Err(
+            "Claude Code runs only on Linux in this version of IGris: its sandbox \
+             setup hasn't been tested on macOS yet. Pick the fake agent with /model."
+                .to_owned(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod os_tests {
+    use super::*;
+
+    #[test]
+    fn claude_launches_only_on_linux_in_this_version() {
+        assert_eq!(os_supported(Os::Linux), Ok(()));
+        let why = os_supported(Os::Macos).unwrap_err();
+        assert!(why.contains("only on Linux"), "{why}");
+        assert!(why.contains("/model"), "{why}");
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

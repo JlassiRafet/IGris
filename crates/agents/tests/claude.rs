@@ -335,10 +335,15 @@ mod launch {
         p
     }
 
-    /// A program, not a script: a copy of `/bin/true` named `name` in `dir`.
+    /// A program, not a script: a copy of `true` (`/bin` on Linux, `/usr/bin` on macOS) named
+    /// `name` in `dir`.
     fn program(dir: &Path, name: &str) -> PathBuf {
         let p = dir.join(name);
-        fs::copy("/bin/true", &p).unwrap();
+        let t = ["/bin/true", "/usr/bin/true"]
+            .into_iter()
+            .find(|t| Path::new(t).is_file())
+            .expect("a `true` program");
+        fs::copy(t, &p).unwrap();
         p
     }
 
