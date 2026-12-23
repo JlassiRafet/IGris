@@ -130,6 +130,32 @@ fn a_failed_turn_carries_claudes_reason() {
 }
 
 #[test]
+fn a_failed_turn_names_claudes_own_words_not_its_subtype() {
+    // Claude Code 2.1.355 with no login: `is_error` with subtype "success" and the reason in
+    // `result`.
+    let line = r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login","num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0},"session_id":"s"}"#;
+    let ev = parse_line(line).unwrap();
+    assert_eq!(
+        ev.last(),
+        Some(&AgentEvent::TurnEnded {
+            outcome: TurnOutcome::Failed {
+                message: "Not logged in · Please run /login".into()
+            }
+        })
+    );
+    // An error listed in `errors` when there's no `result`.
+    let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["API Error: 500","retry failed"],"usage":{},"session_id":"s"}"#;
+    assert_eq!(
+        parse_line(line).unwrap().last(),
+        Some(&AgentEvent::TurnEnded {
+            outcome: TurnOutcome::Failed {
+                message: "API Error: 500; retry failed".into()
+            }
+        })
+    );
+}
+
+#[test]
 fn unknown_events_say_nothing_and_broken_lines_are_errors() {
     assert_eq!(parse_line(r#"{"type":"something_new","x":1}"#).unwrap(), []);
     assert_eq!(parse_line("").unwrap(), []);
@@ -309,6 +335,13 @@ mod launch {
         p
     }
 
+    /// A program, not a script: a copy of `/bin/true` named `name` in `dir`.
+    fn program(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        fs::copy("/bin/true", &p).unwrap();
+        p
+    }
+
     #[test]
     fn claude_is_found_by_override_then_its_installer_link_then_path() {
         let t = tempfile::tempdir().unwrap();
@@ -316,16 +349,8 @@ mod launch {
         fs::create_dir_all(home.join(".local/bin")).unwrap();
         fs::create_dir_all(t.path().join("versions")).unwrap();
         fs::create_dir_all(t.path().join("path")).unwrap();
-        let real = script(
-            &t.path().join("versions"),
-            "2.1.355",
-            "echo '2.1.355 (Claude Code)'",
-        );
-        let on_path = script(
-            &t.path().join("path"),
-            "claude",
-            "echo '9.9.9 (Claude Code)'",
-        );
+        let real = program(&t.path().join("versions"), "2.1.355");
+        let on_path = program(&t.path().join("path"), "claude");
         let path_var = t.path().join("path").into_os_string();
         // Only PATH: found there.
         let (real, on_path) = (
@@ -345,9 +370,50 @@ mod launch {
             on_path
         );
         assert!(claude::locate(None, &t.path().join("nohome"), None).is_err());
-        assert_eq!(claude::version(&real).unwrap(), "2.1.355");
+        let reports = script(
+            &t.path().join("versions"),
+            "reports",
+            "echo '2.1.355 (Claude Code)'",
+        );
+        assert_eq!(claude::version(&reports).unwrap(), "2.1.355");
         let bad = script(t.path(), "bad", "echo nonsense");
         assert!(claude::version(&bad).is_err());
+    }
+
+    #[test]
+    fn a_wrapper_script_found_on_its_own_is_never_taken_for_claude() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("nohome");
+        for d in ["wrap", "bin"] {
+            fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        // A wrapper first on PATH that starts a program the sandbox can't see.
+        let wrapper = script(
+            &t.path().join("wrap"),
+            "claude",
+            "exec /opt/elsewhere/claude \"$@\"",
+        );
+        let only_wrapper = t.path().join("wrap").into_os_string();
+        let e = claude::locate(None, &home, Some(&only_wrapper)).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("is a script"), "{e}");
+        assert!(e.contains("IGRIS_CLAUDE"), "{e}");
+        assert!(
+            e.contains(&wrapper.canonicalize().unwrap().display().to_string()),
+            "{e}"
+        );
+        // The program further along PATH is the one taken.
+        let real = program(&t.path().join("bin"), "claude");
+        let both = std::env::join_paths([t.path().join("wrap"), t.path().join("bin")]).unwrap();
+        assert_eq!(
+            claude::locate(None, &home, Some(&both)).unwrap(),
+            real.canonicalize().unwrap()
+        );
+        // Named explicitly, a script is the user's own choice.
+        assert_eq!(
+            claude::locate(Some(&wrapper), &home, Some(&both)).unwrap(),
+            wrapper.canonicalize().unwrap()
+        );
     }
 
     #[test]

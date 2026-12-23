@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use igris_agents::claude;
 use igris_contracts::{
-    AgentCommand, AgentEvent, AgentHandle, Answer, Secrets, TurnOutcome, Worktree,
+    AgentCommand, AgentError, AgentEvent, AgentHandle, Answer, Secrets, TurnOutcome, Worktree,
 };
 use igris_sandbox::paths::Root;
 use igris_sandbox::srt::{self, Os, Policy, Srt};
@@ -123,8 +123,15 @@ pub(crate) fn prepare(
         )
     })?;
     let program = claude::locate(host.claude.as_deref(), &host.home, host.path.as_deref())
-        .map_err(|e| format!("Claude Code wasn't found ({e}). Install it, or set IGRIS_CLAUDE."))?;
+        .map_err(|e| match e {
+            AgentError::NotFound(_) => {
+                format!("Claude Code wasn't found ({e}). Install it, or set IGRIS_CLAUDE.")
+            }
+            other => format!("{other}."),
+        })?;
     let version = claude::version(&program).map_err(|e| e.to_string())?;
+    // The tested version or newer (D144): Claude Code updates itself every few days.
+    claude::supported(&version).map_err(|why| format!("{why}."))?;
     let login = claude::login_folder(host.claude_config_dir.as_deref(), &host.home);
     let igris = host.igris.clone();
 
@@ -705,6 +712,27 @@ echo done"#;
             "{}",
             launch.record
         );
+    }
+
+    #[test]
+    fn a_claude_older_than_the_tested_one_is_refused() {
+        let Some(mut s) = setup("t5-claude") else {
+            return;
+        };
+        for (v, why) in [
+            ("2.1.354", "older than the tested 2.1.355"),
+            ("1.0.0", "older than the tested 2.1.355"),
+            ("next", "unexpected `--version` output"),
+        ] {
+            let older = s.root.join(format!("claude-{v}"));
+            fs::write(&older, format!("#!/bin/bash\necho '{v} (Claude Code)'\n")).unwrap();
+            fs::set_permissions(&older, fs::Permissions::from_mode(0o755)).unwrap();
+            s.host.claude = Some(older);
+            let Err(e) = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None) else {
+                panic!("launched Claude Code {v}");
+            };
+            assert!(e.contains(why), "{v}: {e}");
+        }
     }
 
     #[test]

@@ -53,8 +53,20 @@ pub fn parse_line(line: &str) -> Result<Vec<AgentEvent>, AgentError> {
         ("result", _) => {
             let u = &v["usage"];
             let outcome = if v["is_error"].as_bool() == Some(true) {
+                // Claude's own words when it gives them (its subtype can read "success").
+                let errors: Vec<&str> = v["errors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let message = s("result")
+                    .filter(|r| !r.trim().is_empty())
+                    .or_else(|| (!errors.is_empty()).then(|| errors.join("; ")))
+                    .or_else(|| s("subtype").filter(|t| t != "success"))
+                    .unwrap_or_else(|| "error".into());
                 TurnOutcome::Failed {
-                    message: s("subtype").unwrap_or_else(|| "error".into()),
+                    message: message.chars().take(1000).collect(),
                 }
             } else {
                 TurnOutcome::Completed
@@ -296,11 +308,44 @@ pub fn locate(
             .chain(on_path)
             .collect(),
     };
-    candidates
+    let found: Vec<PathBuf> = candidates
         .iter()
         .filter_map(|c| c.canonicalize().ok())
-        .find(|c| fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-        .ok_or_else(|| AgentError::NotFound(candidates.first().cloned().unwrap_or_default()))
+        .filter(|c| {
+            fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .collect();
+    // Named explicitly, any program is the user's choice. Found on its own, a script is a
+    // wrapper that starts Claude Code from somewhere the sandbox can't see: take the real
+    // program further along, or say so.
+    if explicit.is_some() {
+        return found
+            .into_iter()
+            .next()
+            .ok_or_else(|| AgentError::NotFound(candidates[0].clone()));
+    }
+    match found.iter().find(|c| !is_script(c)) {
+        Some(program) => Ok(program.clone()),
+        None => match found.first() {
+            Some(wrapper) => Err(AgentError::Spawn(format!(
+                "{} is a script that starts Claude Code, not Claude Code's own program, so it \
+                 can't run inside the sandbox; set IGRIS_CLAUDE to the program it starts",
+                wrapper.display()
+            ))),
+            None => Err(AgentError::NotFound(
+                candidates.first().cloned().unwrap_or_default(),
+            )),
+        },
+    }
+}
+
+/// A file that starts with `#!`.
+fn is_script(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 2];
+    fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok_and(|()| &head == b"#!")
 }
 
 /// The version `bin --version` reports (`2.1.355 (Claude Code)` → `2.1.355`), with updates
@@ -323,6 +368,25 @@ pub fn version(bin: &Path) -> Result<String, AgentError> {
         .filter(|v| out.status.success() && is_version(v))
         .map(str::to_owned)
         .ok_or_else(|| AgentError::Protocol(format!("unexpected `--version` output: {text:?}")))
+}
+
+/// Claude Code `version` can run: [`TESTED_VERSION`] or newer. Otherwise why, as a sentence
+/// without its full stop.
+pub fn supported(version: &str) -> Result<(), String> {
+    let triple = |v: &str| -> Option<(u32, u32, u32)> {
+        let mut p = v.split('.').map(|n| n.parse::<u32>().ok());
+        let t = (p.next()??, p.next()??, p.next()??);
+        p.next().is_none().then_some(t)
+    };
+    match (triple(version), triple(TESTED_VERSION)) {
+        (Some(have), Some(tested)) if have >= tested => Ok(()),
+        (Some(_), _) => Err(format!(
+            "Claude Code {version} is older than the tested {TESTED_VERSION}; update Claude Code"
+        )),
+        (None, _) => Err(format!(
+            "Claude Code reported its version as {version:?}, which IGris can't read"
+        )),
+    }
 }
 
 fn is_version(v: &str) -> bool {
