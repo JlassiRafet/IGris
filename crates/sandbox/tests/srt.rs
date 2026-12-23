@@ -449,6 +449,54 @@ fn the_pinned_srt_npm_installs_from_the_lockfile_is_the_tree_igris_knows() {
     assert!(e.to_string().contains("package-lock.json"), "{e}");
 }
 
+#[test]
+fn a_pinned_srt_reached_through_a_link_or_writable_by_others_is_refused() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("srt");
+    if !dir.join("node_modules").exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must install the pinned srt: npm ci --ignore-scripts in crates/sandbox/srt"
+        );
+        eprintln!("skipped: the pinned srt is not installed (npm ci in crates/sandbox/srt)");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let good = base.path().join("good");
+    let ok = Command::new("cp")
+        .arg("-a")
+        .arg(&dir)
+        .arg(&good)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    srt::installed(&good).unwrap();
+
+    // `srt` itself a link to a good copy.
+    let linked = base.path().join("linked");
+    symlink(&good, &linked).unwrap();
+    let e = srt::installed(&linked).unwrap_err();
+    assert!(e.to_string().contains("link"), "{e}");
+
+    // Its node_modules a link to a good copy elsewhere.
+    let outer = base.path().join("outer");
+    fs::create_dir(&outer).unwrap();
+    for name in ["package.json", "package-lock.json"] {
+        fs::copy(good.join(name), outer.join(name)).unwrap();
+    }
+    symlink(good.join("node_modules"), outer.join("node_modules")).unwrap();
+    let e = srt::installed(&outer).unwrap_err();
+    assert!(e.to_string().contains("link"), "{e}");
+
+    // A folder in it anyone can write to.
+    let zod = good.join("node_modules/zod");
+    fs::set_permissions(&zod, fs::Permissions::from_mode(0o777)).unwrap();
+    let e = srt::installed(&good).unwrap_err();
+    assert!(e.to_string().contains("others can write"), "{e}");
+    fs::set_permissions(&zod, fs::Permissions::from_mode(0o755)).unwrap();
+    srt::installed(&good).unwrap();
+}
+
 // ---- the command -------------------------------------------------------------------------
 
 fn fake_task(os: Os, root: &Path) -> Policy {

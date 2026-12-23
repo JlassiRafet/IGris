@@ -12,11 +12,19 @@ use std::process::{Command, ExitCode, Stdio};
 use igris_contracts::Problem;
 use igris_core::Paths;
 use igris_core::paths::SOCKET_PATH_MAX;
+use igris_core::text::clean;
 use igris_sandbox::host::{self, Userns};
 use igris_sandbox::paths::Root;
 use igris_sandbox::srt::{self, Os};
 
 use crate::out::{colour, paint, problem, problem_of};
+
+/// `println!` that doesn't panic when whoever reads the output has gone (`igris doctor | head`).
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(io::stdout(), $($arg)*);
+    }};
+}
 
 /// Landing uses `git merge-tree --write-tree`, new in git 2.38.
 const GIT_MIN: (u32, u32, u32) = (2, 38, 0);
@@ -163,10 +171,10 @@ pub fn main() -> ExitCode {
     }
     let failed = list.iter().filter(|c| c.failed()).count();
     if failed == 0 {
-        println!("No check failed.");
+        say!("No check failed.");
         ExitCode::SUCCESS
     } else {
-        println!(
+        say!(
             "{failed} of {} checks failed; fix each ✗ above, then run `igris doctor` again.",
             list.len()
         );
@@ -176,21 +184,22 @@ pub fn main() -> ExitCode {
 
 fn print(c: &Check, on: bool) {
     match &c.outcome {
-        Outcome::Pass(found) => println!("{} {}: {found}", paint("✓", "32", on), c.name),
+        Outcome::Pass(found) => say!("{} {}: {found}", paint("✓", "32", on), c.name),
         Outcome::Fail(p) => {
-            println!("{} {}", paint("✗", "31", on), p.what);
-            println!("  Why: {}", p.why);
-            println!("  Fix: {}", p.fix);
+            say!("{} {}", paint("✗", "31", on), p.what);
+            say!("  Why: {}", p.why);
+            say!("  Fix: {}", p.fix);
         }
         Outcome::NotChecked(why) => {
-            println!("{} {}: not checked {why}", paint("-", "33", on), c.name);
+            say!("{} {}: not checked {why}", paint("-", "33", on), c.name);
         }
     }
 }
 
 fn yes(question: &str) -> bool {
-    print!("{question}");
-    let _ = io::stdout().flush();
+    let mut out = io::stdout();
+    let _ = write!(out, "{question}");
+    let _ = out.flush();
     let mut answer = String::new();
     io::stdin().lock().read_line(&mut answer).is_ok()
         && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
@@ -323,12 +332,15 @@ fn versioned(
                 format!("`{} --version` printed no version number.", p.display()),
                 fix,
             )),
-            Some(v) if v < min => Outcome::Fail(problem_of(
-                format!("{name} {} is older than {}.", dotted(v), dotted(min)),
-                why,
-                fix,
-            )),
-            Some(v) => Outcome::Pass(format!("{} ({})", dotted(v), p.display())),
+            // A prerelease (`22.12.0-rc.1`) comes before its release.
+            Some((v, word)) if v < min || (v == min && word.contains('-')) => {
+                Outcome::Fail(problem_of(
+                    format!("{name} {} is older than {}.", clean(&word), dotted(min)),
+                    why,
+                    fix,
+                ))
+            }
+            Some((v, _)) => Outcome::Pass(format!("{} ({})", dotted(v), p.display())),
         },
     };
     Check { name, outcome }
@@ -352,7 +364,24 @@ fn tool(h: &Host, name: &'static str, package: &str, why: &str) -> Check {
 
 fn userns(h: &Host) -> Check {
     let outcome = match host::userns(&h.proc_sys) {
-        Userns::Allowed => Outcome::Pass("allowed".to_owned()),
+        Userns::Allowed => match find(h, "bwrap") {
+            None => Outcome::Pass("allowed by the settings (no bwrap to try them)".to_owned()),
+            Some(bwrap) => match bwrap_makes_one(h, &bwrap) {
+                Ok(()) => Outcome::Pass("allowed".to_owned()),
+                Err(said) => Outcome::Fail(problem_of(
+                    "This system can't make the user namespaces the sandbox needs, so IGris \
+                     won't launch agents here.",
+                    format!(
+                        "The settings in {} allow them, but `bwrap --unshare-user` failed: \
+                         {said}",
+                        h.proc_sys.display()
+                    ),
+                    "IGris changes nothing on your system. If IGris runs inside a container or \
+                     another sandbox, run it on the host or in a virtual machine; otherwise ask \
+                     whoever manages this machine about its user namespace limits.",
+                )),
+            },
+        },
         Userns::Off(setting) => Outcome::Fail(problem_of(
             "This system doesn't allow unprivileged user namespaces, so IGris won't launch \
              agents here.",
@@ -382,6 +411,32 @@ fn userns(h: &Host) -> Check {
         name: "user namespaces",
         outcome,
     }
+}
+
+/// `bwrap --unshare-user --ro-bind / / true`: the settings can allow user namespaces while
+/// a limit higher up (a container's) leaves none to make. Changes nothing.
+fn bwrap_makes_one(h: &Host, bwrap: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(bwrap);
+    cmd.args(["--unshare-user", "--ro-bind", "/", "/", "true"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    if let Some(path) = &h.path {
+        cmd.env("PATH", path);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("it couldn't start ({e})"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    let last = said
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("no message");
+    Err(clean(&last.chars().take(300).collect::<String>()))
 }
 
 /// Read-only: what [`Paths::ensure`] would refuse when the core starts.
@@ -495,8 +550,9 @@ fn find(h: &Host, name: &str) -> Option<PathBuf> {
         .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
-/// `program --version`, run with only `PATH` and `HOME`.
-fn version_of(h: &Host, program: &Path) -> Option<(u32, u32, u32)> {
+/// `program --version`, run with only `PATH` and `HOME`: the version, and the word it was
+/// read from.
+fn version_of(h: &Host, program: &Path) -> Option<((u32, u32, u32), String)> {
     let mut cmd = Command::new(program);
     cmd.arg("--version")
         .env_clear()
@@ -508,15 +564,20 @@ fn version_of(h: &Host, program: &Path) -> Option<(u32, u32, u32)> {
         }
     }
     let out = cmd.output().ok().filter(|o| o.status.success())?;
-    parse_version(&String::from_utf8_lossy(&out.stdout))
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some((parse_version(&text)?, version_word(&text)?.to_owned()))
+}
+
+/// The first word that starts with a digit and has a dot, `v` prefix dropped.
+fn version_word(text: &str) -> Option<&str> {
+    text.split_whitespace()
+        .map(|w| w.strip_prefix('v').unwrap_or(w))
+        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.'))
 }
 
 /// The first `x.y[.z]` word, `v` prefix allowed: `v22.12.0`, `git version 2.39.3 (Apple Git-145)`.
 fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
-    let word = text
-        .split_whitespace()
-        .map(|w| w.strip_prefix('v').unwrap_or(w))
-        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.'))?;
+    let word = version_word(text)?;
     let mut parts = word.split('.').map(|p| {
         let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
         digits.parse::<u32>().ok()
@@ -609,6 +670,35 @@ mod tests {
             panic!("namespaces turned off passed");
         };
         assert!(p.why.contains("user/max_user_namespaces"), "{p:?}");
+    }
+
+    #[test]
+    fn namespaces_the_settings_allow_but_bwrap_cant_make_are_a_cross() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("sys/user")).unwrap();
+        fs::write(d.path().join("sys/user/max_user_namespaces"), "100").unwrap();
+        fs::create_dir(d.path().join("bin")).unwrap();
+        let bwrap = d.path().join("bin/bwrap");
+        let mut h = host(&d.path().join("sys"));
+        h.path = Some(d.path().join("bin").into_os_string());
+
+        fs::write(
+            &bwrap,
+            "#!/bin/sh\necho 'bwrap: Creating new namespace failed: No space left on device' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        let Outcome::Fail(p) = userns(&h).outcome else {
+            panic!("namespaces bwrap can't make passed");
+        };
+        assert!(p.why.contains("No space left on device"), "{p:?}");
+        assert!(
+            p.fix.starts_with("IGris changes nothing on your system."),
+            "{p:?}"
+        );
+
+        fs::write(&bwrap, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(matches!(userns(&h).outcome, Outcome::Pass(_)));
     }
 
     #[test]

@@ -303,6 +303,14 @@ pub fn prepare_home(home: &Root) -> io::Result<()> {
 /// from them ([`TREE_SHA256`]): nothing edited, missing or added.
 pub fn installed(dir: &Path) -> io::Result<Srt> {
     let modules = dir.join("node_modules");
+    for d in [dir, &modules] {
+        if fs::symlink_metadata(d)?.is_symlink() {
+            return Err(refused(format!(
+                "{} is a link; IGris runs srt only from its own folder",
+                d.display()
+            )));
+        }
+    }
     // First what is installed (its version names the problem best), then how.
     let srt = Srt::at(&modules.join(".bin/srt"))?;
     for (name, text) in [
@@ -328,8 +336,8 @@ pub fn installed(dir: &Path) -> io::Result<Srt> {
 
 /// A SHA-256 over every folder, file and link beneath `root` (but npm's own notes in
 /// `root/.package-lock.json`), in path order: each path with its kind, a file's executable
-/// bit and content hash, a link's target. Links are never followed; any other kind of entry
-/// is refused.
+/// bit and content hash, a link's target. Links are never followed; any other kind of entry,
+/// and an entry anyone may write to, is refused.
 pub fn tree_sha256(root: &Path) -> io::Result<String> {
     use sha2::{Digest, Sha256};
     use std::os::unix::ffi::OsStrExt;
@@ -349,6 +357,12 @@ pub fn tree_sha256(root: &Path) -> io::Result<String> {
             }
             let path = root.join(&rel);
             let m = fs::symlink_metadata(&path)?;
+            if !m.is_symlink() && m.permissions().mode() & 0o002 != 0 {
+                return Err(refused(format!(
+                    "others can write to {}, so it may not be what npm installed",
+                    path.display()
+                )));
+            }
             let mut line = rel.as_os_str().as_bytes().to_vec();
             line.push(0);
             if m.is_dir() {

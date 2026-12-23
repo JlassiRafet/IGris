@@ -348,6 +348,37 @@ fn a_runtime_folder_that_isnt_a_folder_of_ours_is_a_cross() {
 }
 
 #[test]
+fn a_prerelease_of_the_oldest_node_is_older_than_it() {
+    let h = Host::new();
+    h.says("node", "v22.12.0-rc.1");
+    let (_, out) = h.doctor(&[]);
+    line(&out, "✗ Node.js 22.12.0-rc.1 is older than 22.12.0");
+    h.says("node", "v22.12.1-pre");
+    let (_, out) = h.doctor(&[]);
+    line(&out, "✓ Node.js: 22.12.1");
+}
+
+#[test]
+fn a_reader_that_closes_early_doesnt_crash_the_doctor() {
+    let h = Host::new();
+    for _ in 0..5 {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_igris"));
+        c.arg("doctor")
+            .env_clear()
+            .envs(h.env())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(out.status.code(), Some(101), "{err}");
+        assert!(!err.contains("panicked"), "{err}");
+    }
+}
+
+#[test]
 fn a_runtime_folder_igris_cant_make_is_a_cross() {
     let h = Host::new();
     let locked = h.path("locked");
