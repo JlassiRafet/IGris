@@ -505,8 +505,7 @@ mod inside_srt {
             echo done"#;
         let out = run_in_srt(&s, &r, &wt, script, &marker).await;
         assert!(out.lines().any(|l| l.trim() == "done"), "{out}");
-        let home = r.root.join("home");
-        let removed = clean_after_run(&wt.path, &[&home]).unwrap();
+        let removed = clean_after_run(&wt).unwrap();
         let w = &wt.path;
         assert_eq!(removed, [w.join("deep/home"), w.join("docs"), w.join("s2")]);
         commit(w, "task").unwrap();
@@ -905,9 +904,10 @@ fn a_git_entry_at_the_root_in_another_case_is_removed() {
 }
 
 #[test]
-fn links_into_the_agents_own_folders_are_removed_after_a_run() {
-    // A link the agent leaves in the worktree, pointing at a repo it wrote in its task home
-    // (or at its store), would take a person's plain git there.
+fn links_leading_out_of_the_worktree_are_removed_after_a_run() {
+    // A link the agent leaves in the worktree, pointing at a repo it wrote in its task home,
+    // its store, or any other folder an agent can write, would take a person's plain git
+    // there (D139).
     use std::os::unix::fs::symlink;
     let r = repo();
     let wt = with_store(&r, "fix-1a2b");
@@ -926,25 +926,39 @@ fn links_into_the_agents_own_folders_are_removed_after_a_run() {
     symlink(home.join("evil"), r.root.join("hop")).unwrap();
     symlink(r.root.join("hop"), w.join("chain")).unwrap();
     symlink(&r.root, w.join("above")).unwrap();
-    symlink(home.join("evil/x"), w.join("deep/er/file")).unwrap();
+    // Another task's worktree, which that task's agent can write.
+    let other = create(&r.repo, "other-task", BaseChoice::LastCommit).unwrap();
+    symlink(&other.path, w.join("next-door")).unwrap();
     // Leading nowhere yet still counts: a repo could be made there later.
     symlink(home.join("missing"), w.join("gone")).unwrap();
-    // These stay: a link within the worktree, one to a folder the agent can't write, and one
-    // that leads nowhere outside the agent's folders.
-    symlink(w.join("deep"), w.join("inside")).unwrap();
-    symlink(r.root.join("elsewhere"), w.join("other")).unwrap();
     symlink(r.root.join("elsewhere/missing"), w.join("nowhere")).unwrap();
-    let removed = clean_after_run(w, &[&home]).unwrap();
-    let mut want: Vec<PathBuf> = ["above", "chain", "deep/er/file", "docs", "gone", "rel", "s"]
-        .iter()
-        .map(|p| w.join(p))
-        .collect();
+    symlink(r.root.join("elsewhere"), w.join("other")).unwrap();
+    // These stay: links within the worktree, and one to a file outside it (git can't run
+    // in a file).
+    symlink(w.join("deep"), w.join("inside")).unwrap();
+    symlink("../../deep", w.join("deep/er/up")).unwrap();
+    symlink(home.join("evil/x"), w.join("deep/er/file")).unwrap();
+    let removed = clean_after_run(&wt).unwrap();
+    let mut want: Vec<PathBuf> = [
+        "above",
+        "chain",
+        "docs",
+        "gone",
+        "next-door",
+        "nowhere",
+        "other",
+        "rel",
+        "s",
+    ]
+    .iter()
+    .map(|p| w.join(p))
+    .collect();
     want.sort();
     assert_eq!(removed, want);
     for p in &want {
         assert!(fs::symlink_metadata(p).is_err(), "{} survived", p.display());
     }
-    for p in ["inside", "other", "nowhere"] {
+    for p in ["inside", "deep/er/up", "deep/er/file"] {
         assert!(fs::symlink_metadata(w.join(p)).is_ok(), "{p} was removed");
     }
     person_git(w, &["status"]);
@@ -957,17 +971,12 @@ fn the_cleanup_after_a_run_also_removes_nested_git() {
     let wt = with_store(&r, "fix-1a2b");
     fs::create_dir_all(wt.path.join("sub")).unwrap();
     fs::write(wt.path.join("sub/.git"), "gitdir: /nowhere\n").unwrap();
-    let home = r.root.join("home");
-    assert_eq!(
-        clean_after_run(&wt.path, &[&home]).unwrap(),
-        [wt.path.join("sub/.git")]
-    );
+    assert_eq!(clean_after_run(&wt).unwrap(), [wt.path.join("sub/.git")]);
 }
 
 #[test]
-fn links_into_any_tasks_home_or_mailbox_are_removed_when_their_roots_are_given() {
-    // The agent can also write its mailbox's `req/`, and another task's agent its own home:
-    // the caller passes the folders holding every task's homes and mailboxes.
+fn links_into_any_tasks_home_or_mailbox_are_removed() {
+    // The agent can also write its mailbox's `req/`, and another task's agent its own home.
     use std::os::unix::fs::symlink;
     let r = repo();
     let wt = with_store(&r, "fix-1a2b");
@@ -979,7 +988,7 @@ fn links_into_any_tasks_home_or_mailbox_are_removed_when_their_roots_are_given()
     let w = &wt.path;
     symlink(mailboxes.join("fix-1a2b/req/evil"), w.join("to-req")).unwrap();
     symlink(homes.join("other-task/evil"), w.join("to-other")).unwrap();
-    let removed = clean_after_run(w, &[&homes, &mailboxes]).unwrap();
+    let removed = clean_after_run(&wt).unwrap();
     assert_eq!(removed, [w.join("to-other"), w.join("to-req")]);
     person_git(w, &["status"]);
     assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
@@ -1000,8 +1009,9 @@ fn a_link_into_another_tasks_folder_that_leads_nowhere_yet_is_removed() {
     symlink(homes.join("not-yet/a/b"), w.join("deeper")).unwrap();
     symlink(homes.join("other-task/later"), r.root.join("hop")).unwrap();
     symlink(r.root.join("hop/x"), w.join("chain")).unwrap();
-    symlink(r.root.join("elsewhere/missing"), w.join("kept")).unwrap();
-    let removed = clean_after_run(w, &[&homes]).unwrap();
+    fs::write(r.root.join("a-file"), "f\n").unwrap();
+    symlink(r.root.join("a-file"), w.join("kept")).unwrap();
+    let removed = clean_after_run(&wt).unwrap();
     let mut want: Vec<PathBuf> = ["abs", "chain", "deeper", "rel"]
         .iter()
         .map(|p| w.join(p))
@@ -1035,4 +1045,28 @@ fn a_git_entry_deeper_than_open_folders_allow_is_removed_and_the_commit_goes_on(
     assert!(sh_git(&r.repo, &["ls-tree", "-r", "--name-only", &c]).ends_with("/n/x"));
     person_git(&bottom.join("n"), &["status"]);
     assert!(!marker.exists(), "{}", fs::read_to_string(&marker).unwrap());
+}
+
+#[test]
+fn links_the_base_commit_already_has_stay_unless_the_agent_changed_them() {
+    use std::os::unix::fs::symlink;
+    let r = repo();
+    let outside = r.root.join("shared");
+    fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, r.repo.join("ext")).unwrap();
+    symlink(&outside, r.repo.join("ext2")).unwrap();
+    fs::create_dir_all(r.repo.join("sub")).unwrap();
+    symlink(&outside, r.repo.join("sub/ext3")).unwrap();
+    sh_git(&r.repo, &["add", "-A"]);
+    sh_git(&r.repo, &["commit", "-q", "-m", "links"]);
+    let wt = with_store(&r, "fix-1a2b");
+    let w = &wt.path;
+    // The agent points one of them elsewhere, and adds a link of its own with the same
+    // target as the base's.
+    fs::remove_file(w.join("ext2")).unwrap();
+    symlink(r.root.join("home"), w.join("ext2")).unwrap();
+    symlink(&outside, w.join("mine")).unwrap();
+    let removed = clean_after_run(&wt).unwrap();
+    assert_eq!(removed, [w.join("ext2"), w.join("mine")]);
+    assert!(w.join("ext").is_symlink() && w.join("sub/ext3").is_symlink());
 }

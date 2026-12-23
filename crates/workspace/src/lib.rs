@@ -438,14 +438,21 @@ pub fn agent_store(wt: &Worktree, store: &Path) -> Result<()> {
 /// the first is returned once all else is done. Best effort for a folder the agent wrote
 /// (D137): run after the agent has exited.
 pub fn remove_nested_git(wt: &Path) -> Result<Vec<PathBuf>> {
-    walk(wt, &[])
+    walk(wt, None)
 }
 
-fn walk(wt: &Path, agent_dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+/// For the walk after a run: the worktree's real path, and the worktree, whose base commit
+/// says which links were there before the agent.
+struct Links<'a> {
+    root: PathBuf,
+    wt: &'a Worktree,
+}
+
+fn walk(wt: &Path, links: Option<&Links>) -> Result<Vec<PathBuf>> {
     let fd = nix::fcntl::open(wt, dir_flags(), Mode::empty()).map_err(io::Error::from)?;
     let mut found = Vec::new();
     let mut errors = Vec::new();
-    clean(fd, wt, agent_dirs, &mut found, &mut errors);
+    clean(fd, wt, links, &mut found, &mut errors);
     found.sort();
     match errors.into_iter().next() {
         Some(e) => Err(e.into()),
@@ -454,20 +461,18 @@ fn walk(wt: &Path, agent_dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 /// The cleanup to run after every agent run, failed ones too, before anything else reads the
-/// worktree (D137): what `remove_nested_git` removes, and every link in the worktree that
-/// leads into one of `agent_dirs` or to a folder holding one, so plain git a person runs
-/// through such a link never reads a repo an agent left there. `agent_dirs` must hold every
-/// folder any agent can write besides this worktree: pass the folders that hold all tasks'
-/// homes (with their git stores) and all tasks' mailboxes (`req/` and srt's temp folder are
-/// writable), not only this task's, so a link into another task's folders goes too. Where
-/// a link leads counts whether its end exists yet or not: an agent could make a repo there
-/// later. Returns the paths removed, sorted.
-pub fn clean_after_run(wt: &Path, agent_dirs: &[&Path]) -> Result<Vec<PathBuf>> {
-    let dirs: Vec<PathBuf> = agent_dirs
-        .iter()
-        .map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()))
-        .collect();
-    walk(wt, &dirs)
+/// worktree (D137, D139): what `remove_nested_git` removes, and every link in the worktree
+/// that leads out of it to a folder, or to a path that doesn't exist yet, so plain git a
+/// person runs through such a link never reads a repo an agent left there. Kept: links that
+/// stay inside the worktree, links to files (git can't run in a file), and links the base
+/// commit already has with the same target. Where a link leads is judged whether its end
+/// exists yet or not. Returns the paths removed, sorted.
+pub fn clean_after_run(wt: &Worktree) -> Result<Vec<PathBuf>> {
+    let links = Links {
+        root: wt.path.canonicalize()?,
+        wt,
+    };
+    walk(&wt.path, Some(&links))
 }
 
 fn dir_flags() -> OFlag {
@@ -557,7 +562,7 @@ fn enter(fd: OwnedFd, path: PathBuf, removing: bool, report: bool) -> nix::Resul
 fn clean(
     fd: OwnedFd,
     root: &Path,
-    agent_dirs: &[PathBuf],
+    links: Option<&Links>,
     found: &mut Vec<PathBuf>,
     errors: &mut Vec<io::Error>,
 ) {
@@ -609,8 +614,10 @@ fn clean(
                 }
                 None
             }
-        } else if !agent_dirs.is_empty() && is_link(dir, &name) {
-            if leads_into(&at, agent_dirs) {
+        } else if let Some(links) = links
+            && is_link(dir, &name)
+        {
+            if leaves(&at, links) {
                 match unlinkat(dir, name.as_os_str(), UnlinkatFlags::NoRemoveDir) {
                     Ok(()) => found.push(at.clone()),
                     Err(e) => fail(errors, e, &at),
@@ -661,14 +668,38 @@ fn is_link(parent: BorrowedFd, name: &OsStr) -> bool {
         .is_ok_and(|st| SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFLNK)
 }
 
-/// Whether the link at `at` ends in, or above, one of `dirs` (canonical), its end there
-/// yet or not. One that can't be followed for another reason counts as leading there.
-fn leads_into(at: &Path, dirs: &[PathBuf]) -> bool {
+/// Whether the link at `at` leads out of the worktree to a folder or to nothing yet (or
+/// can't be followed), and isn't one the base commit has with the same target.
+fn leaves(at: &Path, links: &Links) -> bool {
     let mut hops = 40;
-    match follow(at, &mut hops) {
-        Some(t) => dirs.iter().any(|d| t.starts_with(d) || d.starts_with(&t)),
+    let out = match follow(at, &mut hops) {
+        Some(t) if t.starts_with(&links.root) => false,
+        Some(t) => !fs::metadata(&t).is_ok_and(|m| !m.is_dir()),
         None => true,
+    };
+    out && !in_base(links.wt, at)
+}
+
+/// Whether the base commit has a link at `at`'s place reading exactly what `at` reads.
+fn in_base(wt: &Worktree, at: &Path) -> bool {
+    let (Some(rel), Ok(target)) = (
+        at.strip_prefix(&wt.path).ok().and_then(Path::to_str),
+        fs::read_link(at),
+    ) else {
+        return false;
+    };
+    let args = ["--literal-pathspecs", "ls-tree", "-z", &wt.base, "--", rel];
+    let Ok(entry) = wt_git_ok(&wt.path, &args) else {
+        return false;
+    };
+    let Some((meta, path)) = entry.trim_end_matches('\0').split_once('\t') else {
+        return false;
+    };
+    let meta: Vec<&str> = meta.split(' ').collect();
+    if path != rel || meta.len() != 3 || meta[0] != "120000" {
+        return false;
     }
+    wt_git_ok(&wt.path, &["cat-file", "blob", meta[2]]).is_ok_and(|t| Path::new(&t) == target)
 }
 
 /// The path `p` leads to, every link on the way followed, where its end may not exist yet:
