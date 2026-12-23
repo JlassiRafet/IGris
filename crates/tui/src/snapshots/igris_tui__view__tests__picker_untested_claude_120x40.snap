@@ -1,6 +1,6 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 1241
+assertion_line: 1260
 expression: "text(&m, 120, 40)"
 ---
 " IGris 0.x   Home                                                                                                       "
@@ -21,11 +21,11 @@ expression: "text(&m, 120, 40)"
 "                                           ██    ██      ██  ██    ██    ██                                             "
 "                                           ██    ██  ██  ████      ██        ██                                         "
 "                        ┏ Agent for new tasks ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                        "
-"                        ┃Claude Code · not offered: Claude Code 2.1.400 isn't the tested       ┃                        "
-"                        ┃2.1.355.                                                              ┃                        "
+"                        ┃Claude Code · not offered: Claude Code 2.1.300 is older than the      ┃                        "
+"                        ┃tested 2.1.355; update Claude Code.                                   ┃                        "
 "                        ┃Fake agent (replays a demo recording) · host, no isolation            ┃                        "
 "                        ┃                                                                      ┃                        "
-"                        ┃Only what IGris has tested on this machine can be picked.             ┃                        "
+"                        ┃An agent IGris can't run on this machine is dimmed, with why.         ┃                        "
 "                        ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                        "
 "                                                                                                                        "
 "                                                                                                                        "

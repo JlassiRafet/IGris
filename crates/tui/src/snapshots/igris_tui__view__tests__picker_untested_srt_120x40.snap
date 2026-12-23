@@ -1,6 +1,6 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 1254
+assertion_line: 1273
 expression: s
 ---
 " IGris 0.x   Home                                                                                                       "
@@ -24,7 +24,7 @@ expression: s
 "                        ┃Claude Code · not offered: srt 0.0.84 isn't the tested 0.0.83.        ┃                        "
 "                        ┃Fake agent (replays a demo recording) · host, no isolation            ┃                        "
 "                        ┃                                                                      ┃                        "
-"                        ┃Only what IGris has tested on this machine can be picked.             ┃                        "
+"                        ┃An agent IGris can't run on this machine is dimmed, with why.         ┃                        "
 "                        ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                        "
 "                                                                                                                        "
 "                                                                                                                        "

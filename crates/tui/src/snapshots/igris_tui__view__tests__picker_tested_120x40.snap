@@ -1,6 +1,6 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 1225
+assertion_line: 1233
 expression: "text(&m, 120, 40)"
 ---
 " IGris 0.x   Home                                                                                                       "
@@ -24,7 +24,7 @@ expression: "text(&m, 120, 40)"
 "                        ┃Claude Code 2.1.355 · sandboxed (srt)                                 ┃                        "
 "                        ┃Fake agent (replays a demo recording) · host, no isolation            ┃                        "
 "                        ┃                                                                      ┃                        "
-"                        ┃Only what IGris has tested on this machine can be picked.             ┃                        "
+"                        ┃An agent IGris can't run on this machine is dimmed, with why.         ┃                        "
 "                        ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                        "
 "                                                                                                                        "
 "                                                                                                                        "

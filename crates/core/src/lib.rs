@@ -44,7 +44,9 @@ pub fn runs_where(agent: &igris_contracts::AgentKind) -> &'static str {
     }
 }
 
-/// A combination IGris's own runs tested Claude Code on, end to end.
+/// The combination IGris's own runs tested Claude Code on, end to end. Claude Code at
+/// `claude` or newer is offered (D144): it updates itself every few days, and the sandbox
+/// holds whatever its version; a newer one is labelled with the tested version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tested {
     pub os: Os,
@@ -80,28 +82,42 @@ pub struct Offer {
     pub label: String,
     /// Why this machine doesn't match a tested combination, in plain words.
     pub why_not: Option<String>,
+    /// Shown next to an offered agent: what it was tested with, when that differs.
+    pub note: Option<String>,
 }
 
-/// Claude Code, offered only where the machine matches [`TESTED`]; then the fake agent,
-/// always offered.
+/// Claude Code, offered where the machine matches [`TESTED`] with Claude Code at its version
+/// or newer; then the fake agent, always offered.
 pub fn offers(m: &Machine) -> Vec<Offer> {
     let why_not = mismatch(m);
-    let label = match why_not {
-        None => format!("Claude Code {}", TESTED.claude),
-        Some(_) => "Claude Code".into(),
+    let (label, note) = match (&why_not, &m.claude) {
+        (None, Ok(v)) => (
+            format!("Claude Code {v}"),
+            (v != TESTED.claude).then(|| format!("tested with {}", TESTED.claude)),
+        ),
+        _ => ("Claude Code".into(), None),
     };
     vec![
         Offer {
             agent: AgentKind::Claude,
             label,
             why_not,
+            note,
         },
         Offer {
             agent: AgentKind::Fake,
             label: "Fake agent (replays a demo recording)".into(),
             why_not: None,
+            note: None,
         },
     ]
+}
+
+/// `x.y.z` as numbers; anything else isn't read.
+fn triple(v: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = v.split('.').map(|p| p.parse::<u32>().ok());
+    let t = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(t)
 }
 
 /// The first way `m` differs from [`TESTED`], as a sentence.
@@ -118,8 +134,16 @@ fn mismatch(m: &Machine) -> Option<String> {
         (Err(why), _) => why.clone(),
         (Ok(v), _) if v != t.srt => format!("srt {v} isn't the tested {}", t.srt),
         (_, Err(why)) => why.clone(),
-        (_, Ok(v)) if v != t.claude => format!("Claude Code {v} isn't the tested {}", t.claude),
-        _ => return None,
+        (_, Ok(v)) => match (triple(v), triple(t.claude)) {
+            (Some(have), Some(tested)) if have >= tested => return None,
+            (Some(_), _) => format!(
+                "Claude Code {v} is older than the tested {}; update Claude Code",
+                t.claude
+            ),
+            (None, _) => {
+                format!("Claude Code reported its version as {v:?}, which IGris can't read")
+            }
+        },
     };
     Some(format!("{why}."))
 }
@@ -296,16 +320,37 @@ mod tests {
     }
 
     #[test]
-    fn another_claude_version_is_not_offered() {
-        let m = Machine {
-            claude: Ok("2.1.400".into()),
+    fn a_newer_claude_is_offered_with_a_note() {
+        for v in ["2.1.400", "2.2.0", "3.0.0"] {
+            let c = claude(&Machine {
+                claude: Ok(v.into()),
+                ..tested()
+            });
+            assert_eq!(c.why_not, None, "{v}");
+            assert_eq!(c.label, format!("Claude Code {v}"));
+            assert_eq!(c.note.as_deref(), Some("tested with 2.1.355"), "{v}");
+        }
+        assert_eq!(claude(&tested()).note, None);
+    }
+
+    #[test]
+    fn an_older_or_unreadable_claude_is_not_offered() {
+        let c = claude(&Machine {
+            claude: Ok("2.1.300".into()),
             ..tested()
-        };
-        let c = claude(&m);
+        });
         assert_eq!(c.label, "Claude Code");
         assert_eq!(
             c.why_not.as_deref(),
-            Some("Claude Code 2.1.400 isn't the tested 2.1.355.")
+            Some("Claude Code 2.1.300 is older than the tested 2.1.355; update Claude Code.")
+        );
+        let c = claude(&Machine {
+            claude: Ok("next".into()),
+            ..tested()
+        });
+        assert_eq!(
+            c.why_not.as_deref(),
+            Some("Claude Code reported its version as \"next\", which IGris can't read.")
         );
     }
 

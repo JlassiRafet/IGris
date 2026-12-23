@@ -159,7 +159,12 @@ fn picker(m: &Model, f: &mut Frame, area: Rect, at: usize) {
             let label = clean(&o.label);
             match &o.why_not {
                 None => Line::styled(
-                    format!("{label} · {}", (m.runs_where)(&o.agent)),
+                    match &o.note {
+                        Some(note) => {
+                            format!("{label} · {} · {}", (m.runs_where)(&o.agent), clean(note))
+                        }
+                        None => format!("{label} · {}", (m.runs_where)(&o.agent)),
+                    },
                     if i == at {
                         Style::new().add_modifier(Modifier::REVERSED)
                     } else {
@@ -175,7 +180,7 @@ fn picker(m: &Model, f: &mut Frame, area: Rect, at: usize) {
     }
     lines.push(Line::from(""));
     lines.push(Line::styled(
-        "Only what IGris has tested on this machine can be picked.",
+        "An agent IGris can't run on this machine is dimmed, with why.",
         dim,
     ));
     dialog(f, area, " Agent for new tasks ", lines);
@@ -1229,11 +1234,22 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_shows_an_untested_claude_version_dimmed_with_why() {
+    fn the_picker_offers_a_newer_claude_with_the_tested_version() {
         let m = picker("0.0.83", "2.1.400");
+        let s = text(&m, 120, 40);
+        assert!(
+            s.contains("Claude Code 2.1.400 · sandboxed (srt) · tested with 2.1.355"),
+            "{s}"
+        );
+        assert!(styled(&m, "Claude Code 2.1.400", Modifier::REVERSED));
+    }
+
+    #[test]
+    fn the_picker_shows_an_untested_claude_version_dimmed_with_why() {
+        let m = picker("0.0.83", "2.1.300");
         let s = text(&m, 80, 24);
         assert!(
-            s.contains("Claude Code · not offered: Claude Code 2.1.400 isn't the tested"),
+            s.contains("Claude Code · not offered: Claude Code 2.1.300 is older than"),
             "{s}"
         );
         assert!(styled(&m, "Claude Code · not offered", Modifier::DIM));

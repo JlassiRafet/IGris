@@ -1672,7 +1672,8 @@ pub mod tests {
         let mut m = model();
         assert_eq!(m.agent, AgentKind::Fake, "nothing checked yet");
         assert_eq!(with_offers("2.1.355").agent, AgentKind::Claude);
-        assert_eq!(with_offers("2.1.400").agent, AgentKind::Fake);
+        assert_eq!(with_offers("2.1.400").agent, AgentKind::Claude);
+        assert_eq!(with_offers("2.1.300").agent, AgentKind::Fake);
         assert_eq!(start(&mut m), AgentKind::Fake);
     }
 
@@ -1711,7 +1712,7 @@ pub mod tests {
 
     #[test]
     fn an_agent_not_offered_cant_be_picked() {
-        for mut m in [with_offers("2.1.400"), {
+        for mut m in [with_offers("2.1.300"), {
             let mut m = model();
             update(&mut m, Msg::Offers(offers("0.0.84", "2.1.355")));
             m
