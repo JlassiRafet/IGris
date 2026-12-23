@@ -130,6 +130,32 @@ fn a_failed_turn_carries_claudes_reason() {
 }
 
 #[test]
+fn a_failed_turn_names_claudes_own_words_not_its_subtype() {
+    // Claude Code 2.1.355 with no login: `is_error` with subtype "success" and the reason in
+    // `result`.
+    let line = r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login","num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0},"session_id":"s"}"#;
+    let ev = parse_line(line).unwrap();
+    assert_eq!(
+        ev.last(),
+        Some(&AgentEvent::TurnEnded {
+            outcome: TurnOutcome::Failed {
+                message: "Not logged in · Please run /login".into()
+            }
+        })
+    );
+    // An error listed in `errors` when there's no `result`.
+    let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["API Error: 500","retry failed"],"usage":{},"session_id":"s"}"#;
+    assert_eq!(
+        parse_line(line).unwrap().last(),
+        Some(&AgentEvent::TurnEnded {
+            outcome: TurnOutcome::Failed {
+                message: "API Error: 500; retry failed".into()
+            }
+        })
+    );
+}
+
+#[test]
 fn unknown_events_say_nothing_and_broken_lines_are_errors() {
     assert_eq!(parse_line(r#"{"type":"something_new","x":1}"#).unwrap(), []);
     assert_eq!(parse_line("").unwrap(), []);
