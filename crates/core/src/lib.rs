@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use igris_contracts::AgentKind;
 use igris_sandbox::paths::Root;
-use igris_sandbox::srt::{self, Srt};
+use igris_sandbox::srt;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
@@ -168,12 +168,14 @@ pub fn agent_offers() -> Vec<Offer> {
 
 /// The version of the srt a launch runs: only the pinned one is ever accepted.
 fn srt_version(paths: &Paths) -> Result<String, String> {
-    match Srt::at(&paths.data.join("srt/node_modules/.bin/srt")) {
+    // The same check a launch makes: every file as npm installed it.
+    match srt::installed(&paths.srt()) {
         Ok(_) => Ok(srt::VERSION.to_owned()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            Err(format!("srt {} isn't installed", srt::VERSION))
-        }
-        Err(e) => Err(format!("srt can't run: {e}")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(format!(
+            "srt {} isn't installed; run `igris doctor` in a terminal to install it",
+            srt::VERSION
+        )),
+        Err(e) => Err(format!("srt can't run ({e}); run `igris doctor` to fix it")),
     }
 }
 
@@ -384,6 +386,54 @@ mod tests {
             claude(&m).why_not.as_deref(),
             Some("Claude Code wasn't found.")
         );
+    }
+
+    #[test]
+    fn only_the_pinned_srt_as_npm_installed_it_counts() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            data: d.path().join("data"),
+            runtime: d.path().join("run"),
+        };
+        let Err(why) = srt_version(&paths) else {
+            panic!("no srt counted");
+        };
+        assert_eq!(
+            why,
+            "srt 0.0.83 isn't installed; run `igris doctor` in a terminal to install it"
+        );
+        // Laid out like srt 0.0.83, but not npm's files.
+        let pkg = paths
+            .srt()
+            .join("node_modules/@anthropic-ai/sandbox-runtime");
+        std::fs::create_dir_all(pkg.join("dist")).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"@anthropic-ai/sandbox-runtime","version":"0.0.83"}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg.join("dist/cli.js"), "").unwrap();
+        for arch in ["x64", "arm64"] {
+            let helper = pkg.join("vendor/seccomp").join(arch);
+            std::fs::create_dir_all(&helper).unwrap();
+            std::fs::write(helper.join("apply-seccomp"), "").unwrap();
+        }
+        std::fs::create_dir_all(paths.srt().join("node_modules/.bin")).unwrap();
+        std::os::unix::fs::symlink(
+            "../@anthropic-ai/sandbox-runtime/dist/cli.js",
+            paths.srt().join("node_modules/.bin/srt"),
+        )
+        .unwrap();
+        for (name, text) in [
+            ("package.json", srt::PACKAGE_JSON),
+            ("package-lock.json", srt::PACKAGE_LOCK),
+        ] {
+            std::fs::write(paths.srt().join(name), text).unwrap();
+        }
+        let Err(why) = srt_version(&paths) else {
+            panic!("a fake srt counted");
+        };
+        assert!(why.contains("igris doctor"), "{why}");
     }
 
     #[test]
