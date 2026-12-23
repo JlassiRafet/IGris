@@ -409,6 +409,27 @@ mod launch {
     }
 
     #[test]
+    fn a_claude_that_never_answers_its_version_is_stopped() {
+        let t = tempfile::tempdir().unwrap();
+        let hung = script(t.path(), "claude", "exec /bin/sleep 600");
+        let start = std::time::Instant::now();
+        let e = claude::version(&hung).unwrap_err().to_string();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(15),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(e.contains("didn't answer"), "{e}");
+        // Output before it exits counts even when a child it left holds the pipe.
+        let quick = script(
+            t.path(),
+            "quick",
+            "echo '2.1.360 (Claude Code)'; /bin/sleep 8 &",
+        );
+        assert_eq!(claude::version(&quick).unwrap(), "2.1.360");
+    }
+
+    #[test]
     fn a_wrapper_script_found_on_its_own_is_never_taken_for_claude() {
         let t = tempfile::tempdir().unwrap();
         let home = t.path().join("nohome");
