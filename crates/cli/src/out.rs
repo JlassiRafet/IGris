@@ -5,11 +5,11 @@ use std::io::IsTerminal;
 
 use igris_contracts::Problem;
 
-fn colour(stream_is_tty: bool) -> bool {
+pub fn colour(stream_is_tty: bool) -> bool {
     stream_is_tty && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 
-fn paint(text: &str, code: &str, on: bool) -> String {
+pub fn paint(text: &str, code: &str, on: bool) -> String {
     if on {
         format!("\x1b[{code}m{text}\x1b[0m")
     } else {

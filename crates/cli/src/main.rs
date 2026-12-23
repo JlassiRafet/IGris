@@ -1,5 +1,6 @@
 mod approve;
 mod client;
+mod doctor;
 mod out;
 
 use std::io::IsTerminal;
@@ -23,6 +24,8 @@ struct Cli {
 enum Command {
     /// Print the version
     Version,
+    /// Check what IGris needs to run agents; offers to install the pinned srt
+    Doctor,
     /// Run the background core
     #[command(hide = true)]
     Core,
@@ -44,6 +47,7 @@ fn main() -> ExitCode {
             println!("igris {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some(Command::Doctor) => doctor::main(),
         Some(Command::Core) => match igris_core::main_entry() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

@@ -773,6 +773,7 @@ dependencies = [
  "igris-contracts",
  "nix 0.32.0",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "zeroize",

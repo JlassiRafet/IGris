@@ -11,6 +11,7 @@ publish = false
 igris-contracts = { path = "../contracts" }
 nix = { version = "0.32.0", features = ["dir", "fs", "process", "signal"] }
 serde_json = "1.0.157"
+sha2 = "0.10.9"
 tokio = { version = "1.54.2", default-features = false, features = ["io-util", "macros", "process", "time"] }
 
 [dev-dependencies]

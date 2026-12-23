@@ -113,12 +113,13 @@ pub(crate) fn prepare(
     wt: &Worktree,
     model: Option<&str>,
 ) -> Result<Launch, String> {
-    let srt_bin = cfg.paths.data.join("srt/node_modules/.bin/srt");
-    let srt = Srt::at(&srt_bin).map_err(|e| {
+    // The pinned srt with every file as npm installed it, never another copy.
+    let srt_dir = cfg.paths.srt();
+    let srt = srt::installed(&srt_dir).map_err(|e| {
         format!(
-            "the sandbox (srt {}) isn't ready at {}: {e}. Run `igris doctor` to install it.",
+            "the sandbox (srt {}) isn't ready in {}: {e}. Run `igris doctor` to install it.",
             srt::VERSION,
-            srt_bin.display()
+            srt_dir.display()
         )
     })?;
     let program = claude::locate(host.claude.as_deref(), &host.home, host.path.as_deref())
@@ -363,7 +364,7 @@ mod tests {
     //! speaks its `stream-json` and asks through the mailbox the way `igris mcp-approve` does.
 
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::PermissionsExt;
 
     use igris_contracts::BaseChoice;
 
@@ -410,11 +411,11 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
         wt: Worktree,
     }
 
-    /// A repo, its task worktree, IGris's data folder with the repo's pinned srt linked in,
+    /// A repo, its task worktree, IGris's data folder with a copy of the repo's pinned srt,
     /// a login folder and the stand-in. `None` where srt can't run.
     fn setup(task: &str) -> Option<Setup> {
-        let srt = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sandbox/srt/node_modules");
-        if !srt.join(".bin/srt").exists() {
+        let srt = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sandbox/srt");
+        if !srt.join("node_modules/.bin/srt").exists() {
             assert!(
                 std::env::var_os("CI").is_none(),
                 "CI must install the pinned srt"
@@ -452,8 +453,14 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
             runtime: root.join("run"),
         };
         paths.ensure().unwrap();
-        fs::create_dir_all(paths.data.join("srt")).unwrap();
-        symlink(&srt, paths.data.join("srt/node_modules")).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&srt)
+            .arg(paths.srt())
+            .status()
+            .unwrap()
+            .success();
+        assert!(copied);
         let login = root.join("login");
         fs::create_dir_all(&login).unwrap();
         fs::write(login.join(".credentials.json"), "{}").unwrap();
@@ -703,7 +710,20 @@ echo done"#;
     #[test]
     fn without_srt_the_launch_is_refused_with_a_way_out() {
         let Some(s) = setup("t2-claude") else { return };
-        fs::remove_file(s.cfg.paths.data.join("srt/node_modules")).unwrap();
+        // A file of srt changed after npm installed it: not the pinned srt.
+        let cli = s
+            .cfg
+            .paths
+            .srt()
+            .join("node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js");
+        let text = fs::read_to_string(&cli).unwrap();
+        fs::write(&cli, format!("{text}\n// changed\n")).unwrap();
+        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None) else {
+            panic!("launched a changed srt");
+        };
+        assert!(why.contains("igris doctor"), "{why}");
+
+        fs::remove_dir_all(s.cfg.paths.srt()).unwrap();
         let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None) else {
             panic!("launched without srt");
         };

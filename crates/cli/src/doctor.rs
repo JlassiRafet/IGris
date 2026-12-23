@@ -1,0 +1,828 @@
+//! `igris doctor`: what IGris needs to run agents, one line per check, each ✗ with its fix.
+//! The checks only read. The one change the doctor makes is installing the pinned srt into
+//! IGris's data folder, and only after a yes typed in a terminal.
+
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder};
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use igris_contracts::Problem;
+use igris_core::Paths;
+use igris_core::paths::SOCKET_PATH_MAX;
+use igris_core::text::clean;
+use igris_sandbox::host::{self, Userns};
+use igris_sandbox::paths::Root;
+use igris_sandbox::srt::{self, Os};
+use nix::sys::stat::{Mode, umask};
+
+use crate::out::{colour, paint, problem, problem_of};
+
+/// `println!` that doesn't panic when whoever reads the output has gone (`igris doctor | head`).
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(io::stdout(), $($arg)*);
+    }};
+}
+
+/// Landing uses `git merge-tree --write-tree`, new in git 2.38.
+const GIT_MIN: (u32, u32, u32) = (2, 38, 0);
+const SRT: &str = "srt";
+
+enum Outcome {
+    /// What was found.
+    Pass(String),
+    Fail(Problem),
+    /// Why this can't be checked here.
+    NotChecked(String),
+}
+
+struct Check {
+    name: &'static str,
+    outcome: Outcome,
+}
+
+impl Check {
+    fn failed(&self) -> bool {
+        matches!(self.outcome, Outcome::Fail(_))
+    }
+}
+
+/// What the checks look at, read once from the environment.
+struct Host {
+    os: Os,
+    /// `PATH` and `HOME`: srt runs with these, so programs are found and run with them too.
+    path: Option<OsString>,
+    home: Option<OsString>,
+    paths: Paths,
+    /// Claude's own default config folder: `$CLAUDE_CONFIG_DIR` if set, else `~/.claude`.
+    claude: Option<PathBuf>,
+    proc_sys: PathBuf,
+    /// Standard input and output are a terminal, so the doctor may ask.
+    interactive: bool,
+}
+
+impl Host {
+    fn from_env() -> io::Result<Host> {
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+        let claude = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| Path::new(h).join(".claude")));
+        Ok(Host {
+            os: Os::current(),
+            path: std::env::var_os("PATH"),
+            home,
+            paths: Paths::from_env()?,
+            claude,
+            proc_sys: PathBuf::from("/proc/sys"),
+            interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),
+        })
+    }
+}
+
+/// Every check, in the order printed. A new check is one more entry here.
+fn checks(h: &Host) -> Vec<Check> {
+    let mut out = vec![
+        srt_check(h, false),
+        versioned(
+            h,
+            "Node.js",
+            "node",
+            srt::NODE_MIN,
+            &format!(
+                "srt {} runs on Node.js {} or newer: the `node` first on your PATH.",
+                srt::VERSION,
+                dotted(srt::NODE_MIN)
+            ),
+        ),
+    ];
+    if h.os == Os::Linux {
+        out.extend([
+            tool(
+                h,
+                "bwrap",
+                "bubblewrap",
+                "srt builds each task's sandbox with it.",
+            ),
+            tool(
+                h,
+                "socat",
+                "socat",
+                "srt relays the sandbox's network to its proxy through it.",
+            ),
+            tool(
+                h,
+                "rg",
+                "ripgrep",
+                "srt finds the paths the sandbox must hide with it.",
+            ),
+            userns(h),
+        ]);
+    }
+    out.extend([
+        versioned(
+            h,
+            "git",
+            "git",
+            GIT_MIN,
+            "IGris lands work with `git merge-tree --write-tree`, new in git 2.38.",
+        ),
+        runtime(h),
+        sign_in(h),
+    ]);
+    out
+}
+
+pub fn main() -> ExitCode {
+    let host = match Host::from_env() {
+        Ok(h) => h,
+        Err(e) => {
+            problem(&problem_of(
+                "IGris can't find its folders.",
+                e.to_string(),
+                "Set HOME, then run `igris doctor` again.",
+            ));
+            return ExitCode::FAILURE;
+        }
+    };
+    let on = colour(io::stdout().is_terminal());
+    let mut list = checks(&host);
+    for c in &list {
+        print(c, on);
+    }
+    if let Some(c) = list.iter_mut().find(|c| c.name == SRT && c.failed()) {
+        let question = format!(
+            "Install srt {} into {}? [y/N] ",
+            srt::VERSION,
+            host.paths.srt().display()
+        );
+        if host.interactive && yes(&question) {
+            *c = match install(&host.paths) {
+                Ok(()) => srt_check(&host, true),
+                Err(p) => Check {
+                    name: SRT,
+                    outcome: Outcome::Fail(p),
+                },
+            };
+            print(c, on);
+        }
+    }
+    let failed = list.iter().filter(|c| c.failed()).count();
+    if failed == 0 {
+        say!("No check failed.");
+        ExitCode::SUCCESS
+    } else {
+        say!(
+            "{failed} of {} checks failed; fix each ✗ above, then run `igris doctor` again.",
+            list.len()
+        );
+        ExitCode::FAILURE
+    }
+}
+
+fn print(c: &Check, on: bool) {
+    match &c.outcome {
+        Outcome::Pass(found) => say!("{} {}: {found}", paint("✓", "32", on), c.name),
+        Outcome::Fail(p) => {
+            say!("{} {}", paint("✗", "31", on), p.what);
+            say!("  Why: {}", p.why);
+            say!("  Fix: {}", p.fix);
+        }
+        Outcome::NotChecked(why) => {
+            say!("{} {}: not checked {why}", paint("-", "33", on), c.name);
+        }
+    }
+}
+
+fn yes(question: &str) -> bool {
+    let mut out = io::stdout();
+    let _ = write!(out, "{question}");
+    let _ = out.flush();
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer).is_ok()
+        && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// The pinned srt in `<data>/srt`, every file as npm installs it. `installed`: npm has just
+/// run, so a ✗ now isn't fixed by asking again.
+fn srt_check(h: &Host, installed: bool) -> Check {
+    let dir = h.paths.srt();
+    let outcome = match srt::installed(&dir) {
+        Ok(_) => Outcome::Pass(format!("{} in {}", srt::VERSION, dir.display())),
+        Err(e) => {
+            let fix = if installed {
+                format!(
+                    "Remove {} and run `igris doctor` again to install srt afresh.",
+                    dir.display()
+                )
+            } else if h.interactive {
+                "Answer y below to install it with npm.".to_owned()
+            } else {
+                format!(
+                    "Run `igris doctor` in a terminal and answer y: it installs srt {} into {} \
+                     with `npm ci` from the lockfile built into igris.",
+                    srt::VERSION,
+                    dir.display()
+                )
+            };
+            Outcome::Fail(if e.kind() == io::ErrorKind::NotFound {
+                problem_of(
+                    if installed {
+                        format!("srt {} still isn't installed after npm ci.", srt::VERSION)
+                    } else {
+                        format!("srt {} isn't installed.", srt::VERSION)
+                    },
+                    format!(
+                        "IGris runs every agent inside srt, from {}, and launches none without it.",
+                        dir.display()
+                    ),
+                    fix,
+                )
+            } else {
+                problem_of(
+                    format!(
+                        "The srt in {} isn't the pinned {}.",
+                        dir.display(),
+                        srt::VERSION
+                    ),
+                    e.to_string(),
+                    fix,
+                )
+            })
+        }
+    };
+    Check { name: SRT, outcome }
+}
+
+/// Writes the pinned `package.json` and lockfile built into igris to `<data>/srt`, beneath
+/// IGris's data folder and never through a link out of it, then runs `npm ci` there.
+fn install(paths: &Paths) -> Result<(), Problem> {
+    // The folders IGris makes and the files npm makes follow the umask; srt's must be
+    // writable by their owner only, or the check after the install refuses them.
+    let was = umask(Mode::from_bits_truncate(0o077));
+    let done = install_owner_only(paths);
+    umask(was);
+    done
+}
+
+fn install_owner_only(paths: &Paths) -> Result<(), Problem> {
+    let dir = paths.srt();
+    let npm_failed = |why: String| {
+        problem_of(
+            "srt couldn't be installed.",
+            why,
+            "Check that npm (it comes with Node.js) is on your PATH and that you're online, \
+             then run `igris doctor` again.",
+        )
+    };
+    let write = || -> io::Result<()> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&paths.data)?;
+        let data = Root::open(&paths.data)?;
+        data.create_dir_all(Path::new(SRT))?;
+        let dir = data.open_dir(Path::new(SRT))?;
+        for (name, text) in [
+            ("package.json", srt::PACKAGE_JSON),
+            ("package-lock.json", srt::PACKAGE_LOCK),
+        ] {
+            dir.write(Path::new(name))?.write_all(text.as_bytes())?;
+        }
+        Ok(())
+    };
+    write().map_err(|e| {
+        problem_of(
+            "srt couldn't be installed.",
+            format!(
+                "{} isn't a folder IGris can write into: {e}.",
+                dir.display()
+            ),
+            format!(
+                "IGris installs srt only into a real folder of its own, never through a link. \
+                 Move whatever is at {} out of the way, or fix its permissions, then run \
+                 `igris doctor` again.",
+                dir.display()
+            ),
+        )
+    })?;
+    let status = Command::new("npm")
+        // What srt's tree depends on is given here, so a user's npm config can't change it.
+        .args([
+            "ci",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+            "--install-strategy=hoisted",
+            "--bin-links",
+            "--no-dry-run",
+        ])
+        .current_dir(&dir)
+        .status()
+        .map_err(|e| npm_failed(format!("npm couldn't start: {e}.")))?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(n) => Err(npm_failed(format!("npm exited with code {n}."))),
+        None => Err(npm_failed("npm was stopped by a signal.".to_owned())),
+    }
+}
+
+/// A program on `PATH` at `min` or newer; `why` says what IGris needs it for.
+fn versioned(
+    h: &Host,
+    name: &'static str,
+    program: &str,
+    min: (u32, u32, u32),
+    why: &str,
+) -> Check {
+    let fix = format!(
+        "Install {name} {} or newer with your package manager and put it first on your PATH, \
+         then run `igris doctor` again.",
+        dotted(min)
+    );
+    let outcome = match find(h, program) {
+        None => Outcome::Fail(problem_of(format!("{name} isn't installed."), why, fix)),
+        Some(p) => match version_of(h, &p) {
+            Err(why) => Outcome::Fail(problem_of(
+                format!("{name} at {} didn't report its version.", p.display()),
+                why,
+                fix,
+            )),
+            // A prerelease (`22.12.0-rc.1`) comes before its release.
+            Ok((v, word)) if v < min || (v == min && word.contains('-')) => {
+                Outcome::Fail(problem_of(
+                    format!("{name} {} is older than {}.", clean(&word), dotted(min)),
+                    why,
+                    fix,
+                ))
+            }
+            Ok((v, _)) => Outcome::Pass(format!("{} ({})", dotted(v), p.display())),
+        },
+    };
+    Check { name, outcome }
+}
+
+/// A program srt needs on `PATH` (Linux), from the distribution package `package`.
+fn tool(h: &Host, name: &'static str, package: &str, why: &str) -> Check {
+    let outcome = match find(h, name) {
+        Some(p) => Outcome::Pass(p.display().to_string()),
+        None => Outcome::Fail(problem_of(
+            format!("{name} isn't installed."),
+            why,
+            format!(
+                "Install the `{package}` package with your package manager, then run \
+                 `igris doctor` again."
+            ),
+        )),
+    };
+    Check { name, outcome }
+}
+
+fn userns(h: &Host) -> Check {
+    let outcome = match host::userns(&h.proc_sys) {
+        Userns::Allowed => match find(h, "bwrap") {
+            None => Outcome::Pass("allowed by the settings (no bwrap to try them)".to_owned()),
+            Some(bwrap) => match bwrap_makes_one(h, &bwrap) {
+                Ok(()) => Outcome::Pass("allowed".to_owned()),
+                Err(said) => Outcome::Fail(problem_of(
+                    "This system can't make the user namespaces the sandbox needs, so IGris \
+                     won't launch agents here.",
+                    format!(
+                        "The settings in {} allow them, but `bwrap --unshare-user` failed: \
+                         {said}",
+                        h.proc_sys.display()
+                    ),
+                    "IGris changes nothing on your system. If IGris runs inside a container or \
+                     another sandbox, run it on the host or in a virtual machine; otherwise ask \
+                     whoever manages this machine about its user namespace limits.",
+                )),
+            },
+        },
+        Userns::Off(setting) => Outcome::Fail(problem_of(
+            "This system doesn't allow unprivileged user namespaces, so IGris won't launch \
+             agents here.",
+            format!(
+                "{} is 0 or missing. The sandbox (bubblewrap) needs user namespaces, and IGris \
+                 never runs an agent outside it.",
+                h.proc_sys.join(setting).display()
+            ),
+            "IGris changes nothing on your system. Allowing user namespaces is your or your \
+             administrator's choice; otherwise run IGris on a machine that allows them.",
+        )),
+        Userns::AppArmorLimit => Outcome::Fail(problem_of(
+            "Ubuntu's AppArmor limit on user namespaces is on, so IGris won't launch agents \
+             here.",
+            format!(
+                "{} is 1. Under this limit the sandbox can't set up the inner namespace it \
+                 needs, and IGris never runs an agent outside the sandbox.",
+                h.proc_sys
+                    .join("kernel/apparmor_restrict_unprivileged_userns")
+                    .display()
+            ),
+            "IGris changes nothing on your system. To run agents, use a machine or virtual \
+             machine without this limit; turning Ubuntu's protection off is your own decision.",
+        )),
+    };
+    Check {
+        name: "user namespaces",
+        outcome,
+    }
+}
+
+/// `bwrap --unshare-user --ro-bind / / <igris> version`: the settings can allow user
+/// namespaces while a limit higher up (a container's) leaves none to make. Runs igris itself
+/// inside, so nothing else need be on `PATH`. Changes nothing.
+fn bwrap_makes_one(h: &Host, bwrap: &Path) -> Result<(), String> {
+    let igris = std::env::current_exe().map_err(|e| format!("igris can't find itself ({e})"))?;
+    let mut cmd = Command::new(bwrap);
+    cmd.args(["--unshare-user", "--ro-bind", "/", "/", "--"])
+        .arg(igris)
+        .arg("version")
+        .env_clear();
+    if let Some(path) = &h.path {
+        cmd.env("PATH", path);
+    }
+    let said = match run_briefly(cmd) {
+        Ran::Said(_) => return Ok(()),
+        Ran::Failed(said) => said,
+        Ran::Hung => return Err(format!("it didn't finish within {} s", WAIT.as_secs())),
+    };
+    let last = said
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("no message");
+    Err(clean(&last.chars().take(300).collect::<String>()))
+}
+
+/// Read-only: what [`Paths::ensure`] would refuse when the core starts.
+fn runtime(h: &Host) -> Check {
+    let dir = &h.paths.runtime;
+    let socket = h.paths.socket();
+    let len = socket.as_os_str().len();
+    let outcome = if len > SOCKET_PATH_MAX {
+        Outcome::Fail(problem_of(
+            format!(
+                "The runtime folder {} is too deep for IGris's socket.",
+                dir.display()
+            ),
+            format!(
+                "The socket path {} is {len} bytes; the limit is {SOCKET_PATH_MAX}.",
+                socket.display()
+            ),
+            "Set XDG_RUNTIME_DIR to a shorter folder of your own, then run `igris doctor` again.",
+        ))
+    } else {
+        match fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match makeable(dir) {
+                Ok(()) => {
+                    Outcome::Pass(format!("{} (IGris makes it when it starts)", dir.display()))
+                }
+                Err(why) => Outcome::Fail(problem_of(
+                    format!("IGris can't make its runtime folder {}.", dir.display()),
+                    why,
+                    "Set XDG_RUNTIME_DIR to a folder of your own, then run `igris doctor` again.",
+                )),
+            },
+            Ok(m) if m.is_dir() && m.uid() == nix::unistd::getuid().as_raw() => {
+                Outcome::Pass(dir.display().to_string())
+            }
+            Ok(_) => Outcome::Fail(problem_of(
+                format!(
+                    "The runtime folder {} isn't a folder owned by you.",
+                    dir.display()
+                ),
+                "IGris keeps its socket there, so it refuses a link, a file or someone else's \
+                 folder.",
+                "Remove it if it's yours to remove, or set XDG_RUNTIME_DIR to a folder of your \
+                 own, then run `igris doctor` again.",
+            )),
+            Err(e) => Outcome::Fail(problem_of(
+                format!("The runtime folder {} can't be checked.", dir.display()),
+                e.to_string(),
+                "Check the permissions of the folders above it, or set XDG_RUNTIME_DIR to a \
+                 folder of your own.",
+            )),
+        }
+    };
+    Check {
+        name: "runtime folder",
+        outcome,
+    }
+}
+
+/// A missing `dir` that IGris can make: the nearest folder above it that exists is one you
+/// can write to.
+fn makeable(dir: &Path) -> Result<(), String> {
+    use nix::unistd::{AccessFlags, access};
+    let above = dir
+        .ancestors()
+        .skip(1)
+        .find(|a| fs::symlink_metadata(a).is_ok())
+        .ok_or_else(|| format!("No folder above {} exists.", dir.display()))?;
+    if !above.is_dir() {
+        return Err(format!("{} isn't a folder.", above.display()));
+    }
+    access(above, AccessFlags::W_OK | AccessFlags::X_OK)
+        .map_err(|e| format!("{} isn't a folder you can write to ({e}).", above.display()))
+}
+
+/// Only whether Claude's login file exists; IGris never opens it.
+fn sign_in(h: &Host) -> Check {
+    let outcome = match &h.claude {
+        None => Outcome::Fail(problem_of(
+            "Claude's config folder can't be found.",
+            "Neither CLAUDE_CONFIG_DIR nor HOME is set.",
+            "Set HOME, or CLAUDE_CONFIG_DIR to the folder Claude uses, then run `igris doctor` \
+             again.",
+        )),
+        Some(dir) if h.os == Os::Macos => Outcome::NotChecked(format!(
+            "on macOS, where Claude may keep it in the Keychain; Claude's folder is {}",
+            dir.display()
+        )),
+        // Its kind, from the folder's entry: the file itself is never opened.
+        Some(dir) if fs::metadata(dir.join(".credentials.json")).is_ok_and(|m| m.is_file()) => {
+            Outcome::Pass(format!("found in {}", dir.display()))
+        }
+        Some(dir) => Outcome::Fail(problem_of(
+            format!("No Claude sign-in in {}.", dir.display()),
+            "Claude keeps its login there as .credentials.json; IGris only looks for the file \
+             and never reads it.",
+            "Run `claude` and sign in through its own /login, then run `igris doctor` again. If \
+             your Claude uses another folder, run IGris with CLAUDE_CONFIG_DIR set to it.",
+        )),
+    };
+    Check {
+        name: "Claude sign-in",
+        outcome,
+    }
+}
+
+/// The first executable `name` in `PATH`'s absolute folders (a relative one would depend on
+/// where igris was started).
+fn find(h: &Host, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(h.path.as_ref()?)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(name))
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}
+
+/// How long a program the doctor runs may take; one that hangs is a ✗, not a hung doctor.
+const WAIT: Duration = Duration::from_secs(5);
+
+/// What a program the doctor ran did.
+enum Ran {
+    /// It exited 0 within [`WAIT`], printing this.
+    Said(String),
+    /// It exited otherwise, or couldn't start; what it printed to stderr, or why.
+    Failed(String),
+    /// It was still running after [`WAIT`] and was stopped.
+    Hung,
+}
+
+/// Runs `cmd` (stdin closed) for at most [`WAIT`]. Its output is read on threads, so a child
+/// that keeps the pipes open can't hold the doctor either.
+fn run_briefly(mut cmd: Command) -> Ran {
+    let mut child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return Ran::Failed(format!("it couldn't start ({e})")),
+    };
+    /// Each chunk as it arrives, so what came before the program exited is kept even when a
+    /// child it left behind holds the pipe open.
+    fn read(pipe: Option<impl io::Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        if let Some(mut pipe) = pipe {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = pipe.read(&mut buf) {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        rx
+    }
+    let out = read(child.stdout.take());
+    let err = read(child.stderr.take());
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ran::Hung;
+            }
+        }
+    };
+    // What it printed before it exited: what arrives within a moment, at most 64 KiB (the
+    // pipe ends at once unless a child it left behind still holds it, or keeps writing).
+    let text = |rx: mpsc::Receiver<Vec<u8>>| {
+        let until = Instant::now() + Duration::from_millis(300);
+        let mut all = Vec::new();
+        while all.len() < 64 * 1024 {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(chunk) => all.extend(chunk),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    };
+    if status.success() {
+        Ran::Said(text(out))
+    } else {
+        Ran::Failed(text(err))
+    }
+}
+
+/// `program --version`, run with only `PATH` and `HOME`: the version and the word it was read
+/// from, or why there's none.
+fn version_of(h: &Host, program: &Path) -> Result<((u32, u32, u32), String), String> {
+    let mut cmd = Command::new(program);
+    cmd.arg("--version").env_clear();
+    for (k, v) in [("PATH", &h.path), ("HOME", &h.home)] {
+        if let Some(v) = v {
+            cmd.env(k, v);
+        }
+    }
+    let no_version = || {
+        format!(
+            "`{} --version` printed no version number.",
+            program.display()
+        )
+    };
+    match run_briefly(cmd) {
+        Ran::Said(text) => match (parse_version(&text), version_word(&text)) {
+            (Some(v), Some(word)) => Ok((v, word.to_owned())),
+            _ => Err(no_version()),
+        },
+        Ran::Failed(_) => Err(no_version()),
+        Ran::Hung => Err(format!(
+            "It didn't answer `--version` within {} s, so it was stopped.",
+            WAIT.as_secs()
+        )),
+    }
+}
+
+/// The first word that starts with a digit and has a dot, `v` prefix dropped.
+fn version_word(text: &str) -> Option<&str> {
+    text.split_whitespace()
+        .map(|w| w.strip_prefix('v').unwrap_or(w))
+        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.'))
+}
+
+/// The first `x.y[.z]` word, `v` prefix allowed: `v22.12.0`, `git version 2.39.3 (Apple Git-145)`.
+fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let word = version_word(text)?;
+    let mut parts = word.split('.').map(|p| {
+        let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()
+    });
+    Some((
+        parts.next()??,
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+    ))
+}
+
+fn dotted((major, minor, patch): (u32, u32, u32)) -> String {
+    format!("{major}.{minor}.{patch}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(proc_sys: &Path) -> Host {
+        Host {
+            os: Os::Linux,
+            path: None,
+            home: None,
+            paths: Paths {
+                data: PathBuf::from("/nonexistent/data"),
+                runtime: PathBuf::from("/nonexistent/run"),
+            },
+            claude: None,
+            proc_sys: proc_sys.to_owned(),
+            interactive: false,
+        }
+    }
+
+    #[test]
+    fn versions_are_read_from_what_programs_print() {
+        assert_eq!(parse_version("v22.12.0\n"), Some((22, 12, 0)));
+        assert_eq!(
+            parse_version("git version 2.39.3 (Apple Git-145)"),
+            Some((2, 39, 3))
+        );
+        assert_eq!(
+            parse_version("git version 2.45.0.windows.1"),
+            Some((2, 45, 0))
+        );
+        assert_eq!(parse_version("v23.0.0-nightly2024"), Some((23, 0, 0)));
+        assert_eq!(parse_version("git version 2.38"), Some((2, 38, 0)));
+        assert_eq!(parse_version("no version here"), None);
+        assert_eq!(parse_version(""), None);
+    }
+
+    #[test]
+    fn the_apparmor_limit_is_explained_and_nothing_on_the_host_changes() {
+        let d = tempfile::tempdir().unwrap();
+        for (rel, v) in [
+            ("user/max_user_namespaces", "63413"),
+            ("kernel/apparmor_restrict_unprivileged_userns", "1"),
+        ] {
+            let p = d.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, v).unwrap();
+        }
+        let Outcome::Fail(p) = userns(&host(d.path())).outcome else {
+            panic!("the AppArmor limit passed");
+        };
+        assert!(p.what.contains("AppArmor"), "{p:?}");
+        assert!(p.what.contains("won't launch agents"), "{p:?}");
+        assert!(
+            p.fix.starts_with("IGris changes nothing on your system."),
+            "{p:?}"
+        );
+        // Relaxing the host's hardening is never offered as IGris's fix.
+        assert!(!p.fix.contains("sysctl"), "{p:?}");
+        assert_eq!(
+            fs::read_to_string(
+                d.path()
+                    .join("kernel/apparmor_restrict_unprivileged_userns")
+            )
+            .unwrap(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn user_namespaces_turned_off_are_a_cross_naming_the_setting() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("user")).unwrap();
+        fs::write(d.path().join("user/max_user_namespaces"), "0").unwrap();
+        let Outcome::Fail(p) = userns(&host(d.path())).outcome else {
+            panic!("namespaces turned off passed");
+        };
+        assert!(p.why.contains("user/max_user_namespaces"), "{p:?}");
+    }
+
+    #[test]
+    fn namespaces_the_settings_allow_but_bwrap_cant_make_are_a_cross() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("sys/user")).unwrap();
+        fs::write(d.path().join("sys/user/max_user_namespaces"), "100").unwrap();
+        fs::create_dir(d.path().join("bin")).unwrap();
+        let bwrap = d.path().join("bin/bwrap");
+        let mut h = host(&d.path().join("sys"));
+        h.path = Some(d.path().join("bin").into_os_string());
+
+        fs::write(
+            &bwrap,
+            "#!/bin/sh\necho 'bwrap: Creating new namespace failed: No space left on device' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        let Outcome::Fail(p) = userns(&h).outcome else {
+            panic!("namespaces bwrap can't make passed");
+        };
+        assert!(p.why.contains("No space left on device"), "{p:?}");
+        assert!(
+            p.fix.starts_with("IGris changes nothing on your system."),
+            "{p:?}"
+        );
+
+        fs::write(&bwrap, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(matches!(userns(&h).outcome, Outcome::Pass(_)));
+    }
+
+    #[test]
+    fn a_failed_check_is_counted_but_one_not_checked_is_not() {
+        let pass = Check {
+            name: "a",
+            outcome: Outcome::Pass(String::new()),
+        };
+        let skipped = Check {
+            name: "b",
+            outcome: Outcome::NotChecked(String::new()),
+        };
+        let fail = Check {
+            name: "c",
+            outcome: Outcome::Fail(problem_of("", "", "")),
+        };
+        assert!(!pass.failed() && !skipped.failed() && fail.failed());
+    }
+}
