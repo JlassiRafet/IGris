@@ -18,11 +18,14 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use igris_contracts::AgentKind;
 use igris_sandbox::paths::Root;
+use igris_sandbox::srt::{self, Srt};
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
 
+pub use igris_sandbox::srt::Os;
 pub use paths::Paths;
 
 /// At most this many tasks per agent type run at once; more wait as `Queued`.
@@ -38,6 +41,115 @@ pub fn runs_where(agent: &igris_contracts::AgentKind) -> &'static str {
     match agent {
         igris_contracts::AgentKind::Claude => "sandboxed (srt)",
         _ => "host, no isolation",
+    }
+}
+
+/// A combination IGris's own runs tested Claude Code on, end to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tested {
+    pub os: Os,
+    pub backend: &'static str,
+    pub srt: &'static str,
+    pub claude: &'static str,
+}
+
+/// The one combination tested with Claude Code. macOS runs IGris's sandbox tests in CI only,
+/// never Claude Code, so it isn't here.
+pub const TESTED: Tested = Tested {
+    os: Os::Linux,
+    backend: "bubblewrap",
+    srt: srt::VERSION,
+    claude: igris_agents::claude::TESTED_VERSION,
+};
+
+/// What this machine has, as a launch would find it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Machine {
+    pub os: Os,
+    /// The srt version IGris would run, or why it can't run one.
+    pub srt: Result<String, String>,
+    /// The Claude Code version IGris would run, or why it can't run one.
+    pub claude: Result<String, String>,
+}
+
+/// An agent the picker shows; it can be picked only when `why_not` is `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub agent: AgentKind,
+    /// The agent's name in the picker.
+    pub label: String,
+    /// Why this machine doesn't match a tested combination, in plain words.
+    pub why_not: Option<String>,
+}
+
+/// Claude Code, offered only where the machine matches [`TESTED`]; then the fake agent,
+/// always offered.
+pub fn offers(m: &Machine) -> Vec<Offer> {
+    let why_not = mismatch(m);
+    let label = match why_not {
+        None => format!("Claude Code {}", TESTED.claude),
+        Some(_) => "Claude Code".into(),
+    };
+    vec![
+        Offer {
+            agent: AgentKind::Claude,
+            label,
+            why_not,
+        },
+        Offer {
+            agent: AgentKind::Fake,
+            label: "Fake agent (replays a demo recording)".into(),
+            why_not: None,
+        },
+    ]
+}
+
+/// The first way `m` differs from [`TESTED`], as a sentence.
+fn mismatch(m: &Machine) -> Option<String> {
+    let t = TESTED;
+    let why = match (&m.srt, &m.claude) {
+        _ if m.os != t.os => {
+            let os = match t.os {
+                Os::Linux => "Linux",
+                Os::Macos => "macOS",
+            };
+            format!("Claude Code is tested only on {os} with {}", t.backend)
+        }
+        (Err(why), _) => why.clone(),
+        (Ok(v), _) if v != t.srt => format!("srt {v} isn't the tested {}", t.srt),
+        (_, Err(why)) => why.clone(),
+        (_, Ok(v)) if v != t.claude => format!("Claude Code {v} isn't the tested {}", t.claude),
+        _ => return None,
+    };
+    Some(format!("{why}."))
+}
+
+/// [`offers`] for this machine: the srt the core runs (`<data>/srt`), and Claude Code found
+/// the way a launch finds it. Runs `claude --version`, so keep it off a screen's loop.
+pub fn agent_offers() -> Vec<Offer> {
+    let srt = Paths::from_env()
+        .map_err(|e| format!("IGris's data folder: {e}"))
+        .and_then(|p| srt_version(&p));
+    let claude = claude::Host::from_env().and_then(|h| {
+        let bin = igris_agents::claude::locate(h.claude.as_deref(), &h.home, h.path.as_deref())
+            .map_err(|_| "Claude Code wasn't found; install it, or set IGRIS_CLAUDE".to_owned())?;
+        igris_agents::claude::version(&bin).map_err(|e| format!("Claude Code's version: {e}"))
+    });
+    offers(&Machine {
+        os: Os::current(),
+        srt,
+        claude,
+    })
+}
+
+/// The version of the srt a launch runs: only the pinned one is ever accepted.
+fn srt_version(paths: &Paths) -> Result<String, String> {
+    match Srt::at(&paths.data.join("srt/node_modules/.bin/srt")) {
+        Ok(_) => Ok(srt::VERSION.to_owned()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(format!("srt {} isn't installed", srt::VERSION))
+        }
+        Err(e) => Err(format!("srt can't run: {e}")),
     }
 }
 
@@ -139,4 +251,105 @@ fn write_default_recording(paths: &Paths) -> io::Result<PathBuf> {
     let rel = std::path::Path::new("fake/default.jsonl");
     io::Write::write_all(&mut root.write(rel)?, DEFAULT_FAKE_RECORDING.as_bytes())?;
     Ok(paths.data.join(rel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tested() -> Machine {
+        Machine {
+            os: Os::Linux,
+            srt: Ok(TESTED.srt.into()),
+            claude: Ok(TESTED.claude.into()),
+        }
+    }
+
+    /// Claude's offer, and that the fake is offered after it whatever the machine.
+    fn claude(m: &Machine) -> Offer {
+        let list = offers(m);
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list[1].agent, AgentKind::Fake);
+        assert_eq!(list[1].why_not, None, "the fake is always offered");
+        assert_eq!(list[0].agent, AgentKind::Claude);
+        list[0].clone()
+    }
+
+    #[test]
+    fn the_record_is_linux_with_the_pinned_srt_and_the_tested_claude() {
+        assert_eq!(
+            TESTED,
+            Tested {
+                os: Os::Linux,
+                backend: "bubblewrap",
+                srt: "0.0.83",
+                claude: "2.1.355",
+            }
+        );
+    }
+
+    #[test]
+    fn claude_is_offered_on_the_tested_combination() {
+        let c = claude(&tested());
+        assert_eq!(c.why_not, None);
+        assert_eq!(c.label, "Claude Code 2.1.355");
+    }
+
+    #[test]
+    fn another_claude_version_is_not_offered() {
+        let m = Machine {
+            claude: Ok("2.1.400".into()),
+            ..tested()
+        };
+        let c = claude(&m);
+        assert_eq!(c.label, "Claude Code");
+        assert_eq!(
+            c.why_not.as_deref(),
+            Some("Claude Code 2.1.400 isn't the tested 2.1.355.")
+        );
+    }
+
+    #[test]
+    fn another_srt_version_is_not_offered() {
+        let m = Machine {
+            srt: Ok("0.0.84".into()),
+            ..tested()
+        };
+        assert_eq!(
+            claude(&m).why_not.as_deref(),
+            Some("srt 0.0.84 isn't the tested 0.0.83.")
+        );
+    }
+
+    #[test]
+    fn a_missing_srt_or_claude_says_why() {
+        let m = Machine {
+            srt: Err("srt 0.0.83 isn't installed".into()),
+            ..tested()
+        };
+        assert_eq!(
+            claude(&m).why_not.as_deref(),
+            Some("srt 0.0.83 isn't installed.")
+        );
+        let m = Machine {
+            claude: Err("Claude Code wasn't found".into()),
+            ..tested()
+        };
+        assert_eq!(
+            claude(&m).why_not.as_deref(),
+            Some("Claude Code wasn't found.")
+        );
+    }
+
+    #[test]
+    fn macos_is_not_offered_claude() {
+        let m = Machine {
+            os: Os::Macos,
+            ..tested()
+        };
+        assert_eq!(
+            claude(&m).why_not.as_deref(),
+            Some("Claude Code is tested only on Linux with bubblewrap.")
+        );
+    }
 }

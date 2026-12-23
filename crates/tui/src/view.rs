@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table};
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{Focus, Hint, Model, QuitButton, Task, agent};
+use crate::app::{Focus, Hint, Model, QuitButton, Task};
 use crate::cards::{self, Shown};
 use crate::log::{Log, Who};
 use crate::wordmark;
@@ -97,6 +97,7 @@ pub fn view(m: &Model, f: &mut Frame) {
     };
     let hint: String = match m.hint {
         _ if m.quit.is_some() => " ←/→ or a letter picks · ↵ confirm · esc stays".into(),
+        _ if m.picker.is_some() => " ↑/↓ move · ↵ pick · esc close".into(),
         _ if m.overlay.is_some() => " ↑/↓ pgup/pgdn scroll · home/end · esc close".into(),
         _ if matches!(m.focus, Focus::Card(_)) => {
             " ←/→ or a letter picks · ↵ confirm · ↑/↓ other cards · esc back to the input".into()
@@ -142,6 +143,42 @@ pub fn view(m: &Model, f: &mut Frame) {
     if let Some(q) = &m.quit {
         quit_dialog(m, f, area, q.pick);
     }
+    if let Some(p) = &m.picker {
+        picker(m, f, area, p.at);
+    }
+}
+
+/// `/model`'s list, in the core's order: an agent that can't be picked is dimmed, with why.
+fn picker(m: &Model, f: &mut Frame, area: Rect, at: usize) {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let mut lines: Vec<Line> = m
+        .offers
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let label = clean(&o.label);
+            match &o.why_not {
+                None => Line::styled(
+                    format!("{label} · {}", (m.runs_where)(&o.agent)),
+                    if i == at {
+                        Style::new().add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::new()
+                    },
+                ),
+                Some(why) => Line::styled(format!("{label} · not offered: {}", clean(why)), dim),
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(Line::from("Checking which agents this machine can run…"));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::styled(
+        "Only what IGris has tested on this machine can be picked.",
+        dim,
+    ));
+    dialog(f, area, " Agent for new tasks ", lines);
 }
 
 /// The quit dialog, centred over the screen.
@@ -180,6 +217,11 @@ fn quit_dialog(m: &Model, f: &mut Frame, area: Rect, pick: Option<QuitButton>) {
         row.push(Span::raw("  "));
     }
     lines.push(Line::from(row));
+    dialog(f, area, " Quit IGris? ", lines);
+}
+
+/// A box with a thick border centred over the screen, its lines wrapped.
+fn dialog(f: &mut Frame, area: Rect, title: &str, lines: Vec<Line>) {
     let width = area.width.saturating_sub(4).min(72);
     let inner = usize::from(width.saturating_sub(2)).max(1);
     let rows: u16 = lines
@@ -195,7 +237,7 @@ fn quit_dialog(m: &Model, f: &mut Frame, area: Rect, pick: Option<QuitButton>) {
     f.render_widget(Clear, mid);
     let block = Block::bordered()
         .border_type(BorderType::Thick)
-        .title(" Quit IGris? ");
+        .title(title);
     f.render_widget(
         Paragraph::new(lines)
             .wrap(ratatui::widgets::Wrap { trim: false })
@@ -447,11 +489,12 @@ fn task_rows(m: &Model, f: &mut Frame, list: Rect, tasks: &[&Task]) {
 fn status_line(m: &Model, f: &mut Frame, area: Rect) {
     let read_only = matches!(m.mode, Mode::Plan | Mode::Ask);
     let left = format!(
-        " ▎ {}{} · fake",
+        " ▎ {}{} · {}",
         mode(m.mode),
-        if read_only { " · read-only" } else { "" }
+        if read_only { " · read-only" } else { "" },
+        agent_name(&m.agent)
     );
-    let place = format!(" · {} ", (m.runs_where)(&agent()));
+    let place = format!(" · {} ", (m.runs_where)(&m.agent));
     // The mode and the isolation words always show; a long repo path gives way, from the left.
     let room =
         usize::from(area.width).saturating_sub(cols(&left) + 1 + cols("repo: ") + cols(&place));
@@ -1144,5 +1187,86 @@ mod tests {
             .to_owned();
         assert!(row.contains("nothing to land"), "{row}");
         assert!(!row.contains("ready to land"), "{row}");
+    }
+
+    /// The picker open on Home, for a machine with these srt and Claude Code versions.
+    fn picker(srt: &str, claude: &str) -> Model {
+        let mut m = model();
+        m.runs_where = igris_core::runs_where;
+        update(&mut m, Msg::Offers(crate::app::tests::offers(srt, claude)));
+        typed(&mut m, "/model");
+        pressed(&mut m, &[KeyCode::Enter]);
+        m
+    }
+
+    /// The screen row holding `needle`, and whether its first letter is drawn with `style`.
+    fn styled(m: &Model, needle: &str, style: Modifier) -> bool {
+        let t = screen(m, 120, 40);
+        let buf = t.backend().buffer();
+        let s = t.backend().to_string();
+        let (y, line) = s
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(needle))
+            .unwrap_or_else(|| panic!("no {needle:?}:\n{s}"));
+        let x = line.trim_start_matches('"').find(needle).unwrap();
+        let x = line.trim_start_matches('"')[..x].chars().count() as u16;
+        buf[(x, y as u16)].modifier.contains(style)
+    }
+
+    #[test]
+    fn the_picker_offers_claude_on_the_tested_combination() {
+        let m = picker("0.0.83", "2.1.355");
+        let s = text(&m, 80, 24);
+        assert!(s.contains("Claude Code 2.1.355 · sandboxed (srt)"), "{s}");
+        assert!(s.contains("Fake agent (replays a demo recording) · host, no isolation"));
+        assert!(!s.contains("not offered"), "{s}");
+        assert!(s.contains("↑/↓ move · ↵ pick · esc close"), "{s}");
+        assert!(styled(&m, "Claude Code 2.1.355", Modifier::REVERSED));
+        assert!(!styled(&m, "Fake agent", Modifier::REVERSED));
+        insta::assert_snapshot!("picker_tested_80x24", s);
+        insta::assert_snapshot!("picker_tested_120x40", text(&m, 120, 40));
+    }
+
+    #[test]
+    fn the_picker_shows_an_untested_claude_version_dimmed_with_why() {
+        let m = picker("0.0.83", "2.1.400");
+        let s = text(&m, 80, 24);
+        assert!(
+            s.contains("Claude Code · not offered: Claude Code 2.1.400 isn't the tested"),
+            "{s}"
+        );
+        assert!(styled(&m, "Claude Code · not offered", Modifier::DIM));
+        assert!(!styled(&m, "Claude Code · not offered", Modifier::REVERSED));
+        assert!(styled(&m, "Fake agent", Modifier::REVERSED));
+        assert!(s.contains("Build · fake"), "{s}");
+        insta::assert_snapshot!("picker_untested_claude_80x24", s);
+        insta::assert_snapshot!("picker_untested_claude_120x40", text(&m, 120, 40));
+    }
+
+    #[test]
+    fn the_picker_shows_claude_dimmed_with_an_untested_srt() {
+        let m = picker("0.0.84", "2.1.355");
+        let s = text(&m, 120, 40);
+        assert!(
+            s.contains("Claude Code · not offered: srt 0.0.84 isn't the tested 0.0.83."),
+            "{s}"
+        );
+        assert!(styled(&m, "Claude Code · not offered", Modifier::DIM));
+        insta::assert_snapshot!("picker_untested_srt_80x24", text(&m, 80, 24));
+        insta::assert_snapshot!("picker_untested_srt_120x40", s);
+    }
+
+    #[test]
+    fn the_status_line_names_the_picked_agent_and_where_it_runs() {
+        let mut m = model();
+        m.runs_where = igris_core::runs_where;
+        update(
+            &mut m,
+            Msg::Offers(crate::app::tests::offers("0.0.83", "2.1.355")),
+        );
+        let s = text(&m, 120, 40);
+        assert!(s.contains("Build · claude "), "{s}");
+        assert!(s.contains("app · sandboxed (srt)"), "{s}");
     }
 }
