@@ -882,3 +882,17 @@ async fn a_protected_file_in_the_writable_home_cannot_be_changed_moved_or_remove
     assert!(!t.policy.home.join(".agent2").exists());
     assert!(!agent.join("moved.json").exists());
 }
+
+// ---- the pin built into igris --------------------------------------------------------------
+
+#[test]
+fn the_embedded_lockfile_pins_this_version_and_its_node_minimum() {
+    let lock: Value = serde_json::from_str(srt::PACKAGE_LOCK).unwrap();
+    let pkg = &lock["packages"][format!("node_modules/{}", srt::PACKAGE)];
+    assert_eq!(pkg["version"], srt::VERSION);
+    assert!(pkg["integrity"].as_str().unwrap().starts_with("sha512-"));
+    let (major, minor, patch) = srt::NODE_MIN;
+    assert_eq!(pkg["engines"]["node"], format!(">={major}.{minor}.{patch}"));
+    let meta: Value = serde_json::from_str(srt::PACKAGE_JSON).unwrap();
+    assert_eq!(meta["dependencies"][srt::PACKAGE], srt::VERSION);
+}

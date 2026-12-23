@@ -29,6 +29,12 @@ use crate::process::Group;
 /// The npm package and the one version IGris has tested (never `latest`).
 pub const PACKAGE: &str = "@anthropic-ai/sandbox-runtime";
 pub const VERSION: &str = "0.0.83";
+/// The oldest Node.js srt [`VERSION`] runs on (its `engines`).
+pub const NODE_MIN: (u32, u32, u32) = (22, 12, 0);
+/// The npm project that pins srt, built into igris: `npm ci --ignore-scripts` from it installs
+/// exactly [`VERSION`] and checks every package against the lockfile's integrity.
+pub const PACKAGE_JSON: &str = include_str!("../srt/package.json");
+pub const PACKAGE_LOCK: &str = include_str!("../srt/package-lock.json");
 
 /// System paths a Linux child may read. `/proc` and `/dev` are srt's own (the sandbox's
 /// processes; 14 standard devices). No `/etc/resolv.conf`: there is no DNS inside (names go
