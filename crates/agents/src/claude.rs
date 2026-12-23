@@ -222,10 +222,12 @@ pub fn login_folder(config_dir_var: Option<&OsStr>, home: &Path) -> PathBuf {
 }
 
 /// Rebuilds the task's config folder (`<home>/.claude`) before a launch: everything the agent
-/// left there goes except `projects/`; then an empty `settings.json` and `.claude.json`, and
-/// links to the login file and the user's `CLAUDE.md` in `login` (the real files, which the
-/// sandbox lets the agent read but not change). A link or file in the folder's place is
-/// removed, never followed. IGris never reads the login file. Returns the folder.
+/// left there goes except `projects/`; then an empty `settings.json` and `.claude.json`, a copy
+/// of the user's `CLAUDE.md` from `login`, and a link to the login file there (the real file,
+/// which the sandbox lets the agent read but not change; IGris never reads it). A link's own
+/// name isn't protected by the sandbox the way a file is, so the link is checked after each
+/// run ([`login_link_intact`]). A link or file in the folder's place is removed, never
+/// followed. Returns the folder.
 pub fn rebuild_config(home: &Root, login: &Path) -> io::Result<PathBuf> {
     let at = home.path().join(CONFIG);
     match fs::symlink_metadata(&at) {
@@ -244,16 +246,37 @@ pub fn rebuild_config(home: &Root, login: &Path) -> io::Result<PathBuf> {
     for name in ["settings.json", ".claude.json"] {
         cfg.write(Path::new(name))?.write_all(b"{}\n")?;
     }
-    for name in [".credentials.json", "CLAUDE.md"] {
-        match login.join(name).canonicalize() {
-            Ok(real) => cfg.symlink(&real, Path::new(name))?,
-            // The login may live elsewhere (macOS keeps it in the Keychain); no memory file
-            // is fine.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+    match fs::read(login.join("CLAUDE.md")) {
+        Ok(memory) => cfg.write(Path::new("CLAUDE.md"))?.write_all(&memory)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    match login_file(login) {
+        Ok(real) => cfg.symlink(&real, Path::new(LOGIN))?,
+        // The login may live elsewhere (macOS keeps it in the Keychain).
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     Ok(at)
+}
+
+/// The login file's name in a config folder.
+const LOGIN: &str = ".credentials.json";
+
+/// The real path of the login file in `login`.
+pub fn login_file(login: &Path) -> io::Result<PathBuf> {
+    login.join(LOGIN).canonicalize()
+}
+
+/// Whether the task's config folder `cfg` still has the login link IGris made: pointing at
+/// `login`'s file, or absent when there is none.
+pub fn login_link_intact(cfg: &Path, login: &Path) -> bool {
+    let link = cfg.join(LOGIN);
+    match (fs::symlink_metadata(&link), login_file(login)) {
+        (Ok(m), Ok(real)) => m.is_symlink() && fs::read_link(&link).is_ok_and(|t| t == real),
+        (Err(e), Err(_)) => e.kind() == io::ErrorKind::NotFound,
+        _ => false,
+    }
 }
 
 /// The real Claude Code binary, as an absolute path with every link resolved: `explicit` when

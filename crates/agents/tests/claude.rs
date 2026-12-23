@@ -248,16 +248,24 @@ mod launch {
             fs::read_to_string(cfg.join(".claude.json")).unwrap(),
             "{}\n"
         );
-        // Links to the real files, so the sandbox's read list can name them.
+        // A link to the real login file, so the sandbox's read list can name it.
         let real = |n: &str| login.join(n).canonicalize().unwrap();
         assert_eq!(
             fs::read_link(cfg.join(".credentials.json")).unwrap(),
             real(".credentials.json")
         );
+        // The memory is a copy: a file the sandbox protects, not a link whose name it can't.
         assert_eq!(
-            fs::read_link(cfg.join("CLAUDE.md")).unwrap(),
-            real("CLAUDE.md")
+            fs::read_to_string(cfg.join("CLAUDE.md")).unwrap(),
+            "# memory"
         );
+        assert!(!cfg.join("CLAUDE.md").is_symlink());
+        assert!(claude::login_link_intact(&cfg, &login));
+        fs::remove_file(cfg.join(".credentials.json")).unwrap();
+        std::os::unix::fs::symlink("/elsewhere", cfg.join(".credentials.json")).unwrap();
+        assert!(!claude::login_link_intact(&cfg, &login));
+        claude::rebuild_config(&Root::open(&home).unwrap(), &login).unwrap();
+        assert!(claude::login_link_intact(&cfg, &login));
         assert_eq!(
             fs::read_to_string(cfg.join("projects/p/s.jsonl")).unwrap(),
             "kept"

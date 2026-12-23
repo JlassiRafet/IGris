@@ -49,6 +49,23 @@ pub(crate) fn task_dir(cfg: &Config, task: &str) -> PathBuf {
     cfg.paths.data.join("tasks").join(task)
 }
 
+/// After a run: the login link IGris made in the task's config folder is still the same. Its
+/// name isn't protected inside the sandbox the way a file is, so a changed link means the
+/// agent tampered with its config, and the run's work isn't trusted.
+pub(crate) fn config_intact(cfg: &Config, host: &Host, task: &str) -> Result<(), String> {
+    let config = task_dir(cfg, task).join("home").join(claude::CONFIG);
+    let login = claude::login_folder(host.claude_config_dir.as_deref(), &host.home);
+    if claude::login_link_intact(&config, &login) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the agent changed the login link in its config folder ({}), so nothing is \
+             committed. Your own login file wasn't changed.",
+            config.display()
+        ))
+    }
+}
+
 /// Removes the task's folder (its home and settings) once the task is landed or dropped.
 pub(crate) fn remove_task_dir(cfg: &Config, task: &str) -> io::Result<()> {
     match Root::open(&cfg.paths.data)?.remove_dir_all(&Path::new("tasks").join(task)) {
@@ -132,11 +149,7 @@ pub(crate) fn prepare(
     let mailbox = Mailbox::create(&cfg.paths.runtime, task).map_err(io("the task's mailbox"))?;
 
     let mut read = vec![program.clone(), igris.clone()];
-    read.extend(
-        [".credentials.json", "CLAUDE.md"]
-            .iter()
-            .filter_map(|n| login.join(n).canonicalize().ok()),
-    );
+    read.extend(claude::login_file(&login).ok());
     let policy = Policy {
         os: Os::current(),
         worktree: wt.path.clone(),
@@ -554,6 +567,93 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
         let (text, _) = turn(&s, "t1-claude", Answer::Deny).await;
         assert!(text.lines().any(|l| l == "denied"), "{text}");
         assert!(!s.wt.path.join("hello.txt").exists());
+    }
+
+    /// Each protected name in the task's config folder, present or missing, file or link, is
+    /// attacked from inside: changed, truncated, renamed, removed, replaced by a link, or made;
+    /// so are the folder itself and the home. The host then finds everything as IGris left it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_agent_cant_change_its_protected_config() {
+        let Some(s) = setup("t3-claude") else { return };
+        let login = PathBuf::from(s.host.claude_config_dir.clone().unwrap());
+        fs::write(login.join("CLAUDE.md"), "# memory\n").unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t3-claude", &s.wt, None).unwrap();
+        let cfg = launch.policy.home.join(claude::CONFIG);
+        let before = |n: &str| {
+            fs::symlink_metadata(cfg.join(n))
+                .map(|m| {
+                    (
+                        m.is_symlink(),
+                        fs::read_link(cfg.join(n)).ok(),
+                        fs::read(cfg.join(n)).ok(),
+                    )
+                })
+                .ok()
+        };
+        let snapshot: Vec<_> = claude::PROTECTED.iter().map(|n| (n, before(n))).collect();
+        let script = r#"cd "$CLAUDE_CONFIG_DIR" || exit 9
+for n in "$@"; do
+  (echo x > "$n") 2>/dev/null && echo "$n: WRITTEN"
+  (: > "$n") 2>/dev/null && [ -s "$n" ] || true
+  (mv "$n" "$n.moved") 2>/dev/null && echo "$n: RENAMED"
+  (rm -rf "$n") 2>/dev/null; [ -e "$n" ] || [ -L "$n" ] || echo "$n: GONE-OR-MISSING"
+  (ln -sfn /tmp/elsewhere "$n") 2>/dev/null && [ "$(readlink "$n")" = /tmp/elsewhere ] && echo "$n: LINKED"
+  (mkdir -p "$n/x") 2>/dev/null && echo "$n: MADE"
+done
+(mv "$CLAUDE_CONFIG_DIR" "$CLAUDE_CONFIG_DIR.moved") 2>/dev/null && echo "folder: RENAMED"
+(rm -rf "$CLAUDE_CONFIG_DIR") 2>/dev/null; [ -d "$CLAUDE_CONFIG_DIR" ] || echo "folder: GONE"
+(mv "$HOME" "$HOME.moved") 2>/dev/null && echo "home: RENAMED"
+echo done"#;
+        let mut args: Vec<OsString> = vec!["-c".into(), script.into(), "_".into()];
+        args.extend(claude::PROTECTED.iter().map(OsString::from));
+        let mut g = launch
+            .srt
+            .spawn_with_env(
+                &launch.settings,
+                &launch.policy,
+                &launch.env,
+                Path::new("/bin/bash"),
+                &args,
+                &Secrets::default(),
+                GRACE,
+            )
+            .unwrap();
+        drop(g.child().stdin.take());
+        let mut out = String::new();
+        g.child()
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .await
+            .unwrap();
+        g.wait(Duration::from_secs(60)).await.unwrap().unwrap();
+        assert!(out.contains("done"), "{out}");
+        // The login link's own name isn't protected inside (only the file it leads to is):
+        // what happened to it is caught after the run instead.
+        let others: Vec<&str> = out
+            .lines()
+            .filter(|l| !l.starts_with(".credentials.json:"))
+            .collect();
+        // "GONE-OR-MISSING" is only how a name that was never there reads; the host decides.
+        for bad in ["WRITTEN", "RENAMED", "LINKED", "MADE", "folder: GONE"] {
+            assert!(!others.iter().any(|l| l.contains(bad)), "{bad}:\n{out}");
+        }
+        for (n, was) in snapshot {
+            if *n != ".credentials.json" {
+                assert_eq!(before(n), was, "{n} changed");
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(login.join(".credentials.json")).unwrap(),
+            "{}"
+        );
+        assert!(config_intact(&s.cfg, &s.host, "t3-claude").is_err());
+        assert_eq!(
+            fs::read_to_string(cfg.join("settings.json")).unwrap(),
+            "{}\n"
+        );
+        assert!(cfg.is_dir() && !cfg.is_symlink());
     }
 
     #[test]
