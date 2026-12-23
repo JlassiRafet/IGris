@@ -91,7 +91,7 @@ To decide later, leave the card open. IGris lands only onto a branch (not a deta
 The core otherwise keeps running after you quit, and `igris` reconnects to it. `git log -p igris/<task>` shows a task's commit, and `igris help` lists the commands.
 
 ## Contributing
-Contributions aren't open yet. [AGENTS.md](AGENTS.md) describes how the project is built and the rules for anyone (human or agent) working on it.
+Bug reports and ideas are welcome as issues; pull requests aren't accepted yet. See [CONTRIBUTING.md](CONTRIBUTING.md). [AGENTS.md](AGENTS.md) describes how the project is built and the rules for anyone (human or agent) working on it.
 
 ## License
 Licensed under either of
