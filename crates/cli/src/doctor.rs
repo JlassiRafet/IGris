@@ -310,7 +310,16 @@ fn install_owner_only(paths: &Paths) -> Result<(), Problem> {
         )
     })?;
     let status = Command::new("npm")
-        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        // What srt's tree depends on is given here, so a user's npm config can't change it.
+        .args([
+            "ci",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+            "--install-strategy=hoisted",
+            "--bin-links",
+            "--no-dry-run",
+        ])
         .current_dir(&dir)
         .status()
         .map_err(|e| npm_failed(format!("npm couldn't start: {e}.")))?;
@@ -423,11 +432,15 @@ fn userns(h: &Host) -> Check {
     }
 }
 
-/// `bwrap --unshare-user --ro-bind / / true`: the settings can allow user namespaces while
-/// a limit higher up (a container's) leaves none to make. Changes nothing.
+/// `bwrap --unshare-user --ro-bind / / <igris> version`: the settings can allow user
+/// namespaces while a limit higher up (a container's) leaves none to make. Runs igris itself
+/// inside, so nothing else need be on `PATH`. Changes nothing.
 fn bwrap_makes_one(h: &Host, bwrap: &Path) -> Result<(), String> {
+    let igris = std::env::current_exe().map_err(|e| format!("igris can't find itself ({e})"))?;
     let mut cmd = Command::new(bwrap);
-    cmd.args(["--unshare-user", "--ro-bind", "/", "/", "true"])
+    cmd.args(["--unshare-user", "--ro-bind", "/", "/", "--"])
+        .arg(igris)
+        .arg("version")
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null());
@@ -534,7 +547,8 @@ fn sign_in(h: &Host) -> Check {
             "on macOS, where Claude may keep it in the Keychain; Claude's folder is {}",
             dir.display()
         )),
-        Some(dir) if dir.join(".credentials.json").exists() => {
+        // Its kind, from the folder's entry: the file itself is never opened.
+        Some(dir) if fs::metadata(dir.join(".credentials.json")).is_ok_and(|m| m.is_file()) => {
             Outcome::Pass(format!("found in {}", dir.display()))
         }
         Some(dir) => Outcome::Fail(problem_of(

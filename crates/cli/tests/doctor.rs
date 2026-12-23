@@ -320,6 +320,37 @@ fn a_missing_claude_sign_in_is_a_cross_naming_the_folder_checked() {
         line(&out, "✓ Claude sign-in"),
         format!("✓ Claude sign-in: found in {}", custom.display())
     );
+
+    // Only a file is a login.
+    let folder = h.path("claude-folder");
+    fs::create_dir_all(folder.join(".credentials.json")).unwrap();
+    let (_, out) = h.doctor(&[("CLAUDE_CONFIG_DIR", &folder)]);
+    line(&out, "✗ No Claude sign-in in ");
+}
+
+/// What the host's `/proc/sys` says about user namespaces is all the doctor should go by:
+/// the namespace test needs nothing on `PATH` but bwrap.
+#[cfg(target_os = "linux")]
+#[test]
+fn user_namespaces_are_tried_without_anything_else_on_the_path() {
+    let bwrap = Path::new("/usr/bin/bwrap");
+    let read = |rel: &str| fs::read_to_string(Path::new("/proc/sys").join(rel)).ok();
+    let limited = read("kernel/apparmor_restrict_unprivileged_userns")
+        .is_some_and(|v| v.trim() == "1")
+        || read("user/max_user_namespaces").is_none_or(|v| v.trim() == "0")
+        || read("kernel/unprivileged_userns_clone").is_some_and(|v| v.trim() == "0");
+    if !bwrap.exists() || limited {
+        eprintln!("skipped: no /usr/bin/bwrap, or this host limits user namespaces");
+        return;
+    }
+    let h = Host::new();
+    symlink(bwrap, h.path("bin/bwrap")).unwrap();
+    let (_, out) = h.doctor(&[]);
+    assert_eq!(
+        line(&out, "✓ user namespaces"),
+        "✓ user namespaces: allowed",
+        "{out}"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -506,7 +537,9 @@ fn in_a_terminal_a_yes_installs_the_pinned_srt_with_npm_ci_and_checks_it_again()
     let (_, out) = doctor_in_a_terminal(&h, &[], "y\r");
     assert_eq!(
         fs::read_to_string(&mark).unwrap(),
-        "ci --ignore-scripts --no-audit --no-fund\n",
+        // The settings srt's tree depends on are given, so a user's npm config can't change it.
+        "ci --ignore-scripts --no-audit --no-fund --install-strategy=hoisted --bin-links \
+         --no-dry-run\n",
         "{out}"
     );
     assert_eq!(
