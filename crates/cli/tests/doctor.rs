@@ -379,6 +379,31 @@ fn a_runtime_folder_that_isnt_a_folder_of_ours_is_a_cross() {
 }
 
 #[test]
+fn a_program_that_never_answers_is_a_cross_and_the_doctor_still_ends() {
+    let h = Host::new();
+    h.tool("node", "exec /bin/sleep 600");
+    // One that answers but leaves a child holding its output open.
+    h.tool("git", "echo 'git version 2.45.0'; /bin/sleep 8 &");
+    let t = Instant::now();
+    let (code, out) = h.doctor(&[]);
+    assert!(
+        t.elapsed() < Duration::from_secs(30),
+        "took {:?}",
+        t.elapsed()
+    );
+    assert_eq!(code, 1, "{out}");
+    line(&out, "✗ Node.js at ");
+    assert!(
+        out.contains("Why: It didn't answer `--version` within 5 s"),
+        "{out}"
+    );
+    assert!(
+        out.contains("✓ git: 2.45.0") || out.contains("✗ git at "),
+        "{out}"
+    );
+}
+
+#[test]
 fn a_prerelease_of_the_oldest_node_is_older_than_it() {
     let h = Host::new();
     h.says("node", "v22.12.0-rc.1");

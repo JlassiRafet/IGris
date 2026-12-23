@@ -8,6 +8,8 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use igris_contracts::Problem;
 use igris_core::Paths;
@@ -346,20 +348,20 @@ fn versioned(
     let outcome = match find(h, program) {
         None => Outcome::Fail(problem_of(format!("{name} isn't installed."), why, fix)),
         Some(p) => match version_of(h, &p) {
-            None => Outcome::Fail(problem_of(
+            Err(why) => Outcome::Fail(problem_of(
                 format!("{name} at {} didn't report its version.", p.display()),
-                format!("`{} --version` printed no version number.", p.display()),
+                why,
                 fix,
             )),
             // A prerelease (`22.12.0-rc.1`) comes before its release.
-            Some((v, word)) if v < min || (v == min && word.contains('-')) => {
+            Ok((v, word)) if v < min || (v == min && word.contains('-')) => {
                 Outcome::Fail(problem_of(
                     format!("{name} {} is older than {}.", clean(&word), dotted(min)),
                     why,
                     fix,
                 ))
             }
-            Some((v, _)) => Outcome::Pass(format!("{} ({})", dotted(v), p.display())),
+            Ok((v, _)) => Outcome::Pass(format!("{} ({})", dotted(v), p.display())),
         },
     };
     Check { name, outcome }
@@ -441,19 +443,15 @@ fn bwrap_makes_one(h: &Host, bwrap: &Path) -> Result<(), String> {
     cmd.args(["--unshare-user", "--ro-bind", "/", "/", "--"])
         .arg(igris)
         .arg("version")
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
+        .env_clear();
     if let Some(path) = &h.path {
         cmd.env("PATH", path);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("it couldn't start ({e})"))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let said = String::from_utf8_lossy(&out.stderr);
+    let said = match run_briefly(cmd) {
+        Ran::Said(_) => return Ok(()),
+        Ran::Failed(said) => said,
+        Ran::Hung => return Err(format!("it didn't finish within {} s", WAIT.as_secs())),
+    };
     let last = said
         .lines()
         .rev()
@@ -574,22 +572,96 @@ fn find(h: &Host, name: &str) -> Option<PathBuf> {
         .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
-/// `program --version`, run with only `PATH` and `HOME`: the version, and the word it was
-/// read from.
-fn version_of(h: &Host, program: &Path) -> Option<((u32, u32, u32), String)> {
-    let mut cmd = Command::new(program);
-    cmd.arg("--version")
-        .env_clear()
+/// How long a program the doctor runs may take; one that hangs is a ✗, not a hung doctor.
+const WAIT: Duration = Duration::from_secs(5);
+
+/// What a program the doctor ran did.
+enum Ran {
+    /// It exited 0 within [`WAIT`], printing this.
+    Said(String),
+    /// It exited otherwise, or couldn't start; what it printed to stderr, or why.
+    Failed(String),
+    /// It was still running after [`WAIT`] and was stopped.
+    Hung,
+}
+
+/// Runs `cmd` (stdin closed) for at most [`WAIT`]. Its output is read on threads, so a child
+/// that keeps the pipes open can't hold the doctor either.
+fn run_briefly(mut cmd: Command) -> Ran {
+    let mut child = match cmd
         .stdin(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return Ran::Failed(format!("it couldn't start ({e})")),
+    };
+    fn read(pipe: Option<impl io::Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        if let Some(mut pipe) = pipe {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+        }
+        rx
+    }
+    let out = read(child.stdout.take());
+    let err = read(child.stderr.take());
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ran::Hung;
+            }
+        }
+    };
+    // What it printed before it exited; a child it left behind may hold the pipe open.
+    let text = |rx: mpsc::Receiver<Vec<u8>>| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let bytes = rx.recv_timeout(left.max(Duration::from_millis(200)));
+        String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned()
+    };
+    if status.success() {
+        Ran::Said(text(out))
+    } else {
+        Ran::Failed(text(err))
+    }
+}
+
+/// `program --version`, run with only `PATH` and `HOME`: the version and the word it was read
+/// from, or why there's none.
+fn version_of(h: &Host, program: &Path) -> Result<((u32, u32, u32), String), String> {
+    let mut cmd = Command::new(program);
+    cmd.arg("--version").env_clear();
     for (k, v) in [("PATH", &h.path), ("HOME", &h.home)] {
         if let Some(v) = v {
             cmd.env(k, v);
         }
     }
-    let out = cmd.output().ok().filter(|o| o.status.success())?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    Some((parse_version(&text)?, version_word(&text)?.to_owned()))
+    let no_version = || {
+        format!(
+            "`{} --version` printed no version number.",
+            program.display()
+        )
+    };
+    match run_briefly(cmd) {
+        Ran::Said(text) => match (parse_version(&text), version_word(&text)) {
+            (Some(v), Some(word)) => Ok((v, word.to_owned())),
+            _ => Err(no_version()),
+        },
+        Ran::Failed(_) => Err(no_version()),
+        Ran::Hung => Err(format!(
+            "It didn't answer `--version` within {} s, so it was stopped.",
+            WAIT.as_secs()
+        )),
+    }
 }
 
 /// The first word that starts with a digit and has a dot, `v` prefix dropped.
