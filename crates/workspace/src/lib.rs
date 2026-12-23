@@ -681,10 +681,11 @@ fn bare_head(
 }
 
 /// Whether worktree `root`'s commit tracks folder `path` and nothing in it changed, judged
-/// by IGris's own git through the host's record: every tracked file there is a plain file
-/// (no link on the way) with the committed content, hashed, not git's quick check of sizes
-/// and times, which the user's config can loosen; and nothing new or ignored is there.
-/// Anything else, or any doubt, counts as changed.
+/// by IGris's own git through the host's record: each tracked file there hashes, as git
+/// would store it, to the committed blob (not git's quick check of sizes and times, which
+/// the user's config can loosen), each tracked link reads its committed target, no other
+/// link lies on the way, and nothing new or ignored is there. Anything else, or any doubt,
+/// counts as changed.
 fn untouched(root: &Path, path: &Path) -> bool {
     let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
         return false;
@@ -701,32 +702,56 @@ fn untouched(root: &Path, path: &Path) -> bool {
     let Ok(listing) = wt_git_ok(root, &tree) else {
         return false;
     };
+    if listing.is_empty() {
+        return false;
+    }
     let (mut files, mut oids) = (Vec::new(), Vec::new());
     for entry in listing.split('\0').filter(|e| !e.is_empty()) {
         let Some((meta, file)) = entry.split_once('\t') else {
             return false;
         };
         let meta: Vec<&str> = meta.split(' ').collect();
-        if meta.len() != 3 || !matches!(meta[0], "100644" | "100755") {
+        if meta.len() != 3 {
             return false;
         }
-        let linked = root
-            .join(file)
+        let full = root.join(file);
+        let linked_above = full
             .ancestors()
+            .skip(1)
             .take_while(|a| a.starts_with(path))
             .any(|a| fs::symlink_metadata(a).map_or(true, |m| m.file_type().is_symlink()));
-        if linked {
+        if linked_above {
             return false;
         }
-        files.push(file.to_owned());
-        oids.push(meta[2].to_owned());
+        match meta[0] {
+            "100644" | "100755" => {
+                if fs::symlink_metadata(&full).map_or(true, |m| !m.is_file()) {
+                    return false;
+                }
+                files.push(file.to_owned());
+                oids.push(meta[2].to_owned());
+            }
+            "120000" => {
+                let target = wt_git_ok(root, &["cat-file", "blob", meta[2]]);
+                let same =
+                    fs::read_link(&full).is_ok_and(|t| target.is_ok_and(|b| Path::new(&b) == t));
+                if !same {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
     }
-    if files.is_empty() || files.len() > 1000 {
-        return false;
+    // As `git add` would store them (line endings and the like applied), in batches.
+    for (files, oids) in files.chunks(200).zip(oids.chunks(200)) {
+        let mut hash = vec!["hash-object", "--"];
+        hash.extend(files.iter().map(String::as_str));
+        let same =
+            wt_git_ok(root, &hash).is_ok_and(|o| o.lines().eq(oids.iter().map(String::as_str)));
+        if !same {
+            return false;
+        }
     }
-    let mut hash = vec!["hash-object", "--no-filters", "--"];
-    hash.extend(files.iter().map(String::as_str));
-    let same = wt_git_ok(root, &hash).is_ok_and(|o| o.lines().eq(oids.iter().map(String::as_str)));
     let status = [
         "--literal-pathspecs",
         "status",
@@ -737,7 +762,7 @@ fn untouched(root: &Path, path: &Path) -> bool {
         "--",
         rel,
     ];
-    same && wt_git_ok(root, &status).is_ok_and(|o| o.is_empty())
+    wt_git_ok(root, &status).is_ok_and(|o| o.is_empty())
 }
 
 fn is_link(parent: BorrowedFd, name: &OsStr) -> bool {

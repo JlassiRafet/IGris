@@ -1153,3 +1153,32 @@ fn a_repo_shape_in_another_letter_case_loses_its_head_too() {
     }
     assert_eq!(remove_nested_git(&wt.path).unwrap(), [d.join("head")]);
 }
+
+#[test]
+fn a_large_fixture_with_line_endings_and_links_is_left_alone_while_untouched() {
+    use std::os::unix::fs::symlink;
+    let r = repo();
+    fs::create_dir_all(r.repo.join("fx/objects")).unwrap();
+    fs::create_dir_all(r.repo.join("fx/refs")).unwrap();
+    fs::write(r.repo.join("fx/HEAD"), "ref: refs/heads/main\n").unwrap();
+    for i in 0..1200 {
+        fs::write(r.repo.join(format!("fx/objects/o{i}")), format!("{i}\n")).unwrap();
+    }
+    symlink("o1", r.repo.join("fx/objects/l")).unwrap();
+    fs::write(r.repo.join(".gitattributes"), "fx/refs/** text eol=crlf\n").unwrap();
+    fs::write(r.repo.join("fx/refs/r"), "line\n").unwrap();
+    sh_git(&r.repo, &["add", "-A"]);
+    sh_git(&r.repo, &["commit", "-q", "-m", "fixture"]);
+    let wt = with_store(&r, "fix-1a2b");
+    assert_eq!(
+        fs::read(wt.path.join("fx/refs/r")).unwrap(),
+        b"line\r\n",
+        "checked out with CRLF"
+    );
+    assert_eq!(clean_after_run(&wt).unwrap(), Vec::<PathBuf>::new());
+    assert_eq!(commit(&wt.path, "task: nothing").unwrap(), None);
+    // Pointing the tracked link elsewhere is a change.
+    fs::remove_file(wt.path.join("fx/objects/l")).unwrap();
+    symlink("o2", wt.path.join("fx/objects/l")).unwrap();
+    assert_eq!(clean_after_run(&wt).unwrap(), [wt.path.join("fx/HEAD")]);
+}
