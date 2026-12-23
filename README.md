@@ -106,7 +106,7 @@ IGris runs Claude Code inside each task's sandbox. It offers Claude Code on the 
 
 Anywhere else, `/model` says why Claude Code isn't offered, and new tasks run the fake agent. macOS runs IGris's sandbox tests in CI, but not Claude Code yet.
 
-1. **Install Claude Code and sign in with its own login**: run `claude`, then `/login`. IGris uses the login Claude keeps in `$CLAUDE_CONFIG_DIR`, or `~/.claude` by default. IGris never opens that file; the task's sandbox can read it but not change it. IGris looks for `claude` at `$IGRIS_CLAUDE`, then `~/.local/bin/claude`, then on your `PATH`.
+1. **Install Claude Code and sign in with its own login**: run `claude`, then `/login`. This version uses Claude's own login only; using your own API key instead comes later. IGris uses the login Claude keeps in `$CLAUDE_CONFIG_DIR`, or `~/.claude` by default. IGris never opens that file; the task's sandbox can read it but not change it. IGris looks for `claude` at `$IGRIS_CLAUDE`, then `~/.local/bin/claude`, then on your `PATH`.
 2. **Run `igris doctor` in a terminal.** It checks bubblewrap, socat, ripgrep, Node.js, git, user namespaces, the runtime folder and the sign-in. It offers to install srt 0.0.83 into IGris's data folder with `npm ci` from the lockfile built into `igris`; answer y.
 3. **Open `igris` in your repo.** Claude Code is the agent for new tasks when it is offered. Type `/model` and press Enter to see the agents and pick one.
 
