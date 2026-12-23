@@ -365,6 +365,14 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
             )),
         )?;
     }
+    if rec.agent == AgentKind::Claude {
+        let (cfg, task) = (sh.cfg.clone(), rec.id.clone());
+        blocking(move || {
+            let host = crate::claude::Host::from_env()?;
+            crate::claude::config_intact(&cfg, &host, &task)
+        })
+        .await?;
+    }
     let cancelled = sh.live().get(id).is_some_and(|l| l.cancelled);
     match outcome {
         Some(TurnOutcome::Completed | TurnOutcome::Interrupted) if cancelled => {

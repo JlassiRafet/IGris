@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use igris_contracts::Secrets;
@@ -316,6 +316,216 @@ fn srt_without_its_seccomp_helper_is_refused() {
     // Without it srt only warns and runs with unix sockets unrestricted.
     let (_dir, bin) = fake_package(srt::PACKAGE, srt::VERSION, false);
     assert!(Srt::at(&bin).is_err());
+}
+
+// ---- the installed tree ------------------------------------------------------------------
+
+/// A small tree laid out like `node_modules`: a folder, a plain file, an executable and a link.
+fn small_tree() -> TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    fs::create_dir_all(root.join("pkg/dist")).unwrap();
+    fs::create_dir(root.join(".bin")).unwrap();
+    fs::write(root.join("pkg/package.json"), "{}").unwrap();
+    fs::write(root.join("pkg/dist/cli.js"), "run()").unwrap();
+    fs::set_permissions(
+        root.join("pkg/dist/cli.js"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    symlink("../pkg/dist/cli.js", root.join(".bin/cli")).unwrap();
+    fs::write(root.join(".package-lock.json"), "npm's own notes").unwrap();
+    d
+}
+
+#[test]
+fn every_change_to_an_installed_tree_changes_its_digest() {
+    let base = srt::tree_sha256(small_tree().path()).unwrap();
+    assert_eq!(base.len(), 64, "{base}");
+    // The same tree built again gives the same digest.
+    assert_eq!(srt::tree_sha256(small_tree().path()).unwrap(), base);
+    // npm rewrites its own `.package-lock.json`; what runs is the rest.
+    let d = small_tree();
+    fs::write(d.path().join(".package-lock.json"), "other notes").unwrap();
+    assert_eq!(srt::tree_sha256(d.path()).unwrap(), base);
+
+    type Change = fn(&Path);
+    let changes: [(&str, Change); 8] = [
+        ("an edited file", |r| {
+            fs::write(r.join("pkg/dist/cli.js"), "evil()").unwrap()
+        }),
+        ("a removed file", |r| {
+            fs::remove_file(r.join("pkg/package.json")).unwrap()
+        }),
+        ("an added file", |r| {
+            fs::write(r.join("pkg/extra.js"), "").unwrap()
+        }),
+        ("an added folder", |r| {
+            fs::create_dir(r.join("pkg/extra")).unwrap()
+        }),
+        ("a lost executable bit", |r| {
+            fs::set_permissions(r.join("pkg/dist/cli.js"), fs::Permissions::from_mode(0o644))
+                .unwrap()
+        }),
+        ("a link to elsewhere", |r| {
+            fs::remove_file(r.join(".bin/cli")).unwrap();
+            symlink("/bin/sh", r.join(".bin/cli")).unwrap();
+        }),
+        ("a file swapped for a link", |r| {
+            fs::remove_file(r.join("pkg/package.json")).unwrap();
+            symlink("/etc/hostname", r.join("pkg/package.json")).unwrap();
+        }),
+        ("a renamed file", |r| {
+            fs::rename(r.join("pkg/package.json"), r.join("pkg/package.jsom")).unwrap()
+        }),
+    ];
+    for (what, change) in changes {
+        let d = small_tree();
+        change(d.path());
+        assert_ne!(
+            srt::tree_sha256(d.path()).unwrap(),
+            base,
+            "{what} kept the digest"
+        );
+    }
+}
+
+#[test]
+fn a_tree_that_isnt_npms_or_has_a_special_file_is_refused() {
+    let d = small_tree();
+    nix::unistd::mkfifo(&d.path().join("pkg/pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    assert!(srt::tree_sha256(d.path()).is_err());
+    // A fake laid out like srt, of the pinned version, isn't the pinned srt.
+    let (dir, _bin) = fake_package(srt::PACKAGE, srt::VERSION, true);
+    for (name, text) in [
+        ("package.json", srt::PACKAGE_JSON),
+        ("package-lock.json", srt::PACKAGE_LOCK),
+    ] {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let e = srt::installed(dir.path()).unwrap_err();
+    assert!(
+        e.to_string().contains("aren't the files npm installs"),
+        "{e}"
+    );
+}
+
+#[test]
+fn the_pinned_srt_npm_installs_from_the_lockfile_is_the_tree_igris_knows() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("srt");
+    if !dir.join("node_modules").exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must install the pinned srt: npm ci --ignore-scripts in crates/sandbox/srt"
+        );
+        eprintln!("skipped: the pinned srt is not installed (npm ci in crates/sandbox/srt)");
+        return;
+    }
+    let got = srt::tree_sha256(&dir.join("node_modules")).unwrap();
+    assert_eq!(
+        got,
+        srt::TREE_SHA256,
+        "npm ci --ignore-scripts from the pinned lockfile gives this tree; if the pin changed, \
+         set TREE_SHA256 to it"
+    );
+    srt::installed(&dir).unwrap();
+    // Its lockfile changed is refused even with the same files.
+    let copy = tempfile::tempdir().unwrap();
+    let ok = Command::new("cp")
+        .arg("-a")
+        .arg(dir.join("node_modules"))
+        .arg(copy.path())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    fs::write(copy.path().join("package.json"), srt::PACKAGE_JSON).unwrap();
+    fs::write(
+        copy.path().join("package-lock.json"),
+        srt::PACKAGE_LOCK.replace("sha512-", "sha512-AAAA"),
+    )
+    .unwrap();
+    let e = srt::installed(copy.path()).unwrap_err();
+    assert!(e.to_string().contains("package-lock.json"), "{e}");
+}
+
+#[test]
+fn a_pinned_srt_reached_through_a_link_or_writable_by_others_is_refused() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("srt");
+    if !dir.join("node_modules").exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must install the pinned srt: npm ci --ignore-scripts in crates/sandbox/srt"
+        );
+        eprintln!("skipped: the pinned srt is not installed (npm ci in crates/sandbox/srt)");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let good = base.path().join("good");
+    let ok = Command::new("cp")
+        .arg("-a")
+        .arg(&dir)
+        .arg(&good)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    srt::installed(&good).unwrap();
+
+    // `srt` itself a link to a good copy.
+    let linked = base.path().join("linked");
+    symlink(&good, &linked).unwrap();
+    let e = srt::installed(&linked).unwrap_err();
+    assert!(e.to_string().contains("link"), "{e}");
+
+    // Its node_modules a link to a good copy elsewhere.
+    let outer = base.path().join("outer");
+    fs::create_dir(&outer).unwrap();
+    for name in ["package.json", "package-lock.json"] {
+        fs::copy(good.join(name), outer.join(name)).unwrap();
+    }
+    symlink(good.join("node_modules"), outer.join("node_modules")).unwrap();
+    let e = srt::installed(&outer).unwrap_err();
+    assert!(e.to_string().contains("link"), "{e}");
+
+    // A folder in it anyone can write to.
+    let zod = good.join("node_modules/zod");
+    fs::set_permissions(&zod, fs::Permissions::from_mode(0o777)).unwrap();
+    let e = srt::installed(&good).unwrap_err();
+    assert!(e.to_string().contains("others can write"), "{e}");
+    fs::set_permissions(&zod, fs::Permissions::from_mode(0o755)).unwrap();
+    srt::installed(&good).unwrap();
+
+    // A pipe where a file should be is refused, never read (reading one would wait forever).
+    for rel in ["package.json", "node_modules/zod/package.json"] {
+        let file = good.join(rel);
+        let kept = fs::read(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        nix::unistd::mkfifo(&file, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = good.clone();
+        std::thread::spawn(move || tx.send(srt::installed(&dir).map(|_| ())));
+        let got = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("a pipe at {rel} held the check"));
+        assert!(got.is_err(), "a pipe at {rel} passed");
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, kept).unwrap();
+    }
+    srt::installed(&good).unwrap();
+
+    // The same one level up: node_modules itself, and the srt folder.
+    for d in [good.join("node_modules"), good.clone()] {
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o777)).unwrap();
+        let e = srt::installed(&good).unwrap_err();
+        assert!(
+            e.to_string().contains("others can write"),
+            "{}: {e}",
+            d.display()
+        );
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    srt::installed(&good).unwrap();
 }
 
 // ---- the command -------------------------------------------------------------------------
@@ -939,4 +1149,18 @@ async fn an_agents_own_variables_reach_it_but_never_replace_the_sandboxes() {
             "{bad:?} was accepted"
         );
     }
+}
+
+// ---- the pin built into igris --------------------------------------------------------------
+
+#[test]
+fn the_embedded_lockfile_pins_this_version_and_its_node_minimum() {
+    let lock: Value = serde_json::from_str(srt::PACKAGE_LOCK).unwrap();
+    let pkg = &lock["packages"][format!("node_modules/{}", srt::PACKAGE)];
+    assert_eq!(pkg["version"], srt::VERSION);
+    assert!(pkg["integrity"].as_str().unwrap().starts_with("sha512-"));
+    let (major, minor, patch) = srt::NODE_MIN;
+    assert_eq!(pkg["engines"]["node"], format!(">={major}.{minor}.{patch}"));
+    let meta: Value = serde_json::from_str(srt::PACKAGE_JSON).unwrap();
+    assert_eq!(meta["dependencies"][srt::PACKAGE], srt::VERSION);
 }
