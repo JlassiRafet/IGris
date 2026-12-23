@@ -84,9 +84,9 @@ pub fn macos_developer_dir() -> Vec<PathBuf> {
         if link.is_symlink() {
             out.push(link.to_owned());
             if let Some(dir) = resolved(link).ok().filter(|d| d.is_dir()) {
-                let app = dir
-                    .strip_suffix("Contents/Developer")
-                    .ok()
+                let app = Some(&dir)
+                    .filter(|d| d.ends_with("Contents/Developer"))
+                    .and_then(|d| d.ancestors().nth(2))
                     .filter(|a| a.extension().is_some_and(|e| e == "app"));
                 out.push(app.map_or(dir.clone(), Path::to_path_buf));
             }
