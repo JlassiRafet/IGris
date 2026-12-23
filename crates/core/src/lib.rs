@@ -18,7 +18,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use igris_contracts::AgentKind;
+use igris_contracts::{AgentError, AgentKind};
 use igris_sandbox::paths::Root;
 use igris_sandbox::srt;
 use nix::errno::Errno;
@@ -113,13 +113,6 @@ pub fn offers(m: &Machine) -> Vec<Offer> {
     ]
 }
 
-/// `x.y.z` as numbers; anything else isn't read.
-fn triple(v: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = v.split('.').map(|p| p.parse::<u32>().ok());
-    let t = (parts.next()??, parts.next()??, parts.next()??);
-    parts.next().is_none().then_some(t)
-}
-
 /// The first way `m` differs from [`TESTED`], as a sentence.
 fn mismatch(m: &Machine) -> Option<String> {
     let t = TESTED;
@@ -134,16 +127,8 @@ fn mismatch(m: &Machine) -> Option<String> {
         (Err(why), _) => why.clone(),
         (Ok(v), _) if v != t.srt => format!("srt {v} isn't the tested {}", t.srt),
         (_, Err(why)) => why.clone(),
-        (_, Ok(v)) => match (triple(v), triple(t.claude)) {
-            (Some(have), Some(tested)) if have >= tested => return None,
-            (Some(_), _) => format!(
-                "Claude Code {v} is older than the tested {}; update Claude Code",
-                t.claude
-            ),
-            (None, _) => {
-                format!("Claude Code reported its version as {v:?}, which IGris can't read")
-            }
-        },
+        // The rule a launch applies (D144).
+        (_, Ok(v)) => igris_agents::claude::supported(v).err()?,
     };
     Some(format!("{why}."))
 }
@@ -154,16 +139,24 @@ pub fn agent_offers() -> Vec<Offer> {
     let srt = Paths::from_env()
         .map_err(|e| format!("IGris's data folder: {e}"))
         .and_then(|p| srt_version(&p));
-    let claude = claude::Host::from_env().and_then(|h| {
-        let bin = igris_agents::claude::locate(h.claude.as_deref(), &h.home, h.path.as_deref())
-            .map_err(|_| "Claude Code wasn't found; install it, or set IGRIS_CLAUDE".to_owned())?;
-        igris_agents::claude::version(&bin).map_err(|e| format!("Claude Code's version: {e}"))
-    });
+    let claude = claude::Host::from_env().and_then(|h| claude_version(&h));
     offers(&Machine {
         os: Os::current(),
         srt,
         claude,
     })
+}
+
+/// The version of the Claude Code a launch would find, or why there's none.
+fn claude_version(h: &claude::Host) -> Result<String, String> {
+    let bin = igris_agents::claude::locate(h.claude.as_deref(), &h.home, h.path.as_deref())
+        .map_err(|e| match e {
+            AgentError::NotFound(_) => {
+                "Claude Code wasn't found; install it, or set IGRIS_CLAUDE".to_owned()
+            }
+            other => other.to_string(),
+        })?;
+    igris_agents::claude::version(&bin).map_err(|e| format!("Claude Code's version: {e}"))
 }
 
 /// The version of the srt a launch runs: only the pinned one is ever accepted.
@@ -434,6 +427,30 @@ mod tests {
             panic!("a fake srt counted");
         };
         assert!(why.contains("igris doctor"), "{why}");
+    }
+
+    #[test]
+    fn a_wrapper_script_on_path_says_what_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let wrapper = d.path().join("claude");
+        std::fs::write(&wrapper, "#!/bin/sh\nexec /opt/elsewhere/claude \"$@\"\n").unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = claude::Host {
+            home: d.path().join("nohome"),
+            path: Some(d.path().as_os_str().to_owned()),
+            claude: None,
+            claude_config_dir: None,
+            igris: PathBuf::from("/usr/bin/true"),
+        };
+        let why = claude_version(&host).unwrap_err();
+        assert!(why.contains("is a script"), "{why}");
+        assert!(why.contains("IGRIS_CLAUDE"), "{why}");
+        let host = claude::Host { path: None, ..host };
+        assert_eq!(
+            claude_version(&host).unwrap_err(),
+            "Claude Code wasn't found; install it, or set IGRIS_CLAUDE"
+        );
     }
 
     #[test]
