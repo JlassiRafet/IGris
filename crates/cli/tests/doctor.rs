@@ -106,6 +106,34 @@ fn fake_srt(dir: &Path, version: &str) {
     .unwrap();
 }
 
+/// The pinned srt that CI installs in `crates/sandbox/srt` (`npm ci --ignore-scripts`), or
+/// `None` locally without it.
+fn pinned_srt() -> Option<PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sandbox/srt");
+    if dir.join("node_modules").exists() {
+        return Some(dir);
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "CI must install the pinned srt: npm ci --ignore-scripts in crates/sandbox/srt"
+    );
+    eprintln!("skipped: the pinned srt is not installed (npm ci in crates/sandbox/srt)");
+    None
+}
+
+/// `cp -a from to`: links stay links, modes stay.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    let ok = Command::new("cp")
+        .arg("-a")
+        .arg(from)
+        .arg(to)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "cp -a {} {}", from.display(), to.display());
+}
+
 /// The line of the output that starts with `start`, or a panic showing the whole output.
 fn line<'a>(out: &'a str, start: &str) -> &'a str {
     out.lines()
@@ -146,13 +174,69 @@ fn an_srt_of_another_version_is_refused_and_the_pinned_one_passes() {
     assert!(l.contains("isn't the pinned 0.0.83"), "{out}");
     assert!(out.contains("0.0.82"), "{out}");
 
+    // Laid out like srt and saying 0.0.83 isn't enough: the files must be npm's.
     let h = Host::new();
     fake_srt(&h.srt_dir(), "0.0.83");
+    for (name, text) in [("package.json", PACKAGE_JSON), ("package-lock.json", LOCK)] {
+        fs::write(h.srt_dir().join(name), text).unwrap();
+    }
+    let (_, out) = h.doctor(&[]);
+    line(&out, "✗ The srt in ");
+    assert!(out.contains("aren't the files npm installs"), "{out}");
+
+    let Some(pinned) = pinned_srt() else { return };
+    let h = Host::new();
+    copy_tree(&pinned, &h.srt_dir());
     let (_, out) = h.doctor(&[]);
     assert_eq!(
         line(&out, "✓ srt"),
         format!("✓ srt: 0.0.83 in {}", h.srt_dir().display())
     );
+}
+
+#[test]
+fn a_pinned_srt_changed_after_npm_installed_it_is_a_cross() {
+    let Some(pinned) = pinned_srt() else { return };
+    let pkg = "node_modules/@anthropic-ai/sandbox-runtime";
+    type Change = fn(&Path, &str);
+    let changes: [(&str, Change); 4] = [
+        ("code added to srt", |d, pkg| {
+            let cli = d.join(pkg).join("dist/cli.js");
+            let text = fs::read_to_string(&cli).unwrap();
+            fs::write(
+                &cli,
+                text.replacen('\n', "\nprocess.stderr.write('TAMPERED');\n", 1),
+            )
+            .unwrap();
+        }),
+        ("a dependency removed", |d, _| {
+            fs::remove_dir_all(d.join("node_modules/zod")).unwrap()
+        }),
+        ("the seccomp helper replaced", |d, pkg| {
+            for arch in ["x64", "arm64"] {
+                let helper = d
+                    .join(pkg)
+                    .join("vendor/seccomp")
+                    .join(arch)
+                    .join("apply-seccomp");
+                fs::write(helper, "#!/bin/sh\n").unwrap();
+            }
+        }),
+        ("the lockfile's integrity rewritten", |d, _| {
+            let lock = d.join("package-lock.json");
+            let text = fs::read_to_string(&lock).unwrap();
+            fs::write(&lock, text.replace("sha512-", "sha512-AAAA")).unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        let h = Host::new();
+        copy_tree(&pinned, &h.srt_dir());
+        change(&h.srt_dir(), pkg);
+        let (code, out) = h.doctor(&[]);
+        assert_eq!(code, 1, "{what}:\n{out}");
+        assert!(!out.contains("✓ srt"), "{what} passed:\n{out}");
+        line(&out, "✗ The srt in ");
+    }
 }
 
 #[test]
@@ -264,6 +348,19 @@ fn a_runtime_folder_that_isnt_a_folder_of_ours_is_a_cross() {
 }
 
 #[test]
+fn a_runtime_folder_igris_cant_make_is_a_cross() {
+    let h = Host::new();
+    let locked = h.path("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    let (_, out) = h.doctor(&[("XDG_RUNTIME_DIR", &locked)]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    line(&out, "✗ IGris can't make its runtime folder ");
+    assert!(out.contains(&locked.display().to_string()), "{out}");
+    assert!(!locked.join("igris").exists());
+}
+
+#[test]
 fn a_runtime_folder_too_deep_for_the_socket_is_a_cross() {
     let h = Host::new();
     let deep = h.path(&"d".repeat(120));
@@ -346,22 +443,18 @@ fn in_a_terminal_doctor_asks_and_a_no_installs_nothing() {
 
 #[test]
 fn in_a_terminal_a_yes_installs_the_pinned_srt_with_npm_ci_and_checks_it_again() {
+    let Some(pinned) = pinned_srt() else { return };
     let h = Host::new();
     let mark = h.path("npm-ran");
-    // What npm ci does with the lockfile, minus the download: lay the package out.
+    // What npm ci does with the lockfile, minus the download: the tree it installs.
     h.tool(
         "npm",
         &format!(
             r#"echo "$*" >> '{mark}'
 [ -f package.json ] && [ -f package-lock.json ] || exit 8
-p=node_modules/@anthropic-ai/sandbox-runtime
-/bin/mkdir -p $p/dist $p/vendor/seccomp/x64 $p/vendor/seccomp/arm64 node_modules/.bin || exit 7
-printf '{{"name":"@anthropic-ai/sandbox-runtime","version":"0.0.83"}}' > $p/package.json
-: > $p/dist/cli.js
-: > $p/vendor/seccomp/x64/apply-seccomp
-: > $p/vendor/seccomp/arm64/apply-seccomp
-/bin/ln -s ../@anthropic-ai/sandbox-runtime/dist/cli.js node_modules/.bin/srt"#,
-            mark = mark.display()
+/bin/cp -a '{modules}' node_modules || exit 7"#,
+            mark = mark.display(),
+            modules = pinned.join("node_modules").display()
         ),
     );
     let (_, out) = doctor_in_a_terminal(&h, &[], "y\r");
@@ -393,6 +486,41 @@ fn a_failed_npm_is_a_cross_with_its_fix() {
     let after = out.split("[y/N]").nth(1).unwrap();
     assert!(after.contains("✗ srt couldn't be installed"), "{out}");
     assert!(after.contains("npm exited with"), "{out}");
+}
+
+#[test]
+fn an_npm_that_leaves_no_pinned_srt_is_a_cross_that_asks_nothing_more() {
+    let h = Host::new();
+    h.tool("npm", "exit 0");
+    let (code, out) = doctor_in_a_terminal(&h, &[], "y\r");
+    assert_eq!(code, 1, "{out}");
+    let after = out.split("[y/N]").nth(1).unwrap();
+    assert!(
+        after.contains("✗ srt 0.0.83 still isn't installed after npm ci"),
+        "{out}"
+    );
+    assert!(!after.contains("Answer y"), "{out}");
+    assert!(
+        after.contains(&format!("Remove {}", h.srt_dir().display())),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_srt_folder_that_is_a_link_is_never_written_through_and_the_fix_says_so() {
+    let h = Host::new();
+    h.npm_that_notes_it_ran();
+    let elsewhere = h.path("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::create_dir_all(h.srt_dir().parent().unwrap()).unwrap();
+    symlink(&elsewhere, h.srt_dir()).unwrap();
+    let (_, out) = doctor_in_a_terminal(&h, &[], "y\r");
+    let after = out.split("[y/N]").nth(1).unwrap();
+    assert!(after.contains("✗ srt couldn't be installed"), "{out}");
+    assert!(after.contains("isn't a folder"), "{out}");
+    assert!(!after.contains("online"), "{out}");
+    assert!(!h.npm_ran(), "{out}");
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
 
 /// The real `npm ci` from the network, into a temp data folder. By hand: `IGRIS_LIVE=1`.

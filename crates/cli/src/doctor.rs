@@ -14,7 +14,7 @@ use igris_core::Paths;
 use igris_core::paths::SOCKET_PATH_MAX;
 use igris_sandbox::host::{self, Userns};
 use igris_sandbox::paths::Root;
-use igris_sandbox::srt::{self, Os, Srt};
+use igris_sandbox::srt::{self, Os};
 
 use crate::out::{colour, paint, problem, problem_of};
 
@@ -77,7 +77,7 @@ impl Host {
 /// Every check, in the order printed. A new check is one more entry here.
 fn checks(h: &Host) -> Vec<Check> {
     let mut out = vec![
-        srt_check(h),
+        srt_check(h, false),
         versioned(
             h,
             "Node.js",
@@ -152,7 +152,7 @@ pub fn main() -> ExitCode {
         );
         if host.interactive && yes(&question) {
             *c = match install(&host.paths) {
-                Ok(()) => srt_check(&host),
+                Ok(()) => srt_check(&host, true),
                 Err(p) => Check {
                     name: SRT,
                     outcome: Outcome::Fail(p),
@@ -196,12 +196,19 @@ fn yes(question: &str) -> bool {
         && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-fn srt_check(h: &Host) -> Check {
+/// The pinned srt in `<data>/srt`, every file as npm installs it. `installed`: npm has just
+/// run, so a ✗ now isn't fixed by asking again.
+fn srt_check(h: &Host, installed: bool) -> Check {
     let dir = h.paths.srt();
-    let outcome = match Srt::at(&dir.join("node_modules/.bin/srt")) {
+    let outcome = match srt::installed(&dir) {
         Ok(_) => Outcome::Pass(format!("{} in {}", srt::VERSION, dir.display())),
         Err(e) => {
-            let fix = if h.interactive {
+            let fix = if installed {
+                format!(
+                    "Remove {} and run `igris doctor` again to install srt afresh.",
+                    dir.display()
+                )
+            } else if h.interactive {
                 "Answer y below to install it with npm.".to_owned()
             } else {
                 format!(
@@ -213,7 +220,11 @@ fn srt_check(h: &Host) -> Check {
             };
             Outcome::Fail(if e.kind() == io::ErrorKind::NotFound {
                 problem_of(
-                    format!("srt {} isn't installed.", srt::VERSION),
+                    if installed {
+                        format!("srt {} still isn't installed after npm ci.", srt::VERSION)
+                    } else {
+                        format!("srt {} isn't installed.", srt::VERSION)
+                    },
                     format!(
                         "IGris runs every agent inside srt, from {}, and launches none without it.",
                         dir.display()
@@ -239,7 +250,8 @@ fn srt_check(h: &Host) -> Check {
 /// Writes the pinned `package.json` and lockfile built into igris to `<data>/srt`, beneath
 /// IGris's data folder and never through a link out of it, then runs `npm ci` there.
 fn install(paths: &Paths) -> Result<(), Problem> {
-    let failed = |why: String| {
+    let dir = paths.srt();
+    let npm_failed = |why: String| {
         problem_of(
             "srt couldn't be installed.",
             why,
@@ -263,16 +275,30 @@ fn install(paths: &Paths) -> Result<(), Problem> {
         }
         Ok(())
     };
-    write().map_err(|e| failed(e.to_string()))?;
+    write().map_err(|e| {
+        problem_of(
+            "srt couldn't be installed.",
+            format!(
+                "{} isn't a folder IGris can write into: {e}.",
+                dir.display()
+            ),
+            format!(
+                "IGris installs srt only into a real folder of its own, never through a link. \
+                 Move whatever is at {} out of the way, or fix its permissions, then run \
+                 `igris doctor` again.",
+                dir.display()
+            ),
+        )
+    })?;
     let status = Command::new("npm")
         .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
-        .current_dir(paths.srt())
+        .current_dir(&dir)
         .status()
-        .map_err(|e| failed(format!("npm couldn't start: {e}.")))?;
+        .map_err(|e| npm_failed(format!("npm couldn't start: {e}.")))?;
     match status.code() {
         Some(0) => Ok(()),
-        Some(n) => Err(failed(format!("npm exited with code {n}."))),
-        None => Err(failed("npm was stopped by a signal.".to_owned())),
+        Some(n) => Err(npm_failed(format!("npm exited with code {n}."))),
+        None => Err(npm_failed("npm was stopped by a signal.".to_owned())),
     }
 }
 
@@ -377,9 +403,16 @@ fn runtime(h: &Host) -> Check {
         ))
     } else {
         match fs::symlink_metadata(dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Outcome::Pass(format!("{} (IGris makes it when it starts)", dir.display()))
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match makeable(dir) {
+                Ok(()) => {
+                    Outcome::Pass(format!("{} (IGris makes it when it starts)", dir.display()))
+                }
+                Err(why) => Outcome::Fail(problem_of(
+                    format!("IGris can't make its runtime folder {}.", dir.display()),
+                    why,
+                    "Set XDG_RUNTIME_DIR to a folder of your own, then run `igris doctor` again.",
+                )),
+            },
             Ok(m) if m.is_dir() && m.uid() == nix::unistd::getuid().as_raw() => {
                 Outcome::Pass(dir.display().to_string())
             }
@@ -405,6 +438,22 @@ fn runtime(h: &Host) -> Check {
         name: "runtime folder",
         outcome,
     }
+}
+
+/// A missing `dir` that IGris can make: the nearest folder above it that exists is one you
+/// can write to.
+fn makeable(dir: &Path) -> Result<(), String> {
+    use nix::unistd::{AccessFlags, access};
+    let above = dir
+        .ancestors()
+        .skip(1)
+        .find(|a| fs::symlink_metadata(a).is_ok())
+        .ok_or_else(|| format!("No folder above {} exists.", dir.display()))?;
+    if !above.is_dir() {
+        return Err(format!("{} isn't a folder.", above.display()));
+    }
+    access(above, AccessFlags::W_OK | AccessFlags::X_OK)
+        .map_err(|e| format!("{} isn't a folder you can write to ({e}).", above.display()))
 }
 
 /// Only whether Claude's login file exists; IGris never opens it.
