@@ -67,8 +67,9 @@ const MACOS_READ: &[&str] = &[
 /// developer folder `xcode-select` chose, named by a link: `/var/select/developer_dir` on
 /// current macOS, `/var/db/xcode_select_link` on older ones. Reaching either goes through
 /// the link `/var` itself. For the task's `read` list: `/var` (a link, so only the link is
-/// readable, not `/private/var`), each of those links that exists, and the folder it names.
-/// Empty elsewhere, or with no such link (the Command Line Tools live under `/Library`,
+/// readable, not `/private/var`), each of those links that exists, and the folder it names;
+/// for a folder inside an app (`<app>/Contents/Developer`), the whole app, whose
+/// `Info.plist` and version files the shim reads too. Empty elsewhere, or with no such link (the Command Line Tools live under `/Library`,
 /// already readable).
 pub fn macos_developer_dir() -> Vec<PathBuf> {
     if !cfg!(target_os = "macos") {
@@ -82,7 +83,13 @@ pub fn macos_developer_dir() -> Vec<PathBuf> {
         let link = Path::new(link);
         if link.is_symlink() {
             out.push(link.to_owned());
-            out.extend(resolved(link).ok().filter(|d| d.is_dir()));
+            if let Some(dir) = resolved(link).ok().filter(|d| d.is_dir()) {
+                let app = dir
+                    .strip_suffix("Contents/Developer")
+                    .ok()
+                    .filter(|a| a.extension().is_some_and(|e| e == "app"));
+                out.push(app.map_or(dir.clone(), Path::to_path_buf));
+            }
         }
     }
     if !out.is_empty() && Path::new("/var").is_symlink() {
