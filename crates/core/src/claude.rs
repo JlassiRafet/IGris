@@ -183,9 +183,17 @@ pub(crate) fn prepare(
     };
     Ok(Launch {
         record: format!(
-            "Claude Code {version} runs inside srt {} ({backend}); login from {}.",
+            "Claude Code {version} runs inside srt {} ({backend}); login from {}.{}",
             srt::VERSION,
-            login.display()
+            login.display(),
+            if version == claude::TESTED_VERSION {
+                String::new()
+            } else {
+                format!(
+                    " IGris was tested with Claude Code {}.",
+                    claude::TESTED_VERSION
+                )
+            }
         ),
         env: vec![
             ("CLAUDE_CONFIG_DIR".into(), config.into_os_string()),
@@ -654,6 +662,42 @@ echo done"#;
             "{}\n"
         );
         assert!(cfg.is_dir() && !cfg.is_symlink());
+    }
+
+    #[test]
+    fn the_record_names_the_tested_version_when_claude_is_newer() {
+        let Some(mut s) = setup("t4-claude") else {
+            return;
+        };
+        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None).unwrap();
+        assert!(
+            launch
+                .record
+                .starts_with("Claude Code 2.1.355 runs inside srt"),
+            "{}",
+            launch.record
+        );
+        assert!(!launch.record.contains("tested with"), "{}", launch.record);
+
+        let newer = s.root.join("claude-newer");
+        fs::write(&newer, "#!/bin/bash\necho '2.1.400 (Claude Code)'\n").unwrap();
+        fs::set_permissions(&newer, fs::Permissions::from_mode(0o755)).unwrap();
+        s.host.claude = Some(newer);
+        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None).unwrap();
+        assert!(
+            launch
+                .record
+                .starts_with("Claude Code 2.1.400 runs inside srt"),
+            "{}",
+            launch.record
+        );
+        assert!(
+            launch
+                .record
+                .ends_with(" IGris was tested with Claude Code 2.1.355."),
+            "{}",
+            launch.record
+        );
     }
 
     #[test]
