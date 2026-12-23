@@ -2,7 +2,14 @@
 //! `igris/<task>`, commits and merges with the repo's hooks off, and removal through
 //! `igris_sandbox::paths::Root`.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+use nix::dir::Dir;
+use nix::errno::Errno;
+use nix::fcntl::{AtFlags, OFlag, openat};
+use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmod, fchmodat, fstat, fstatat};
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -38,6 +45,8 @@ pub enum WorkspaceError {
     BadTaskId(String),
     #[error("{} is a {kind}; only regular files are copied", .path.display())]
     NotAFile { path: PathBuf, kind: &'static str },
+    #[error("the task's base has submodule links, which agents can't be given yet: {0}")]
+    Submodules(String),
 }
 
 pub type Result<T> = std::result::Result<T, WorkspaceError>;
@@ -72,16 +81,87 @@ fn git_code(dir: &Path, args: &[&str]) -> Result<(Option<i32>, String)> {
 }
 
 fn raw(dir: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
+    base_command(dir).args(args).output()
+}
+
+/// git in `dir` with hooks and fsmonitor off (both are commands git would run). `-c` reaches
+/// every git this one starts, nested repos included.
+fn base_command(dir: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C")
         .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ])
         // An inherited GIT_DIR or GIT_INDEX_FILE would point every call at another repo.
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
+        .env_remove("GIT_INDEX_FILE");
+    c
+}
+
+/// git for a task worktree through the host's own records of it, never through the
+/// worktree's `.git`, which the agent can write.
+fn wt_output(wt: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let admin = admin_dir(wt)?;
+    Ok(base_command(wt)
+        .arg(format!("--git-dir={}", admin.display()))
+        .arg(format!("--work-tree={}", wt.display()))
+        .args(args)
+        .output()?)
+}
+
+fn wt_git(wt: &Path, args: &[&str]) -> Result<(Option<i32>, String)> {
+    let out = wt_output(wt, args)?;
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(git_error(args, &out));
+    }
+    Ok((
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
+    ))
+}
+
+fn wt_git_ok(wt: &Path, args: &[&str]) -> Result<String> {
+    let out = wt_output(wt, args)?;
+    if !out.status.success() {
+        return Err(git_error(args, &out));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+}
+
+/// The host's record (`<common dir>/worktrees/<name>`) of task worktree `wt`, found from the
+/// host's side: `wt` must be `<repo>/.igris/worktrees/<task>`, and the record's `gitdir`
+/// must name `wt/.git`.
+fn admin_dir(wt: &Path) -> Result<PathBuf> {
+    let task = wt.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    check_task_id(task)?;
+    let top = wt
+        .ancestors()
+        .nth(3)
+        .ok_or_else(|| WorkspaceError::BadTaskId(task.into()))?;
+    if top.join(WORKTREES).join(task) != wt {
+        return Err(WorkspaceError::BadTaskId(task.into()));
+    }
+    let common = PathBuf::from(git(
+        top,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?);
+    let want = fs::canonicalize(wt)?.join(".git");
+    for entry in fs::read_dir(common.join("worktrees"))? {
+        let admin = entry?.path();
+        match fs::read_to_string(admin.join("gitdir")) {
+            Ok(s) if Path::new(s.trim_end()) == want => return Ok(admin),
+            _ => {}
+        }
+    }
+    Err(WorkspaceError::Git {
+        args: "worktree".into(),
+        stderr: format!("no worktree record for {}", wt.display()),
+    })
 }
 
 /// NUL-separated path list from git (`-z`).
@@ -232,13 +312,532 @@ pub fn single_links(wt: &Path) -> Result<Vec<PathBuf>> {
 /// Commits everything in the worktree with hooks off. Returns the new commit, or `None` when
 /// nothing changed.
 pub fn commit(wt: &Path, message: &str) -> Result<Option<String>> {
+    // No repo of the agent's survives below the root: not committed as a submodule link, and
+    // never stepped into by plain git a person runs in the worktree. First, so a folder the
+    // agent made unlistable doesn't stop it.
+    remove_nested_git(wt)?;
     single_links(wt)?;
-    git(wt, &["add", "-A"])?;
-    if git(wt, &["status", "--porcelain"])?.is_empty() {
+    // Never step into a nested repo: its config is the agent's.
+    wt_git_ok(wt, &["-c", "diff.ignoreSubmodules=all", "add", "-A"])?;
+    if wt_git(wt, &["diff", "--cached", "--quiet"])?.0 == Some(0) {
         return Ok(None);
     }
-    git(wt, &["commit", "-q", "--no-verify", "-m", message])?;
-    Ok(Some(git(wt, &["rev-parse", "HEAD"])?))
+    wt_git_ok(
+        wt,
+        &[
+            "-c",
+            "diff.ignoreSubmodules=all",
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            message,
+        ],
+    )?;
+    Ok(Some(wt_git_ok(wt, &["rev-parse", "HEAD"])?))
+}
+
+/// srt 0.0.83 keeps these names in the working folder unwritable, and leaves empty stand-ins
+/// for missing ones while a child runs: the agent's git shouldn't list them as new.
+const SRT_STAND_INS: &[&str] = &[
+    ".gitconfig",
+    ".gitmodules",
+    ".bashrc",
+    ".bash_profile",
+    ".zshrc",
+    ".zprofile",
+    ".profile",
+    ".ripgreprc",
+    ".mcp.json",
+    ".vscode",
+    ".idea",
+    ".claude/commands",
+    ".claude/agents",
+];
+
+/// Gives the task its own git (D128, D135) at `store` (in the task home, where the sandbox's
+/// `GIT_DIR` points): a repo holding only the history of the task's base commit, on branch
+/// `igris/<task>`, with the worktree as its work tree, an index matching the base, and no
+/// remote, alternates, tags or other branches. The worktree's `.git` stays git's link to the
+/// host's records, so git run in the worktree outside the sandbox never reads the agent's
+/// store; the host never reads it either.
+pub fn agent_store(wt: &Worktree, store: &Path) -> Result<()> {
+    // Only a worktree the host has a record of.
+    admin_dir(&wt.path)?;
+    let top = wt
+        .path
+        .ancestors()
+        .nth(3)
+        .map(Path::to_owned)
+        .unwrap_or_default();
+    let utf8 = |p: &Path| {
+        p.to_str().map(str::to_owned).ok_or_else(|| {
+            WorkspaceError::Io(io::Error::other(format!("{} is not UTF-8", p.display())))
+        })
+    };
+    let (store_arg, wt_arg) = (utf8(store)?, utf8(&wt.path)?);
+    // A person's plain git in the worktree steps into a submodule folder, which the agent
+    // could fill with a repo of its own: such a base isn't given to an agent yet.
+    let links: Vec<String> = git(&top, &["ls-tree", "-r", "-z", &wt.base])?
+        .split('\0')
+        .filter(|e| e.starts_with("160000 "))
+        .filter_map(|e| e.split_once('\t').map(|(_, p)| p.to_owned()))
+        .collect();
+    if !links.is_empty() {
+        return Err(WorkspaceError::Submodules(links.join(", ")));
+    }
+    // A new folder, never one already there: an old store's config is the agent's, and a
+    // link would lead elsewhere.
+    fs::create_dir(store)?;
+    git(&top, &["init", "-q", "--bare", "--template=", &store_arg])?;
+    let in_store = |args: &[&str], work_tree: bool| -> Result<()> {
+        let mut c = base_command(&top);
+        c.arg(format!("--git-dir={store_arg}"));
+        if work_tree {
+            c.arg(format!("--work-tree={wt_arg}"));
+        }
+        let out = c.args(args).output()?;
+        if !out.status.success() {
+            return Err(git_error(args, &out));
+        }
+        Ok(())
+    };
+    let top_arg = utf8(&top)?;
+    let refspec = format!("{}:refs/heads/{}", wt.base, wt.branch);
+    in_store(&["config", "core.bare", "false"], false)?;
+    in_store(&["config", "core.worktree", &wt_arg], false)?;
+    in_store(&["fetch", "-q", "--no-tags", &top_arg, &refspec], false)?;
+    in_store(
+        &["symbolic-ref", "HEAD", &format!("refs/heads/{}", wt.branch)],
+        false,
+    )?;
+    in_store(&["read-tree", &wt.base], true)?;
+    // Commits made inside the sandbox stay there; IGris makes the task's real commit.
+    in_store(&["config", "user.name", "IGris task"], false)?;
+    in_store(&["config", "user.email", "task@igris.invalid"], false)?;
+    let root = Root::open(store)?;
+    root.create_dir_all(Path::new("info"))?;
+    let mut exclude = String::new();
+    for name in SRT_STAND_INS {
+        exclude.push_str(&format!("/{name}\n"));
+    }
+    io::Write::write_all(
+        &mut root.write(Path::new("info/exclude"))?,
+        exclude.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// Removes what would make plain git a person runs in a subfolder of the worktree read a repo
+/// of the agent's, and returns the paths removed, sorted: every entry named `.git` in any
+/// letter case below the root (files, folders and links, never a link's target; at the root,
+/// all but `.git` itself, git's link to the host's records), and the `HEAD` of any folder git
+/// could take for a repo by its shape (`HEAD` beside `objects`, `refs` or `commondir` of any
+/// kind). Walks by descriptor, so no path is too long, never into folder links, and makes
+/// folders the owner can't list, enter or change so first. One failure doesn't stop the rest:
+/// the first is returned once all else is done. Best effort for a folder the agent wrote
+/// (D137): run after the agent has exited.
+pub fn remove_nested_git(wt: &Path) -> Result<Vec<PathBuf>> {
+    walk(wt, None)
+}
+
+/// For the walk after a run: the worktree's real path, and the worktree, whose base commit
+/// says which links were there before the agent.
+struct Links<'a> {
+    root: PathBuf,
+    wt: &'a Worktree,
+}
+
+fn walk(wt: &Path, links: Option<&Links>) -> Result<Vec<PathBuf>> {
+    let fd = nix::fcntl::open(wt, dir_flags(), Mode::empty()).map_err(io::Error::from)?;
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+    clean(fd, wt, links, &mut found, &mut errors);
+    found.sort();
+    match errors.into_iter().next() {
+        Some(e) => Err(e.into()),
+        None => Ok(found),
+    }
+}
+
+/// The cleanup to run after every agent run, failed ones too, before anything else reads the
+/// worktree (D137, D139): what `remove_nested_git` removes, and every link in the worktree
+/// that leads out of it, to a folder, a file or a path that doesn't exist yet (any of them
+/// can become a repo an agent made later), so plain git a person runs through such a link
+/// never reads one. Kept: links that stay inside the worktree, and links the base commit
+/// already has with the same target. Returns the paths removed, sorted.
+pub fn clean_after_run(wt: &Worktree) -> Result<Vec<PathBuf>> {
+    let links = Links {
+        root: wt.path.canonicalize()?,
+        wt,
+    };
+    walk(&wt.path, Some(&links))
+}
+
+fn dir_flags() -> OFlag {
+    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+}
+
+fn is_dir(parent: BorrowedFd, name: &OsStr) -> bool {
+    fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .is_ok_and(|st| SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR)
+}
+
+/// Opens folder `name` beneath `parent` (never a link), giving its owner full access first if
+/// that's what stops it. Only called after `is_dir`, with the agent gone.
+fn open_child(parent: BorrowedFd, name: &OsStr) -> nix::Result<OwnedFd> {
+    match openat(parent, name, dir_flags(), Mode::empty()) {
+        Err(Errno::EACCES) => {
+            let st = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+            let mode = Mode::from_bits_truncate(st.st_mode) | Mode::S_IRWXU;
+            fchmodat(parent, name, mode, FchmodatFlags::NoFollowSymlink)
+                .or_else(|_| fchmodat(parent, name, mode, FchmodatFlags::FollowSymlink))?;
+            openat(parent, name, dir_flags(), Mode::empty())
+        }
+        r => r,
+    }
+}
+
+fn own(fd: &OwnedFd) -> nix::Result<()> {
+    let mode = Mode::from_bits_truncate(fstat(fd)?.st_mode);
+    if !mode.contains(Mode::S_IRWXU) {
+        fchmod(fd, mode | Mode::S_IRWXU)?;
+    }
+    Ok(())
+}
+
+/// The folder's entries, read once through its own descriptor (no shared copy of it), and
+/// the folder, whose descriptor the caller goes on using.
+fn list(fd: OwnedFd) -> nix::Result<(Dir, Vec<OsString>)> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut dir = Dir::from_fd(fd)?;
+    let names = dir
+        .iter()
+        .map(|e| e.map(|e| OsStr::from_bytes(e.file_name().to_bytes()).to_owned()))
+        .filter(|n| !matches!(n.as_ref().map(|n| n.as_bytes()), Ok(b".") | Ok(b"..")))
+        .collect::<nix::Result<_>>()?;
+    Ok((dir, names))
+}
+
+/// One folder of the walk: its entries, read once, and how far the walk got through them.
+struct Level {
+    path: PathBuf,
+    names: Vec<OsString>,
+    next: usize,
+    /// The folder's device and inode, to check the way back up leads to it.
+    id: (u64, u64),
+    /// Everything in it goes, then the folder itself (inside a `.git` folder).
+    removing: bool,
+    /// The folder is a `.git` folder: named in the result once it's gone.
+    report: bool,
+}
+
+fn identity(dir: &Dir) -> nix::Result<(u64, u64)> {
+    let st = fstat(dir)?;
+    // `st_dev` is signed on macOS.
+    #[allow(clippy::unnecessary_cast)]
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
+/// Gives the folder's owner full access, lists it, and keeps it as the current folder.
+fn enter(fd: OwnedFd, path: PathBuf, removing: bool, report: bool) -> nix::Result<(Dir, Level)> {
+    own(&fd)?;
+    let (dir, names) = list(fd)?;
+    let id = identity(&dir)?;
+    let level = Level {
+        path,
+        names,
+        next: 0,
+        id,
+        removing,
+        report,
+    };
+    Ok((dir, level))
+}
+
+/// The walk behind `remove_nested_git` and `clean_after_run`. It holds one folder open at a
+/// time, going back up through `..` (checked against the folder it left), so no depth is too
+/// deep; it runs with the agent gone, so nothing moves the folders meanwhile.
+fn clean(
+    fd: OwnedFd,
+    root: &Path,
+    links: Option<&Links>,
+    found: &mut Vec<PathBuf>,
+    errors: &mut Vec<io::Error>,
+) {
+    let (mut cur, first) = match enter(fd, root.to_owned(), false, false) {
+        Ok(l) => l,
+        Err(e) => return fail(errors, e, root),
+    };
+    let mut stack = vec![first];
+    while let Some(top) = stack.last_mut() {
+        if top.next == top.names.len() {
+            let done = stack.pop().expect("a level");
+            let Some(parent) = stack.last() else { break };
+            let up = openat(cur.as_fd(), "..", dir_flags(), Mode::empty())
+                .and_then(Dir::from_fd)
+                .and_then(|d| match identity(&d)? == parent.id {
+                    true => Ok(d),
+                    false => Err(Errno::ESTALE),
+                });
+            cur = match up {
+                Ok(d) => d,
+                // Lost the way back up: stop rather than act on the wrong folder.
+                Err(e) => return fail(errors, e, &parent.path),
+            };
+            if done.removing {
+                let name = done.path.file_name().expect("a named folder");
+                match unlinkat(cur.as_fd(), name, UnlinkatFlags::RemoveDir) {
+                    Ok(()) if done.report => found.push(done.path),
+                    // Already gone: something else removed it after the listing.
+                    Ok(()) | Err(Errno::ENOENT) => {}
+                    Err(e) => fail(errors, e, &done.path),
+                }
+            }
+            continue;
+        }
+        let name = top.names[top.next].clone();
+        top.next += 1;
+        let at = top.path.join(&name);
+        let dir = cur.as_fd();
+        let removing = top.removing;
+        let is_git = name.eq_ignore_ascii_case(".git") && !(stack.len() == 1 && name == ".git");
+        let descend = if removing || is_git {
+            if is_dir(dir, &name) {
+                Some((true, is_git && !removing))
+            } else {
+                match unlinkat(dir, name.as_os_str(), UnlinkatFlags::NoRemoveDir) {
+                    Ok(()) if !removing => found.push(at.clone()),
+                    Ok(()) | Err(Errno::ENOENT) => {}
+                    Err(e) => fail(errors, e, &at),
+                }
+                None
+            }
+        } else if let Some(links) = links
+            && is_link(dir, &name)
+        {
+            if leaves(&at, links) {
+                match unlinkat(dir, name.as_os_str(), UnlinkatFlags::NoRemoveDir) {
+                    Ok(()) => found.push(at.clone()),
+                    Err(e) => fail(errors, e, &at),
+                }
+            }
+            None
+        } else if is_dir(dir, &name) {
+            Some((false, false))
+        } else {
+            None
+        };
+        let Some((removing, report)) = descend else {
+            continue;
+        };
+        let child = open_child(dir, &name).and_then(|fd| enter(fd, at.clone(), removing, report));
+        match child {
+            Ok((d, mut level)) => {
+                if !removing {
+                    bare_head(&d, root, &mut level, found, errors);
+                }
+                cur = d;
+                stack.push(level);
+            }
+            Err(e) => fail(errors, e, &at),
+        }
+    }
+}
+
+/// Takes `HEAD` from a folder git could take for a repo by its shape: `HEAD` (not a folder)
+/// beside `objects`, `refs` or `commondir` of any kind, each name in any letter case (a
+/// case-insensitive disk opens `head` as `HEAD`), unless the folder is the user's own: the
+/// commit tracks it and nothing in it changed (a test fixture).
+fn bare_head(
+    dir: &Dir,
+    root: &Path,
+    level: &mut Level,
+    found: &mut Vec<PathBuf>,
+    errors: &mut Vec<io::Error>,
+) {
+    let has = |n: &str| level.names.iter().any(|x| x.eq_ignore_ascii_case(n));
+    if !(has("objects") || has("refs") || has("commondir")) {
+        return;
+    }
+    let heads: Vec<OsString> = level
+        .names
+        .iter()
+        .filter(|n| n.eq_ignore_ascii_case("HEAD") && !is_dir(dir.as_fd(), n))
+        .cloned()
+        .collect();
+    if heads.is_empty() || untouched(root, &level.path) {
+        return;
+    }
+    for name in heads {
+        let at = level.path.join(&name);
+        match unlinkat(dir.as_fd(), name.as_os_str(), UnlinkatFlags::NoRemoveDir) {
+            Ok(()) => found.push(at),
+            Err(Errno::ENOENT) => {}
+            Err(e) => fail(errors, e, &at),
+        }
+        level.names.retain(|n| *n != name);
+    }
+}
+
+/// Whether worktree `root`'s commit tracks folder `path` and nothing in it changed, judged
+/// by IGris's own git through the host's record: each tracked file there hashes, as git
+/// would store it, to the committed blob (not git's quick check of sizes and times, which
+/// the user's config can loosen), each tracked link reads its committed target, no other
+/// link lies on the way, and nothing new or ignored is there. Anything else, or any doubt,
+/// counts as changed.
+fn untouched(root: &Path, path: &Path) -> bool {
+    let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
+        return false;
+    };
+    let tree = [
+        "--literal-pathspecs",
+        "ls-tree",
+        "-r",
+        "-z",
+        "HEAD",
+        "--",
+        rel,
+    ];
+    let Ok(listing) = wt_git_ok(root, &tree) else {
+        return false;
+    };
+    if listing.is_empty() {
+        return false;
+    }
+    let (mut files, mut oids) = (Vec::new(), Vec::new());
+    for entry in listing.split('\0').filter(|e| !e.is_empty()) {
+        let Some((meta, file)) = entry.split_once('\t') else {
+            return false;
+        };
+        let meta: Vec<&str> = meta.split(' ').collect();
+        if meta.len() != 3 {
+            return false;
+        }
+        let full = root.join(file);
+        let linked_above = full
+            .ancestors()
+            .skip(1)
+            .take_while(|a| a.starts_with(path))
+            .any(|a| fs::symlink_metadata(a).map_or(true, |m| m.file_type().is_symlink()));
+        if linked_above {
+            return false;
+        }
+        match meta[0] {
+            "100644" | "100755" => {
+                if fs::symlink_metadata(&full).map_or(true, |m| !m.is_file()) {
+                    return false;
+                }
+                files.push(file.to_owned());
+                oids.push(meta[2].to_owned());
+            }
+            "120000" => {
+                let target = wt_git_ok(root, &["cat-file", "blob", meta[2]]);
+                let same =
+                    fs::read_link(&full).is_ok_and(|t| target.is_ok_and(|b| Path::new(&b) == t));
+                if !same {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    // As `git add` would store them (line endings and the like applied), in batches.
+    for (files, oids) in files.chunks(200).zip(oids.chunks(200)) {
+        let mut hash = vec!["hash-object", "--"];
+        hash.extend(files.iter().map(String::as_str));
+        let same =
+            wt_git_ok(root, &hash).is_ok_and(|o| o.lines().eq(oids.iter().map(String::as_str)));
+        if !same {
+            return false;
+        }
+    }
+    let status = [
+        "--literal-pathspecs",
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+        "--ignored",
+        "--",
+        rel,
+    ];
+    wt_git_ok(root, &status).is_ok_and(|o| o.is_empty())
+}
+
+fn is_link(parent: BorrowedFd, name: &OsStr) -> bool {
+    fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .is_ok_and(|st| SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFLNK)
+}
+
+/// Whether the link at `at` leads out of the worktree (or can't be followed), and isn't one
+/// the base commit has with the same target.
+fn leaves(at: &Path, links: &Links) -> bool {
+    let mut hops = 40;
+    let out = match follow(at, &mut hops) {
+        Some(t) if t.starts_with(&links.root) => false,
+        Some(_) | None => true,
+    };
+    out && !in_base(links.wt, at)
+}
+
+/// Whether the base commit has a link at `at`'s place reading exactly what `at` reads.
+fn in_base(wt: &Worktree, at: &Path) -> bool {
+    let (Some(rel), Ok(target)) = (
+        at.strip_prefix(&wt.path).ok().and_then(Path::to_str),
+        fs::read_link(at),
+    ) else {
+        return false;
+    };
+    let args = ["--literal-pathspecs", "ls-tree", "-z", &wt.base, "--", rel];
+    let Ok(entry) = wt_git_ok(&wt.path, &args) else {
+        return false;
+    };
+    let Some((meta, path)) = entry.trim_end_matches('\0').split_once('\t') else {
+        return false;
+    };
+    let meta: Vec<&str> = meta.split(' ').collect();
+    if path != rel || meta.len() != 3 || meta[0] != "120000" {
+        return false;
+    }
+    wt_git_ok(&wt.path, &["cat-file", "blob", meta[2]]).is_ok_and(|t| Path::new(&t) == target)
+}
+
+/// The path `p` leads to, every link on the way followed, where its end may not exist yet:
+/// the part that exists, resolved, then the rest as written. `None` past 40 links or when a
+/// part can't be read.
+fn follow(p: &Path, hops: &mut u32) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::from("/");
+    for c in p.components() {
+        match c {
+            Component::RootDir => out = PathBuf::from("/"),
+            Component::CurDir => {}
+            // `out` holds no links, so its parent is the real one.
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(n) => {
+                let next = out.join(n);
+                match fs::symlink_metadata(&next) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        *hops = hops.checked_sub(1)?;
+                        let t = fs::read_link(&next).ok()?;
+                        out = follow(&out.join(t), hops)?;
+                    }
+                    Ok(_) => out = next,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => out = next,
+                    Err(_) => return None,
+                }
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn fail(errors: &mut Vec<io::Error>, e: nix::Error, at: &Path) {
+    errors.push(io::Error::other(format!("{}: {e}", at.display())));
 }
 
 /// Commits only `path` (for example `igris.toml`), leaving anything else the user staged

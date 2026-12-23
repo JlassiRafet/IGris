@@ -45,6 +45,10 @@ const LINUX_READ: &[&str] = &[
     "/etc/ld.so.cache",
 ];
 
+/// The task's own git store, relative to the task home: the child's `GIT_DIR`, with the
+/// worktree as `GIT_WORK_TREE` (D135).
+pub const GIT_STORE: &str = ".igris-git";
+
 /// srt 0.0.83 validates its settings with zod 3, which walks every element of a list before
 /// any size check (GHSA-mrhx-c7xc-m3w5). IGris writes the file, and keeps it small: at most
 /// `MAX_LIST` entries in any list it fills, and `MAX_SETTINGS` bytes in all.
@@ -62,6 +66,42 @@ const MACOS_READ: &[&str] = &[
     "/dev",
     "/private/var/db/dyld",
 ];
+
+/// macOS's `/usr/bin/git` (and other developer tools) is a shim that runs the tool from the
+/// developer folder `xcode-select` chose, named by a link: `/var/select/developer_dir` on
+/// current macOS, `/var/db/xcode_select_link` on older ones. Reaching either goes through
+/// the link `/var` itself. For the task's `read` list: `/var` (a link, so only the link is
+/// readable, not `/private/var`), each of those links that exists, and the folder it names;
+/// for a folder inside an app (`<app>/Contents/Developer`), the whole app, whose
+/// `Info.plist` and version files the shim reads too. Empty elsewhere, or with no such link (the Command Line Tools live under `/Library`,
+/// already readable).
+pub fn macos_developer_dir() -> Vec<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for link in [
+        "/private/var/select/developer_dir",
+        "/private/var/db/xcode_select_link",
+    ] {
+        let link = Path::new(link);
+        if link.is_symlink() {
+            out.push(link.to_owned());
+            if let Some(dir) = resolved(link).ok().filter(|d| d.is_dir()) {
+                let app = Some(&dir)
+                    .filter(|d| d.ends_with("Contents/Developer"))
+                    .and_then(|d| d.ancestors().nth(2))
+                    .filter(|a| a.extension().is_some_and(|e| e == "app"));
+                out.push(app.map_or(dir.clone(), Path::to_path_buf));
+            }
+        }
+    }
+    if !out.is_empty() && Path::new("/var").is_symlink() {
+        out.insert(0, PathBuf::from("/var"));
+    }
+    out.dedup();
+    out
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
@@ -145,6 +185,8 @@ impl Policy {
                 )));
             }
         }
+        let mut deny_write = vec![self.worktree.join(".git")];
+        deny_write.extend(self.deny_write.iter().cloned());
         let mut network = json!({
             "allowedDomains": self.hosts,
             "deniedDomains": [],
@@ -156,7 +198,8 @@ impl Policy {
                 "denyRead": deny_read,
                 "allowRead": strings(&read)?,
                 "allowWrite": strings(&[&*self.worktree, &req, &*self.home])?,
-                "denyWrite": strings(&self.deny_write.iter().map(PathBuf::as_path).collect::<Vec<_>>())?,
+                // The worktree's `.git` is git's link to the host's records: never the agent's.
+                "denyWrite": strings(&deny_write.iter().map(PathBuf::as_path).collect::<Vec<_>>())?,
             },
         });
         if !self.masked.is_empty() {
@@ -207,6 +250,8 @@ impl Policy {
             ("XDG_RUNTIME_DIR", h(".run")),
             ("TMPDIR", h("tmp")),
             ("PATH", "/usr/bin:/bin".into()),
+            ("GIT_DIR", h(GIT_STORE)),
+            ("GIT_WORK_TREE", self.worktree.clone()),
         ];
         env.extend(self.time_zone().map(|tz| ("TZ", tz)));
         env

@@ -812,8 +812,10 @@ version = "0.3.0"
 dependencies = [
  "igris-contracts",
  "igris-sandbox",
+ "nix 0.32.0",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

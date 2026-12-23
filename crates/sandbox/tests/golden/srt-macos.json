@@ -27,7 +27,7 @@
       "/run/igris/mailbox/t1/req",
       "/data/igris/tasks/t1/home"
     ],
-    "denyWrite": ["/data/igris/tasks/t1/home/.agent/settings.json"]
+    "denyWrite": ["/repo/.igris/worktrees/t1/.git", "/data/igris/tasks/t1/home/.agent/settings.json"]
   },
   "credentials": {
     "envVars": [
