@@ -53,6 +53,8 @@ $ igris
 
 The agent works in its own git worktree under `.igris/worktrees/` (which IGris adds to `.git/info/exclude`), and IGris commits its change to a new branch. Your checkout is left as it was until you land.
 
+**Don't run git inside a task's worktree.** Its files are the agent's, and an agent can leave a repo there whose settings run commands when you run git in that folder. IGris's own git never reads them, and after each run IGris removes the repos it finds, but that is best effort. Look at a task's changes through IGris (or `git log -p igris/<task>` in your own checkout), and consider `git config --global safe.bareRepository explicit`.
+
 **Cards.** When IGris needs your answer, a card appears above the input. Nothing is ever answered for you:
 
 1. press Ctrl+N, or click the card, to give it focus (↑/↓ move between cards);

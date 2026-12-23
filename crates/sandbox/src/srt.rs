@@ -45,6 +45,10 @@ const LINUX_READ: &[&str] = &[
     "/etc/ld.so.cache",
 ];
 
+/// The task's own git store, relative to the task home: the child's `GIT_DIR`, with the
+/// worktree as `GIT_WORK_TREE` (D135).
+pub const GIT_STORE: &str = ".igris-git";
+
 /// srt 0.0.83 validates its settings with zod 3, which walks every element of a list before
 /// any size check (GHSA-mrhx-c7xc-m3w5). IGris writes the file, and keeps it small: at most
 /// `MAX_LIST` entries in any list it fills, and `MAX_SETTINGS` bytes in all.
@@ -145,6 +149,8 @@ impl Policy {
                 )));
             }
         }
+        let mut deny_write = vec![self.worktree.join(".git")];
+        deny_write.extend(self.deny_write.iter().cloned());
         let mut network = json!({
             "allowedDomains": self.hosts,
             "deniedDomains": [],
@@ -156,7 +162,8 @@ impl Policy {
                 "denyRead": deny_read,
                 "allowRead": strings(&read)?,
                 "allowWrite": strings(&[&*self.worktree, &req, &*self.home])?,
-                "denyWrite": strings(&self.deny_write.iter().map(PathBuf::as_path).collect::<Vec<_>>())?,
+                // The worktree's `.git` is git's link to the host's records: never the agent's.
+                "denyWrite": strings(&deny_write.iter().map(PathBuf::as_path).collect::<Vec<_>>())?,
             },
         });
         if !self.masked.is_empty() {
@@ -207,6 +214,8 @@ impl Policy {
             ("XDG_RUNTIME_DIR", h(".run")),
             ("TMPDIR", h("tmp")),
             ("PATH", "/usr/bin:/bin".into()),
+            ("GIT_DIR", h(GIT_STORE)),
+            ("GIT_WORK_TREE", self.worktree.clone()),
         ];
         env.extend(self.time_zone().map(|tz| ("TZ", tz)));
         env

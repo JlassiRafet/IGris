@@ -10,10 +10,12 @@ publish = false
 [dependencies]
 igris-contracts = { path = "../contracts" }
 igris-sandbox = { path = "../sandbox" }
+nix = { version = "0.32.0", features = ["dir", "fs"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio = { version = "1.54.2", default-features = false, features = ["io-util", "macros", "process", "rt", "time"] }
 
 [lints]
 workspace = true
