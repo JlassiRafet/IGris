@@ -462,11 +462,10 @@ fn walk(wt: &Path, links: Option<&Links>) -> Result<Vec<PathBuf>> {
 
 /// The cleanup to run after every agent run, failed ones too, before anything else reads the
 /// worktree (D137, D139): what `remove_nested_git` removes, and every link in the worktree
-/// that leads out of it to a folder, or to a path that doesn't exist yet, so plain git a
-/// person runs through such a link never reads a repo an agent left there. Kept: links that
-/// stay inside the worktree, links to files (git can't run in a file), and links the base
-/// commit already has with the same target. Where a link leads is judged whether its end
-/// exists yet or not. Returns the paths removed, sorted.
+/// that leads out of it, to a folder, a file or a path that doesn't exist yet (any of them
+/// can become a repo an agent made later), so plain git a person runs through such a link
+/// never reads one. Kept: links that stay inside the worktree, and links the base commit
+/// already has with the same target. Returns the paths removed, sorted.
 pub fn clean_after_run(wt: &Worktree) -> Result<Vec<PathBuf>> {
     let links = Links {
         root: wt.path.canonicalize()?,
@@ -636,7 +635,7 @@ fn clean(
         match child {
             Ok((d, mut level)) => {
                 if !removing {
-                    bare_head(&d, &mut level, found, errors);
+                    bare_head(&d, root, &mut level, found, errors);
                 }
                 cur = d;
                 stack.push(level);
@@ -647,12 +646,20 @@ fn clean(
 }
 
 /// Takes `HEAD` from a folder git could take for a repo by its shape: `HEAD` (not a folder)
-/// beside `objects`, `refs` or `commondir` of any kind.
-fn bare_head(dir: &Dir, level: &mut Level, found: &mut Vec<PathBuf>, errors: &mut Vec<io::Error>) {
+/// beside `objects`, `refs` or `commondir` of any kind, unless the base commit tracks the
+/// folder and nothing in it changed (a test fixture of the user's).
+fn bare_head(
+    dir: &Dir,
+    root: &Path,
+    level: &mut Level,
+    found: &mut Vec<PathBuf>,
+    errors: &mut Vec<io::Error>,
+) {
     let has = |n: &str| level.names.iter().any(|x| x == n);
     if has("HEAD")
         && (has("objects") || has("refs") || has("commondir"))
         && !is_dir(dir.as_fd(), OsStr::new("HEAD"))
+        && !untouched(root, &level.path)
     {
         let at = level.path.join("HEAD");
         match unlinkat(dir.as_fd(), "HEAD", UnlinkatFlags::NoRemoveDir) {
@@ -663,19 +670,40 @@ fn bare_head(dir: &Dir, level: &mut Level, found: &mut Vec<PathBuf>, errors: &mu
     }
 }
 
+/// Whether the base tracks folder `path` of worktree `root` and nothing in it changed:
+/// nothing modified, deleted, new or ignored there, by IGris's own git through the host's
+/// record. Anything else, or any doubt, counts as changed.
+fn untouched(root: &Path, path: &Path) -> bool {
+    let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
+        return false;
+    };
+    let tracked = ["--literal-pathspecs", "ls-files", "-z", "--", rel];
+    let status = [
+        "--literal-pathspecs",
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+        "--ignored",
+        "--",
+        rel,
+    ];
+    wt_git_ok(root, &tracked).is_ok_and(|o| !o.is_empty())
+        && wt_git_ok(root, &status).is_ok_and(|o| o.is_empty())
+}
+
 fn is_link(parent: BorrowedFd, name: &OsStr) -> bool {
     fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)
         .is_ok_and(|st| SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFLNK)
 }
 
-/// Whether the link at `at` leads out of the worktree to a folder or to nothing yet (or
-/// can't be followed), and isn't one the base commit has with the same target.
+/// Whether the link at `at` leads out of the worktree (or can't be followed), and isn't one
+/// the base commit has with the same target.
 fn leaves(at: &Path, links: &Links) -> bool {
     let mut hops = 40;
     let out = match follow(at, &mut hops) {
         Some(t) if t.starts_with(&links.root) => false,
-        Some(t) => !fs::metadata(&t).is_ok_and(|m| !m.is_dir()),
-        None => true,
+        Some(_) | None => true,
     };
     out && !in_base(links.wt, at)
 }

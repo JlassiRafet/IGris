@@ -933,15 +933,16 @@ fn links_leading_out_of_the_worktree_are_removed_after_a_run() {
     symlink(home.join("missing"), w.join("gone")).unwrap();
     symlink(r.root.join("elsewhere/missing"), w.join("nowhere")).unwrap();
     symlink(r.root.join("elsewhere"), w.join("other")).unwrap();
-    // These stay: links within the worktree, and one to a file outside it (git can't run
-    // in a file).
+    // A link to a file outside goes too: an agent could swap the file for a repo later.
+    symlink(home.join("evil/x"), w.join("deep/er/file")).unwrap();
+    // These stay: links within the worktree.
     symlink(w.join("deep"), w.join("inside")).unwrap();
     symlink("../../deep", w.join("deep/er/up")).unwrap();
-    symlink(home.join("evil/x"), w.join("deep/er/file")).unwrap();
     let removed = clean_after_run(&wt).unwrap();
     let mut want: Vec<PathBuf> = [
         "above",
         "chain",
+        "deep/er/file",
         "docs",
         "gone",
         "next-door",
@@ -958,7 +959,7 @@ fn links_leading_out_of_the_worktree_are_removed_after_a_run() {
     for p in &want {
         assert!(fs::symlink_metadata(p).is_err(), "{} survived", p.display());
     }
-    for p in ["inside", "deep/er/up", "deep/er/file"] {
+    for p in ["inside", "deep/er/up"] {
         assert!(fs::symlink_metadata(w.join(p)).is_ok(), "{p} was removed");
     }
     person_git(w, &["status"]);
@@ -1010,9 +1011,11 @@ fn a_link_into_another_tasks_folder_that_leads_nowhere_yet_is_removed() {
     symlink(homes.join("other-task/later"), r.root.join("hop")).unwrap();
     symlink(r.root.join("hop/x"), w.join("chain")).unwrap();
     fs::write(r.root.join("a-file"), "f\n").unwrap();
-    symlink(r.root.join("a-file"), w.join("kept")).unwrap();
+    symlink(r.root.join("a-file"), w.join("to-file")).unwrap();
+    fs::write(w.join("a-file"), "f\n").unwrap();
+    symlink("a-file", w.join("kept")).unwrap();
     let removed = clean_after_run(&wt).unwrap();
-    let mut want: Vec<PathBuf> = ["abs", "chain", "deeper", "rel"]
+    let mut want: Vec<PathBuf> = ["abs", "chain", "deeper", "rel", "to-file"]
         .iter()
         .map(|p| w.join(p))
         .collect();
@@ -1069,4 +1072,32 @@ fn links_the_base_commit_already_has_stay_unless_the_agent_changed_them() {
     let removed = clean_after_run(&wt).unwrap();
     assert_eq!(removed, [w.join("ext2"), w.join("mine")]);
     assert!(w.join("ext").is_symlink() && w.join("sub/ext3").is_symlink());
+}
+
+#[test]
+fn a_tracked_folder_shaped_like_a_repo_is_left_alone_until_something_in_it_changes() {
+    // A test fixture the base already tracks is the user's, and committing an untouched
+    // worktree changes nothing.
+    let r = repo();
+    for p in [
+        "fixture/HEAD",
+        "fixture/objects/x",
+        "fixture/refs/y",
+        "other/HEAD",
+    ] {
+        let p = r.repo.join(p);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "ref: refs/heads/main\n").unwrap();
+    }
+    fs::create_dir_all(r.repo.join("other/refs")).unwrap();
+    fs::write(r.repo.join("other/refs/z"), "z\n").unwrap();
+    sh_git(&r.repo, &["add", "-A"]);
+    sh_git(&r.repo, &["commit", "-q", "-m", "fixtures"]);
+    let wt = with_store(&r, "fix-1a2b");
+    assert_eq!(remove_nested_git(&wt.path).unwrap(), Vec::<PathBuf>::new());
+    assert_eq!(commit(&wt.path, "task: nothing").unwrap(), None);
+    // Once the agent writes in one of them, its `HEAD` goes, as for any repo it made.
+    fs::write(wt.path.join("other/config"), "[core]\n\tfsmonitor = /x\n").unwrap();
+    assert_eq!(clean_after_run(&wt).unwrap(), [wt.path.join("other/HEAD")]);
+    assert!(wt.path.join("fixture/HEAD").is_file());
 }
