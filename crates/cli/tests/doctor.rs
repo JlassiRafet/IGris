@@ -405,6 +405,16 @@ fn a_runtime_folder_too_deep_for_the_socket_is_a_cross() {
 /// `igris doctor` in a pseudo-terminal, with `extra` on top of the host's environment;
 /// `answer` is typed once the question shows.
 fn doctor_in_a_terminal(h: &Host, extra: &[(&str, &OsStr)], answer: &str) -> (u32, String) {
+    doctor_in_a_terminal_with_umask(h, extra, answer, "022")
+}
+
+/// [`doctor_in_a_terminal`], started with this umask.
+fn doctor_in_a_terminal_with_umask(
+    h: &Host,
+    extra: &[(&str, &OsStr)],
+    answer: &str,
+    umask: &str,
+) -> (u32, String) {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 50,
@@ -413,8 +423,13 @@ fn doctor_in_a_terminal(h: &Host, extra: &[(&str, &OsStr)], answer: &str) -> (u3
             pixel_height: 0,
         })
         .unwrap();
-    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_igris"));
-    cmd.arg("doctor");
+    let mut cmd = CommandBuilder::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "umask \"$0\" && exec \"$1\" doctor",
+        umask,
+        env!("CARGO_BIN_EXE_igris"),
+    ]);
     cmd.env_clear();
     for (k, v) in h.env() {
         cmd.env(k, v);
@@ -517,6 +532,29 @@ fn a_failed_npm_is_a_cross_with_its_fix() {
     let after = out.split("[y/N]").nth(1).unwrap();
     assert!(after.contains("✗ srt couldn't be installed"), "{out}");
     assert!(after.contains("npm exited with"), "{out}");
+}
+
+#[test]
+fn npm_installs_srt_with_files_only_their_owner_can_write_whatever_the_umask() {
+    let Some(pinned) = pinned_srt() else { return };
+    let h = Host::new();
+    let mark = h.path("npm-umask");
+    // npm makes files by the umask it's given; record it, then lay the tree out.
+    h.tool(
+        "npm",
+        &format!(
+            "umask > '{mark}'\n/bin/cp -a '{modules}' node_modules || exit 7",
+            mark = mark.display(),
+            modules = pinned.join("node_modules").display()
+        ),
+    );
+    let (code, out) = doctor_in_a_terminal_with_umask(&h, &[], "y\r", "000");
+    assert_eq!(fs::read_to_string(&mark).unwrap().trim(), "0077", "{out}");
+    let after = out.split("[y/N]").nth(1).unwrap();
+    assert!(
+        after.contains(&format!("✓ srt: 0.0.83 in {}", h.srt_dir().display())),
+        "{code}: {out}"
+    );
 }
 
 #[test]

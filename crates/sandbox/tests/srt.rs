@@ -495,6 +495,19 @@ fn a_pinned_srt_reached_through_a_link_or_writable_by_others_is_refused() {
     assert!(e.to_string().contains("others can write"), "{e}");
     fs::set_permissions(&zod, fs::Permissions::from_mode(0o755)).unwrap();
     srt::installed(&good).unwrap();
+
+    // The same one level up: node_modules itself, and the srt folder.
+    for d in [good.join("node_modules"), good.clone()] {
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o777)).unwrap();
+        let e = srt::installed(&good).unwrap_err();
+        assert!(
+            e.to_string().contains("others can write"),
+            "{}: {e}",
+            d.display()
+        );
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    srt::installed(&good).unwrap();
 }
 
 // ---- the command -------------------------------------------------------------------------

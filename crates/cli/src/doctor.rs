@@ -16,6 +16,7 @@ use igris_core::text::clean;
 use igris_sandbox::host::{self, Userns};
 use igris_sandbox::paths::Root;
 use igris_sandbox::srt::{self, Os};
+use nix::sys::stat::{Mode, umask};
 
 use crate::out::{colour, paint, problem, problem_of};
 
@@ -259,6 +260,15 @@ fn srt_check(h: &Host, installed: bool) -> Check {
 /// Writes the pinned `package.json` and lockfile built into igris to `<data>/srt`, beneath
 /// IGris's data folder and never through a link out of it, then runs `npm ci` there.
 fn install(paths: &Paths) -> Result<(), Problem> {
+    // The folders IGris makes and the files npm makes follow the umask; srt's must be
+    // writable by their owner only, or the check after the install refuses them.
+    let was = umask(Mode::from_bits_truncate(0o077));
+    let done = install_owner_only(paths);
+    umask(was);
+    done
+}
+
+fn install_owner_only(paths: &Paths) -> Result<(), Problem> {
     let dir = paths.srt();
     let npm_failed = |why: String| {
         problem_of(

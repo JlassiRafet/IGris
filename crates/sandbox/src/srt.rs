@@ -302,11 +302,19 @@ pub fn prepare_home(home: &Root) -> io::Result<()> {
 /// both files as built into IGris, and `dir/node_modules` exactly the files npm installs
 /// from them ([`TREE_SHA256`]): nothing edited, missing or added.
 pub fn installed(dir: &Path) -> io::Result<Srt> {
+    use std::os::unix::fs::PermissionsExt;
     let modules = dir.join("node_modules");
     for d in [dir, &modules] {
-        if fs::symlink_metadata(d)?.is_symlink() {
+        let m = fs::symlink_metadata(d)?;
+        if m.is_symlink() {
             return Err(refused(format!(
                 "{} is a link; IGris runs srt only from its own folder",
+                d.display()
+            )));
+        }
+        if m.permissions().mode() & 0o002 != 0 {
+            return Err(refused(format!(
+                "others can write to {}, so it may not be what npm installed",
                 d.display()
             )));
         }
