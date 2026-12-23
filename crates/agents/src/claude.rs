@@ -216,11 +216,18 @@ pub fn request(id: &str, tool_name: &str, input: &Value, cwd: &Path) -> Permissi
     }
 }
 
-/// The host of a URL: after the scheme, before any path, query, port or user name.
+/// The host a URL goes to, read as a browser reads it (WHATWG URL): the authority ends at the
+/// first `/`, `\`, `?` or `#`; the user name ends at its last `@`; an IPv6 address keeps its
+/// brackets; the port goes.
 fn host(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit('@').next()?.split(':').next()?;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    let host = if hostport.starts_with('[') {
+        &hostport[..=hostport.find(']')?]
+    } else {
+        hostport.split(':').next()?
+    };
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
@@ -289,6 +296,24 @@ pub fn login_link_intact(cfg: &Path, login: &Path) -> bool {
         (Err(e), Err(_)) => e.kind() == io::ErrorKind::NotFound,
         _ => false,
     }
+}
+
+/// Settings files the agent added to its config folder (`cfg`): any name that reads as
+/// `settings*.json` in any case, but the two IGris protects. The sandbox can't stop a new name
+/// being made (it guards paths that exist), so IGris looks after each run. An unreadable folder
+/// is an error.
+pub fn stray_settings(cfg: &Path) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for e in fs::read_dir(cfg)? {
+        let name = e?.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        let ours = name == "settings.json" || name == "settings.local.json";
+        if !ours && lower.starts_with("settings") && lower.ends_with(".json") {
+            found.push(name);
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// The real Claude Code binary, as an absolute path with every link resolved: `explicit` when

@@ -17,8 +17,9 @@ use std::path::{Component, Path, PathBuf};
 
 use nix::dir::Dir;
 use nix::errno::Errno;
+use nix::fcntl::AtFlags;
 use nix::fcntl::{OFlag, openat};
-use nix::sys::stat::{Mode, fchmod, fstat, mkdirat};
+use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmod, fchmodat, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
 pub struct Root {
@@ -207,8 +208,27 @@ fn walk(root: BorrowedFd, rel: &Path, flags: OFlag, mode: Mode) -> io::Result<Ow
 }
 
 fn remove_tree(parent: BorrowedFd, name: &OsStr) -> io::Result<()> {
-    match openat(parent, name, dir_flags() | OFlag::O_NOFOLLOW, Mode::empty()) {
+    let open = || openat(parent, name, dir_flags() | OFlag::O_NOFOLLOW, Mode::empty());
+    // A folder of ours whose mode keeps even us out (an agent's `chmod 0` in its own home):
+    // let ourselves back in. Only a real folder (checked without following links) is changed.
+    let opened = match open() {
+        Err(Errno::EACCES) => {
+            let st = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+            if SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR {
+                return Err(Errno::EACCES.into());
+            }
+            fchmodat(parent, name, Mode::S_IRWXU, FchmodatFlags::FollowSymlink)?;
+            open()
+        }
+        other => other,
+    };
+    match opened {
         Ok(fd) => {
+            // We must be able to list it and to remove what's in it.
+            let mode = fstat(&fd)?.st_mode;
+            if mode & 0o700 != 0o700 {
+                fchmod(&fd, Mode::from_bits_truncate((mode | 0o700) & 0o7777))?;
+            }
             let mut dir = Dir::from_fd(fd)?;
             // Collect first: changing a directory while reading it can skip entries.
             let children: Vec<CString> = dir

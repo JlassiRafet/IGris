@@ -238,6 +238,29 @@ mod launch {
     }
 
     #[test]
+    fn the_card_names_the_host_a_url_really_goes_to() {
+        let cwd = Path::new("/w");
+        let host = |url: &str| {
+            claude::request("r", "WebFetch", &json!({"url": url, "prompt": "p"}), cwd).network_hosts
+        };
+        // As a browser (WHATWG URL) reads them.
+        for (url, want) in [
+            ("https://evil.example\\@api.anthropic.com/", "evil.example"),
+            ("https://[::1]:8080/", "[::1]"),
+            ("https://user:pw@Host.Example:443/x", "host.example"),
+            ("https://a.example?x@b.example", "a.example"),
+            ("https://a.example#@b.example", "a.example"),
+            ("https://a.example\\path", "a.example"),
+            ("HTTPS://A.Example./", "a.example."),
+        ] {
+            assert_eq!(host(url), [want], "{url}");
+        }
+        // No host at all names none.
+        assert!(host("https://").is_empty());
+        assert!(host("not a url").is_empty());
+    }
+
+    #[test]
     fn the_config_folder_is_rebuilt_keeping_only_projects() {
         let t = tempfile::tempdir().unwrap();
         let (home, login) = (t.path().join("home"), t.path().join("login"));
