@@ -29,8 +29,6 @@ igris version
 
 If it doesn't print the version you installed, another `igris` comes earlier on your `PATH`. `type -a igris` lists every `igris` in `PATH` order; remove the others or put `~/.cargo/bin` first.
 
-`igris doctor` checks what IGris needs to run agents, each ✗ with its fix, and offers to install the pinned sandbox runtime (srt) with npm; it installs nothing unless you answer y.
-
 **Upgrading from 0.2.0.** A 0.2.0 core and a 0.3.0 `igris` refuse each other, and `igris` says so. If a 0.2.0 core is still running, stop it first (its running tasks stop too; finished tasks, cards and their branches are kept):
 
 ```sh
