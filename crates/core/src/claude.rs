@@ -779,14 +779,14 @@ echo done"#;
         // What an agent can do to its own home: lock a folder in it, its config, the home.
         fs::create_dir_all(home.join("junk/x")).unwrap();
         for d in [home.join("junk"), home.join(claude::CONFIG), home.clone()] {
-            fs::set_permissions(&d, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o0)).unwrap();
         }
         // The next launch starts from a fresh home.
         prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None).unwrap();
         assert!(home.join(claude::CONFIG).join("settings.json").is_file());
         assert!(!home.join("junk").exists());
         // And a drop or land removes it all.
-        fs::set_permissions(&home, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o0)).unwrap();
         remove_task_dir(&s.cfg, "t7-claude").unwrap();
         assert!(!task_dir(&s.cfg, "t7-claude").exists());
     }

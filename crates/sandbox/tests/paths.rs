@@ -215,16 +215,16 @@ fn a_folder_its_owner_locked_is_still_removed_and_nothing_outside_changes() {
     fs::set_permissions(t.path().join("outside"), fs::Permissions::from_mode(0o500)).unwrap();
     fs::set_permissions(
         root.join("home/locked/deeper"),
-        fs::Permissions::from_mode(0),
+        fs::Permissions::from_mode(0o0),
     )
     .unwrap();
-    fs::set_permissions(root.join("home/locked"), fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(root.join("home/locked"), fs::Permissions::from_mode(0o0)).unwrap();
     fs::set_permissions(
         root.join("home/readonly"),
         fs::Permissions::from_mode(0o500),
     )
     .unwrap();
-    fs::set_permissions(root.join("home"), fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(root.join("home"), fs::Permissions::from_mode(0o0)).unwrap();
 
     Root::open(&root)
         .unwrap()
