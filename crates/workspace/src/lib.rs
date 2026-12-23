@@ -646,8 +646,9 @@ fn clean(
 }
 
 /// Takes `HEAD` from a folder git could take for a repo by its shape: `HEAD` (not a folder)
-/// beside `objects`, `refs` or `commondir` of any kind, unless the base commit tracks the
-/// folder and nothing in it changed (a test fixture of the user's).
+/// beside `objects`, `refs` or `commondir` of any kind, each name in any letter case (a
+/// case-insensitive disk opens `head` as `HEAD`), unless the folder is the user's own: the
+/// commit tracks it and nothing in it changed (a test fixture).
 fn bare_head(
     dir: &Dir,
     root: &Path,
@@ -655,29 +656,77 @@ fn bare_head(
     found: &mut Vec<PathBuf>,
     errors: &mut Vec<io::Error>,
 ) {
-    let has = |n: &str| level.names.iter().any(|x| x == n);
-    if has("HEAD")
-        && (has("objects") || has("refs") || has("commondir"))
-        && !is_dir(dir.as_fd(), OsStr::new("HEAD"))
-        && !untouched(root, &level.path)
-    {
-        let at = level.path.join("HEAD");
-        match unlinkat(dir.as_fd(), "HEAD", UnlinkatFlags::NoRemoveDir) {
+    let has = |n: &str| level.names.iter().any(|x| x.eq_ignore_ascii_case(n));
+    if !(has("objects") || has("refs") || has("commondir")) {
+        return;
+    }
+    let heads: Vec<OsString> = level
+        .names
+        .iter()
+        .filter(|n| n.eq_ignore_ascii_case("HEAD") && !is_dir(dir.as_fd(), n))
+        .cloned()
+        .collect();
+    if heads.is_empty() || untouched(root, &level.path) {
+        return;
+    }
+    for name in heads {
+        let at = level.path.join(&name);
+        match unlinkat(dir.as_fd(), name.as_os_str(), UnlinkatFlags::NoRemoveDir) {
             Ok(()) => found.push(at),
+            Err(Errno::ENOENT) => {}
             Err(e) => fail(errors, e, &at),
         }
-        level.names.retain(|n| n != "HEAD");
+        level.names.retain(|n| *n != name);
     }
 }
 
-/// Whether the base tracks folder `path` of worktree `root` and nothing in it changed:
-/// nothing modified, deleted, new or ignored there, by IGris's own git through the host's
-/// record. Anything else, or any doubt, counts as changed.
+/// Whether worktree `root`'s commit tracks folder `path` and nothing in it changed, judged
+/// by IGris's own git through the host's record: every tracked file there is a plain file
+/// (no link on the way) with the committed content, hashed, not git's quick check of sizes
+/// and times, which the user's config can loosen; and nothing new or ignored is there.
+/// Anything else, or any doubt, counts as changed.
 fn untouched(root: &Path, path: &Path) -> bool {
     let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
         return false;
     };
-    let tracked = ["--literal-pathspecs", "ls-files", "-z", "--", rel];
+    let tree = [
+        "--literal-pathspecs",
+        "ls-tree",
+        "-r",
+        "-z",
+        "HEAD",
+        "--",
+        rel,
+    ];
+    let Ok(listing) = wt_git_ok(root, &tree) else {
+        return false;
+    };
+    let (mut files, mut oids) = (Vec::new(), Vec::new());
+    for entry in listing.split('\0').filter(|e| !e.is_empty()) {
+        let Some((meta, file)) = entry.split_once('\t') else {
+            return false;
+        };
+        let meta: Vec<&str> = meta.split(' ').collect();
+        if meta.len() != 3 || !matches!(meta[0], "100644" | "100755") {
+            return false;
+        }
+        let linked = root
+            .join(file)
+            .ancestors()
+            .take_while(|a| a.starts_with(path))
+            .any(|a| fs::symlink_metadata(a).map_or(true, |m| m.file_type().is_symlink()));
+        if linked {
+            return false;
+        }
+        files.push(file.to_owned());
+        oids.push(meta[2].to_owned());
+    }
+    if files.is_empty() || files.len() > 1000 {
+        return false;
+    }
+    let mut hash = vec!["hash-object", "--no-filters", "--"];
+    hash.extend(files.iter().map(String::as_str));
+    let same = wt_git_ok(root, &hash).is_ok_and(|o| o.lines().eq(oids.iter().map(String::as_str)));
     let status = [
         "--literal-pathspecs",
         "status",
@@ -688,8 +737,7 @@ fn untouched(root: &Path, path: &Path) -> bool {
         "--",
         rel,
     ];
-    wt_git_ok(root, &tracked).is_ok_and(|o| !o.is_empty())
-        && wt_git_ok(root, &status).is_ok_and(|o| o.is_empty())
+    same && wt_git_ok(root, &status).is_ok_and(|o| o.is_empty())
 }
 
 fn is_link(parent: BorrowedFd, name: &OsStr) -> bool {

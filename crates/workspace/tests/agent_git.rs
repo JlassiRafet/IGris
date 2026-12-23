@@ -1101,3 +1101,55 @@ fn a_tracked_folder_shaped_like_a_repo_is_left_alone_until_something_in_it_chang
     assert_eq!(clean_after_run(&wt).unwrap(), [wt.path.join("other/HEAD")]);
     assert!(wt.path.join("fixture/HEAD").is_file());
 }
+
+#[test]
+fn a_tracked_repo_shaped_fixture_changed_behind_gits_stat_check_loses_its_head() {
+    // With the user's `core.trustctime=false` and `core.checkStat=minimal`, git's quick
+    // check misses a same-size rewrite with the old time put back: the content counts.
+    let r = repo();
+    sh_git(&r.repo, &["config", "core.trustctime", "false"]);
+    sh_git(&r.repo, &["config", "core.checkStat", "minimal"]);
+    for p in ["fix/HEAD", "fix/objects/x", "fix/refs/y"] {
+        let p = r.repo.join(p);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "ref: refs/heads/main\n").unwrap();
+    }
+    fs::write(
+        r.repo.join("fix/config"),
+        "[core]\n\tbare = true\n\tx = 0123456789\n",
+    )
+    .unwrap();
+    sh_git(&r.repo, &["add", "-A"]);
+    sh_git(&r.repo, &["commit", "-q", "-m", "fixture"]);
+    let wt = with_store(&r, "fix-1a2b");
+    let config = wt.path.join("fix/config");
+    let before = fs::metadata(&config).unwrap().modified().unwrap();
+    // The index is fresh after a first cleanup, written seconds after the files (so git
+    // doesn't take them as racily clean and look at their content anyway).
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    assert_eq!(remove_nested_git(&wt.path).unwrap(), Vec::<PathBuf>::new());
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let planted = "[core]\n\tbare = true\n\tfsmonitor = /x\n";
+    assert_eq!(planted.len(), fs::metadata(&config).unwrap().len() as usize);
+    fs::write(&config, planted).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&config)
+        .unwrap()
+        .set_modified(before)
+        .unwrap();
+    assert_eq!(clean_after_run(&wt).unwrap(), [wt.path.join("fix/HEAD")]);
+}
+
+#[test]
+fn a_repo_shape_in_another_letter_case_loses_its_head_too() {
+    // A case-insensitive disk lets git open `head` and `OBJECTS` as `HEAD` and `objects`.
+    let r = repo();
+    let wt = with_store(&r, "fix-1a2b");
+    let d = wt.path.join("shape");
+    fs::create_dir_all(d.join("OBJECTS")).unwrap();
+    if fs::write(d.join("head"), "ref: refs/heads/main\n").is_err() || d.join("HEAD").exists() {
+        return; // a case-insensitive disk: `HEAD` and `head` are one name
+    }
+    assert_eq!(remove_nested_git(&wt.path).unwrap(), [d.join("head")]);
+}
