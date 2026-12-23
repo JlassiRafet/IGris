@@ -308,11 +308,44 @@ pub fn locate(
             .chain(on_path)
             .collect(),
     };
-    candidates
+    let found: Vec<PathBuf> = candidates
         .iter()
         .filter_map(|c| c.canonicalize().ok())
-        .find(|c| fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-        .ok_or_else(|| AgentError::NotFound(candidates.first().cloned().unwrap_or_default()))
+        .filter(|c| {
+            fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .collect();
+    // Named explicitly, any program is the user's choice. Found on its own, a script is a
+    // wrapper that starts Claude Code from somewhere the sandbox can't see: take the real
+    // program further along, or say so.
+    if explicit.is_some() {
+        return found
+            .into_iter()
+            .next()
+            .ok_or_else(|| AgentError::NotFound(candidates[0].clone()));
+    }
+    match found.iter().find(|c| !is_script(c)) {
+        Some(program) => Ok(program.clone()),
+        None => match found.first() {
+            Some(wrapper) => Err(AgentError::Spawn(format!(
+                "{} is a script that starts Claude Code, not Claude Code's own program, so it \
+                 can't run inside the sandbox; set IGRIS_CLAUDE to the program it starts",
+                wrapper.display()
+            ))),
+            None => Err(AgentError::NotFound(
+                candidates.first().cloned().unwrap_or_default(),
+            )),
+        },
+    }
+}
+
+/// A file that starts with `#!`.
+fn is_script(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 2];
+    fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok_and(|()| &head == b"#!")
 }
 
 /// The version `bin --version` reports (`2.1.355 (Claude Code)` → `2.1.355`), with updates

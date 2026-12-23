@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use igris_agents::claude;
 use igris_contracts::{
-    AgentCommand, AgentEvent, AgentHandle, Answer, Secrets, TurnOutcome, Worktree,
+    AgentCommand, AgentError, AgentEvent, AgentHandle, Answer, Secrets, TurnOutcome, Worktree,
 };
 use igris_sandbox::paths::Root;
 use igris_sandbox::srt::{self, Os, Policy, Srt};
@@ -123,7 +123,12 @@ pub(crate) fn prepare(
         )
     })?;
     let program = claude::locate(host.claude.as_deref(), &host.home, host.path.as_deref())
-        .map_err(|e| format!("Claude Code wasn't found ({e}). Install it, or set IGRIS_CLAUDE."))?;
+        .map_err(|e| match e {
+            AgentError::NotFound(_) => {
+                format!("Claude Code wasn't found ({e}). Install it, or set IGRIS_CLAUDE.")
+            }
+            other => format!("{other}."),
+        })?;
     let version = claude::version(&program).map_err(|e| e.to_string())?;
     // The tested version or newer (D144): Claude Code updates itself every few days.
     claude::supported(&version).map_err(|why| format!("{why}."))?;
