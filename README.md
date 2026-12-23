@@ -29,6 +29,8 @@ igris version
 
 If it doesn't print the version you installed, another `igris` comes earlier on your `PATH`. `type -a igris` lists every `igris` in `PATH` order; remove the others or put `~/.cargo/bin` first.
 
+`igris doctor` checks what IGris needs to run agents and prints each ✗ with its fix. In a terminal it offers to install the sandbox runtime (srt) with npm; it installs nothing unless you answer y.
+
 **Upgrading from 0.2.0.** A 0.2.0 core and a 0.3.0 `igris` refuse each other, and `igris` says so. If a 0.2.0 core is still running, stop it first (its running tasks stop too; finished tasks, cards and their branches are kept):
 
 ```sh
@@ -49,7 +51,7 @@ $ cd path/to/your/repo
 $ igris
 ```
 
-`igris` opens a full-screen terminal interface and starts IGris's background core if it isn't running. Type what the agent should do in the input line and press Enter. The task runs the built-in fake agent, which spends no tokens. Home lists every task with its state; each task also gets a tab with its live log (Ctrl+←/→ or Alt+1…9 switch tabs).
+`igris` opens a full-screen terminal interface and starts IGris's background core if it isn't running. Type what the agent should do in the input line and press Enter. The task runs Claude Code once it is set up (see [Running Claude Code](#running-claude-code)); otherwise it runs the built-in fake agent, which spends no tokens. Home lists every task with its state; each task also gets a tab with its live log (Ctrl+←/→ or Alt+1…9 switch tabs).
 
 The agent works in its own git worktree under `.igris/worktrees/` (which IGris adds to `.git/info/exclude`), and IGris commits its change to a new branch. Your checkout is left as it was until you land.
 
@@ -91,6 +93,26 @@ To decide later, leave the card open. IGris lands only onto a branch (not a deta
 - **Quit and stop the core** is offered when nothing is running. It stops the core; ready tasks and their cards are kept for next time.
 
 The core otherwise keeps running after you quit, and `igris` reconnects to it. `git log -p igris/<task>` shows a task's commit, and `igris help` lists the commands.
+
+## Running Claude Code
+IGris runs Claude Code inside each task's sandbox. It offers Claude Code on the combination IGris's own tests ran it on, with Claude Code at the tested version or newer:
+
+| | Tested |
+|---|---|
+| System | Linux (x86_64) with unprivileged user namespaces |
+| Sandbox | srt 0.0.83 (bubblewrap) |
+| Claude Code | 2.1.355; a newer version runs, marked "tested with 2.1.355" |
+| Node.js (runs srt) | 22.12.0 or newer |
+
+Anywhere else, `/model` says why Claude Code isn't offered, and new tasks run the fake agent. macOS runs IGris's sandbox tests in CI, but not Claude Code yet.
+
+1. **Install Claude Code and sign in with its own login**: run `claude`, then `/login`. IGris uses the login Claude keeps in `$CLAUDE_CONFIG_DIR`, or `~/.claude` by default. IGris never opens that file; the task's sandbox can read it but not change it. IGris looks for `claude` at `$IGRIS_CLAUDE`, then `~/.local/bin/claude`, then on your `PATH`.
+2. **Run `igris doctor` in a terminal.** It checks bubblewrap, socat, ripgrep, Node.js, git, user namespaces, the runtime folder and the sign-in. It offers to install srt 0.0.83 into IGris's data folder with `npm ci` from the lockfile built into `igris`; answer y.
+3. **Open `igris` in your repo.** Claude Code is the agent for new tasks when it is offered. Type `/model` and press Enter to see the agents and pick one.
+
+Inside the sandbox Claude Code can write only to its task's worktree and its own private home, and reach only api.anthropic.com, claude.ai and platform.claude.com. When it asks for permission, for example to run a command, the request comes to you as a card. If the sandbox can't be set up, IGris doesn't start Claude Code. A Claude Code task uses your own Claude plan or account.
+
+On Ubuntu 24.04 and later, AppArmor's limit on user namespaces stops the sandbox: `igris doctor` explains it, and IGris won't launch agents there. IGris changes nothing on your system.
 
 ## Contributing
 Bug reports and ideas are welcome as issues; pull requests aren't accepted yet. See [CONTRIBUTING.md](CONTRIBUTING.md). [AGENTS.md](AGENTS.md) describes how the project is built and the rules for anyone (human or agent) working on it.
