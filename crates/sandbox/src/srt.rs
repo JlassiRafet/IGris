@@ -29,6 +29,16 @@ use crate::process::Group;
 /// The npm package and the one version IGris has tested (never `latest`).
 pub const PACKAGE: &str = "@anthropic-ai/sandbox-runtime";
 pub const VERSION: &str = "0.0.83";
+/// The oldest Node.js srt [`VERSION`] runs on (its `engines`).
+pub const NODE_MIN: (u32, u32, u32) = (22, 12, 0);
+/// The npm project that pins srt, built into igris: `npm ci --ignore-scripts` from it installs
+/// exactly [`VERSION`] and checks every package against the lockfile's integrity.
+pub const PACKAGE_JSON: &str = include_str!("../srt/package.json");
+pub const PACKAGE_LOCK: &str = include_str!("../srt/package-lock.json");
+/// [`tree_sha256`] of the `node_modules` that `npm ci --ignore-scripts` makes from
+/// [`PACKAGE_LOCK`]. A test checks it against the pinned install CI makes; when the pin
+/// changes, that test prints the new value.
+pub const TREE_SHA256: &str = "0db2519b5a327d518d4272449c8bc6b1cb4065ed7ce39c4662e434bd0b78f338";
 
 /// System paths a Linux child may read. `/proc` and `/dev` are srt's own (the sandbox's
 /// processes; 14 standard devices). No `/etc/resolv.conf`: there is no DNS inside (names go
@@ -286,6 +296,116 @@ pub fn prepare_home(home: &Root) -> io::Result<()> {
         home.create_private_dir_all(Path::new(d))?;
     }
     Ok(())
+}
+
+/// The pinned srt installed in `dir` by `npm ci` from [`PACKAGE_JSON`] and [`PACKAGE_LOCK`]:
+/// both files as built into IGris, and `dir/node_modules` exactly the files npm installs
+/// from them ([`TREE_SHA256`]): nothing edited, missing or added.
+pub fn installed(dir: &Path) -> io::Result<Srt> {
+    use std::os::unix::fs::PermissionsExt;
+    let modules = dir.join("node_modules");
+    for d in [dir, &modules] {
+        let m = fs::symlink_metadata(d)?;
+        if m.is_symlink() {
+            return Err(refused(format!(
+                "{} is a link; IGris runs srt only from its own folder",
+                d.display()
+            )));
+        }
+        if m.permissions().mode() & 0o002 != 0 {
+            return Err(refused(format!(
+                "others can write to {}, so it may not be what npm installed",
+                d.display()
+            )));
+        }
+    }
+    // The walk reads only regular files, so a pipe or device anywhere is refused unread.
+    if tree_sha256(&modules)? != TREE_SHA256 {
+        // Another version names the problem best.
+        Srt::at(&modules.join(".bin/srt"))?;
+        return Err(refused(format!(
+            "the files in {} aren't the files npm installs for srt {VERSION}: something \
+             changed, removed or added them",
+            modules.display()
+        )));
+    }
+    for (name, text) in [
+        ("package.json", PACKAGE_JSON),
+        ("package-lock.json", PACKAGE_LOCK),
+    ] {
+        let path = dir.join(name);
+        if !fs::symlink_metadata(&path)?.is_file() || fs::read(&path)? != text.as_bytes() {
+            return Err(refused(format!(
+                "{} isn't the one built into IGris",
+                path.display()
+            )));
+        }
+    }
+    let srt = Srt::at(&modules.join(".bin/srt"))?;
+    Ok(srt)
+}
+
+/// A SHA-256 over every folder, file and link beneath `root` (but npm's own notes in
+/// `root/.package-lock.json`), in path order: each path with its kind, a file's executable
+/// bit and content hash, a link's target. Links are never followed; any other kind of entry,
+/// and an entry anyone may write to, is refused.
+pub fn tree_sha256(root: &Path) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    let mut todo = vec![PathBuf::new()];
+    while let Some(rel) = todo.pop() {
+        for e in fs::read_dir(root.join(&rel))? {
+            let e = e?;
+            let rel = rel.join(e.file_name());
+            if rel == Path::new(".package-lock.json") {
+                continue;
+            }
+            let path = root.join(&rel);
+            let m = fs::symlink_metadata(&path)?;
+            if !m.is_symlink() && m.permissions().mode() & 0o002 != 0 {
+                return Err(refused(format!(
+                    "others can write to {}, so it may not be what npm installed",
+                    path.display()
+                )));
+            }
+            let mut line = rel.as_os_str().as_bytes().to_vec();
+            line.push(0);
+            if m.is_dir() {
+                line.extend_from_slice(b"dir");
+                todo.push(rel);
+            } else if m.is_symlink() {
+                line.extend_from_slice(b"link\0");
+                line.extend_from_slice(fs::read_link(&path)?.as_os_str().as_bytes());
+            } else if m.is_file() {
+                let exec = if m.permissions().mode() & 0o100 != 0 {
+                    "x"
+                } else {
+                    "-"
+                };
+                line.extend_from_slice(format!("file\0{exec}\0").as_bytes());
+                line.extend_from_slice(hex(&Sha256::digest(fs::read(&path)?)).as_bytes());
+            } else {
+                return Err(refused(format!(
+                    "{} is neither a folder, a file nor a link",
+                    path.display()
+                )));
+            }
+            entries.push(line);
+        }
+    }
+    entries.sort();
+    let mut all = Sha256::new();
+    for line in &entries {
+        all.update(line);
+        all.update(b"\n");
+    }
+    Ok(hex(&all.finalize()))
 }
 
 /// An installed srt of the pinned version.

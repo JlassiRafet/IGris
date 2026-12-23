@@ -43,6 +43,11 @@ impl Paths {
         self.data.join("igris.db")
     }
 
+    /// The pinned srt `igris doctor` installs: run as `<data>/srt/node_modules/.bin/srt`.
+    pub fn srt(&self) -> PathBuf {
+        self.data.join("srt")
+    }
+
     /// Creates both folders owner-only, and refuses a runtime folder someone else made.
     pub fn ensure(&self) -> io::Result<()> {
         for dir in [&self.data, &self.runtime] {
