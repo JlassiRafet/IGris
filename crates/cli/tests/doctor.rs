@@ -384,6 +384,8 @@ fn a_program_that_never_answers_is_a_cross_and_the_doctor_still_ends() {
     h.tool("node", "exec /bin/sleep 600");
     // One that answers but leaves a child holding its output open.
     h.tool("git", "echo 'git version 2.45.0'; /bin/sleep 8 &");
+    // And one whose child keeps writing after it exits.
+    h.tool("bwrap", "(while :; do echo noise || exit; done) & exit 1");
     let t = Instant::now();
     let (code, out) = h.doctor(&[]);
     assert!(
@@ -397,10 +399,8 @@ fn a_program_that_never_answers_is_a_cross_and_the_doctor_still_ends() {
         out.contains("Why: It didn't answer `--version` within 5 s"),
         "{out}"
     );
-    assert!(
-        out.contains("✓ git: 2.45.0") || out.contains("✗ git at "),
-        "{out}"
-    );
+    // What it printed before it exited counts, whoever still holds the pipe.
+    line(&out, "✓ git: 2.45.0");
 }
 
 #[test]

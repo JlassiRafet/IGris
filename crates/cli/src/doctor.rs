@@ -597,13 +597,18 @@ fn run_briefly(mut cmd: Command) -> Ran {
         Ok(c) => c,
         Err(e) => return Ran::Failed(format!("it couldn't start ({e})")),
     };
+    /// Each chunk as it arrives, so what came before the program exited is kept even when a
+    /// child it left behind holds the pipe open.
     fn read(pipe: Option<impl io::Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = mpsc::channel();
         if let Some(mut pipe) = pipe {
             std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                let _ = tx.send(buf);
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = pipe.read(&mut buf) {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
             });
         }
         rx
@@ -622,11 +627,18 @@ fn run_briefly(mut cmd: Command) -> Ran {
             }
         }
     };
-    // What it printed before it exited; a child it left behind may hold the pipe open.
+    // What it printed before it exited: what arrives within a moment, at most 64 KiB (the
+    // pipe ends at once unless a child it left behind still holds it, or keeps writing).
     let text = |rx: mpsc::Receiver<Vec<u8>>| {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let bytes = rx.recv_timeout(left.max(Duration::from_millis(200)));
-        String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned()
+        let until = Instant::now() + Duration::from_millis(300);
+        let mut all = Vec::new();
+        while all.len() < 64 * 1024 {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(chunk) => all.extend(chunk),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&all).into_owned()
     };
     if status.success() {
         Ran::Said(text(out))

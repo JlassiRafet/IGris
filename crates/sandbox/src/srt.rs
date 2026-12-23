@@ -319,26 +319,29 @@ pub fn installed(dir: &Path) -> io::Result<Srt> {
             )));
         }
     }
-    // First what is installed (its version names the problem best), then how.
-    let srt = Srt::at(&modules.join(".bin/srt"))?;
-    for (name, text) in [
-        ("package.json", PACKAGE_JSON),
-        ("package-lock.json", PACKAGE_LOCK),
-    ] {
-        if fs::read(dir.join(name))? != text.as_bytes() {
-            return Err(refused(format!(
-                "{} isn't the one built into IGris",
-                dir.join(name).display()
-            )));
-        }
-    }
+    // The walk reads only regular files, so a pipe or device anywhere is refused unread.
     if tree_sha256(&modules)? != TREE_SHA256 {
+        // Another version names the problem best.
+        Srt::at(&modules.join(".bin/srt"))?;
         return Err(refused(format!(
             "the files in {} aren't the files npm installs for srt {VERSION}: something \
              changed, removed or added them",
             modules.display()
         )));
     }
+    for (name, text) in [
+        ("package.json", PACKAGE_JSON),
+        ("package-lock.json", PACKAGE_LOCK),
+    ] {
+        let path = dir.join(name);
+        if !fs::symlink_metadata(&path)?.is_file() || fs::read(&path)? != text.as_bytes() {
+            return Err(refused(format!(
+                "{} isn't the one built into IGris",
+                path.display()
+            )));
+        }
+    }
+    let srt = Srt::at(&modules.join(".bin/srt"))?;
     Ok(srt)
 }
 

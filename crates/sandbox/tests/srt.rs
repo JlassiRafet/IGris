@@ -496,6 +496,24 @@ fn a_pinned_srt_reached_through_a_link_or_writable_by_others_is_refused() {
     fs::set_permissions(&zod, fs::Permissions::from_mode(0o755)).unwrap();
     srt::installed(&good).unwrap();
 
+    // A pipe where a file should be is refused, never read (reading one would wait forever).
+    for rel in ["package.json", "node_modules/zod/package.json"] {
+        let file = good.join(rel);
+        let kept = fs::read(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        nix::unistd::mkfifo(&file, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = good.clone();
+        std::thread::spawn(move || tx.send(srt::installed(&dir).map(|_| ())));
+        let got = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("a pipe at {rel} held the check"));
+        assert!(got.is_err(), "a pipe at {rel} passed");
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, kept).unwrap();
+    }
+    srt::installed(&good).unwrap();
+
     // The same one level up: node_modules itself, and the srt folder.
     for d in [good.join("node_modules"), good.clone()] {
         fs::set_permissions(&d, fs::Permissions::from_mode(0o777)).unwrap();
