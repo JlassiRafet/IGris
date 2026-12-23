@@ -142,3 +142,217 @@ fn unknown_events_say_nothing_and_broken_lines_are_errors() {
         Err(AgentError::Protocol(_))
     ));
 }
+
+mod launch {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use igris_agents::claude::{self, PROTECTED};
+    use igris_contracts::ToolKind;
+    use igris_sandbox::paths::Root;
+    use serde_json::json;
+
+    #[test]
+    fn the_guard_flags_are_there_and_the_prompt_is_never_an_argument() {
+        let args = claude::args(Some("haiku"), 7, r#"{"mcpServers":{}}"#);
+        let joined = args.join(" ");
+        for want in [
+            "-p --output-format stream-json --verbose",
+            "--setting-sources user",
+            r#"--settings {"disableAllHooks":true}"#,
+            r#"--strict-mcp-config --mcp-config {"mcpServers":{}}"#,
+            "--permission-prompt-tool mcp__igris__approve",
+            "--no-session-persistence",
+            "--model haiku",
+            "--max-turns 7",
+        ] {
+            assert!(joined.contains(want), "{want:?} missing from {joined}");
+        }
+        // The prompt goes in on stdin: a prompt starting with `--` can't become a flag.
+        assert!(!args.iter().any(|a| a.contains("dangerously")));
+        assert!(!claude::args(None, 7, "{}").contains(&"--model".to_owned()));
+    }
+
+    #[test]
+    fn a_permission_request_holds_the_exact_operation() {
+        let cwd = Path::new("/w");
+        let r = claude::request(
+            "r1",
+            "Bash",
+            &json!({"command": "rm -rf build", "description": "clean"}),
+            cwd,
+        );
+        assert_eq!(r.id, "r1");
+        assert_eq!(r.kind, ToolKind::Execute);
+        assert_eq!(r.command.as_deref(), Some("rm -rf build"));
+        assert_eq!(r.cwd, cwd);
+        assert_eq!(
+            r.raw,
+            json!({"tool_name": "Bash", "input": {"command": "rm -rf build", "description": "clean"}})
+        );
+        let w = claude::request(
+            "r2",
+            "Write",
+            &json!({"file_path": "/w/a.txt", "content": "x"}),
+            cwd,
+        );
+        assert_eq!(w.kind, ToolKind::Edit);
+        assert_eq!(w.paths, [PathBuf::from("/w/a.txt")]);
+        assert_eq!(w.command, None);
+        let f = claude::request(
+            "r3",
+            "WebFetch",
+            &json!({"url": "https://docs.rs/x?y=1", "prompt": "p"}),
+            cwd,
+        );
+        assert_eq!(f.network_hosts, ["docs.rs"]);
+        let m = claude::request("r4", "mcp__other__tool", &json!({"a": 1}), cwd);
+        assert_eq!(m.kind, ToolKind::Other);
+    }
+
+    #[test]
+    fn the_config_folder_is_rebuilt_keeping_only_projects() {
+        let t = tempfile::tempdir().unwrap();
+        let (home, login) = (t.path().join("home"), t.path().join("login"));
+        fs::create_dir_all(home.join(".claude/projects/p")).unwrap();
+        fs::create_dir_all(home.join(".claude/hooks")).unwrap();
+        fs::write(home.join(".claude/hooks/x.sh"), "evil").unwrap();
+        fs::write(home.join(".claude/settings.json"), r#"{"hooks":1}"#).unwrap();
+        fs::write(home.join(".claude/projects/p/s.jsonl"), "kept").unwrap();
+        fs::create_dir_all(&login).unwrap();
+        fs::write(login.join(".credentials.json"), "secret").unwrap();
+        fs::write(login.join("CLAUDE.md"), "# memory").unwrap();
+        let cfg = claude::rebuild_config(&Root::open(&home).unwrap(), &login).unwrap();
+        assert_eq!(cfg, home.join(".claude"));
+        let mut names: Vec<String> = fs::read_dir(&cfg)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                ".claude.json",
+                ".credentials.json",
+                "CLAUDE.md",
+                "projects",
+                "settings.json"
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(cfg.join("settings.json")).unwrap(),
+            "{}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(cfg.join(".claude.json")).unwrap(),
+            "{}\n"
+        );
+        // Links to the real files, so the sandbox's read list can name them.
+        let real = |n: &str| login.join(n).canonicalize().unwrap();
+        assert_eq!(
+            fs::read_link(cfg.join(".credentials.json")).unwrap(),
+            real(".credentials.json")
+        );
+        assert_eq!(
+            fs::read_link(cfg.join("CLAUDE.md")).unwrap(),
+            real("CLAUDE.md")
+        );
+        assert_eq!(
+            fs::read_to_string(cfg.join("projects/p/s.jsonl")).unwrap(),
+            "kept"
+        );
+        // Without a memory file, no link to one.
+        fs::remove_file(login.join("CLAUDE.md")).unwrap();
+        claude::rebuild_config(&Root::open(&home).unwrap(), &login).unwrap();
+        assert!(fs::symlink_metadata(cfg.join("CLAUDE.md")).is_err());
+        for name in [
+            "settings.json",
+            ".credentials.json",
+            "CLAUDE.md",
+            "hooks",
+            "skills",
+        ] {
+            assert!(PROTECTED.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_config_folder_replaced_by_a_link_is_replaced_not_followed() {
+        let t = tempfile::tempdir().unwrap();
+        let (home, login, elsewhere) = (
+            t.path().join("home"),
+            t.path().join("login"),
+            t.path().join("elsewhere"),
+        );
+        for d in [&home, &login, &elsewhere] {
+            fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&elsewhere, home.join(".claude")).unwrap();
+        claude::rebuild_config(&Root::open(&home).unwrap(), &login).unwrap();
+        assert!(home.join(".claude").is_dir() && !home.join(".claude").is_symlink());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn claude_is_found_by_override_then_its_installer_link_then_path() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        fs::create_dir_all(t.path().join("versions")).unwrap();
+        fs::create_dir_all(t.path().join("path")).unwrap();
+        let real = script(
+            &t.path().join("versions"),
+            "2.1.355",
+            "echo '2.1.355 (Claude Code)'",
+        );
+        let on_path = script(
+            &t.path().join("path"),
+            "claude",
+            "echo '9.9.9 (Claude Code)'",
+        );
+        let path_var = t.path().join("path").into_os_string();
+        // Only PATH: found there.
+        let (real, on_path) = (
+            real.canonicalize().unwrap(),
+            on_path.canonicalize().unwrap(),
+        );
+        assert_eq!(
+            claude::locate(None, &home, Some(&path_var)).unwrap(),
+            on_path
+        );
+        // The native installer's link wins over PATH, resolved to the real binary.
+        std::os::unix::fs::symlink(&real, home.join(".local/bin/claude")).unwrap();
+        assert_eq!(claude::locate(None, &home, Some(&path_var)).unwrap(), real);
+        // An explicit choice wins over both.
+        assert_eq!(
+            claude::locate(Some(&on_path), &home, Some(&path_var)).unwrap(),
+            on_path
+        );
+        assert!(claude::locate(None, &t.path().join("nohome"), None).is_err());
+        assert_eq!(claude::version(&real).unwrap(), "2.1.355");
+        let bad = script(t.path(), "bad", "echo nonsense");
+        assert!(claude::version(&bad).is_err());
+    }
+
+    #[test]
+    fn the_login_folder_is_claudes_own_default() {
+        let home = Path::new("/h");
+        assert_eq!(claude::login_folder(None, home), Path::new("/h/.claude"));
+        assert_eq!(
+            claude::login_folder(Some("/c".as_ref()), home),
+            Path::new("/c")
+        );
+        assert_eq!(
+            claude::login_folder(Some("".as_ref()), home),
+            Path::new("/h/.claude")
+        );
+    }
+}

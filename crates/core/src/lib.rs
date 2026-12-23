@@ -4,6 +4,7 @@
 // A lock guard kept alive by a `match` or `if let` deadlocks the next lock of the same mutex.
 #![deny(clippy::significant_drop_in_scrutinee)]
 
+mod claude;
 mod conn;
 mod engine;
 mod land;
@@ -33,8 +34,11 @@ pub const REMEMBERED: &str = "Allowed again by your earlier \"allow for this tas
 
 /// Where an agent's tasks run, in the words the screens show. One place, so the words change
 /// when the sandbox arrives (M4) and never stay as fixed text in a client.
-pub fn runs_where(_agent: &igris_contracts::AgentKind) -> &'static str {
-    "host, no isolation"
+pub fn runs_where(agent: &igris_contracts::AgentKind) -> &'static str {
+    match agent {
+        igris_contracts::AgentKind::Claude => "sandboxed (srt)",
+        _ => "host, no isolation",
+    }
 }
 
 const DEFAULT_FAKE_RECORDING: &str = include_str!("default-fake.jsonl");

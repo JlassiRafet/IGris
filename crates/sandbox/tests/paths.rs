@@ -174,3 +174,27 @@ fn open_dir_is_a_root_of_its_own() {
         assert!(sub.read(Path::new("../inside/secret")).is_err());
     });
 }
+
+#[test]
+fn lists_a_folder_and_makes_links_beneath_the_root_only() {
+    let t = setup();
+    symlink(t.path().join("outside"), t.path().join("root/out")).unwrap();
+    both(&t, |root| {
+        let mut names = root.entries(Path::new("inside")).unwrap();
+        names.sort();
+        assert_eq!(names, ["secret"]);
+        // A folder reached through a link out of the root is never listed.
+        assert!(root.entries(Path::new("out")).is_err());
+        root.symlink(Path::new("/some/target"), Path::new("inside/l"))
+            .unwrap();
+        assert_eq!(
+            fs::read_link(t.path().join("root/inside/l")).unwrap(),
+            Path::new("/some/target")
+        );
+        fs::remove_file(t.path().join("root/inside/l")).unwrap();
+        // Nor is a link made through one.
+        assert!(root.symlink(Path::new("/x"), Path::new("out/l")).is_err());
+        assert!(!t.path().join("outside/l").exists());
+        assert!(root.symlink(Path::new("/x"), Path::new("../l")).is_err());
+    });
+}

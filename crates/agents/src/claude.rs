@@ -9,7 +9,17 @@
 //!   types newer than this adapter) says nothing. Permission requests don't come through here:
 //!   they arrive in the task's mailbox from `igris mcp-approve`.
 
-use igris_contracts::{AgentError, AgentEvent, ToolKind, TurnOutcome};
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use igris_contracts::{
+    AgentError, AgentEvent, Capabilities, PermissionRequest, ToolKind, TurnOutcome,
+};
+use igris_sandbox::paths::Root;
 use serde_json::{Value, json};
 
 /// One line of Claude Code's `stream-json` output. An empty line says nothing; a line that
@@ -106,4 +116,196 @@ fn tool_kind(name: &str) -> ToolKind {
         "WebFetch" | "WebSearch" => ToolKind::Fetch,
         _ => ToolKind::Other,
     }
+}
+
+/// The Claude Code version IGris's own runs were recorded and tested with.
+pub const TESTED_VERSION: &str = "2.1.355";
+
+/// Hosts Claude Code needs: its API, and its sign-in and account pages.
+pub const HOSTS: &[&str] = &["api.anthropic.com", "claude.ai", "platform.claude.com"];
+
+/// Names in the task's config folder the agent may not create, change or remove: settings,
+/// memory, the login, and everything that would run or load code (D81's list).
+pub const PROTECTED: &[&str] = &[
+    "settings.json",
+    "settings.local.json",
+    "CLAUDE.md",
+    ".credentials.json",
+    "hooks",
+    "commands",
+    "agents",
+    "skills",
+    "plugins",
+    "output-styles",
+    "statusline.sh",
+];
+
+/// The task's config folder in its home, Claude Code's `CLAUDE_CONFIG_DIR`.
+pub const CONFIG: &str = ".claude";
+
+/// What IGris has tested, not what Claude Code claims.
+pub fn capabilities() -> Capabilities {
+    Capabilities {
+        read_only_modes: Vec::new(),
+        approvals: true,
+        effort: false,
+        resume: false,
+        tested_version: Some(TESTED_VERSION.into()),
+    }
+}
+
+/// Claude Code's arguments: print mode with `stream-json`, the user's own settings only, hooks
+/// off, IGris's approval tool as the only MCP server (`mcp_config`, inline JSON) and the only
+/// way to ask for a permission, nothing saved for a later resume. The prompt is not among
+/// them: it goes in on stdin, so no prompt can turn into a flag.
+pub fn args(model: Option<&str>, max_turns: u32, mcp_config: &str) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--setting-sources",
+        "user",
+        "--settings",
+        r#"{"disableAllHooks":true}"#,
+        "--strict-mcp-config",
+        "--mcp-config",
+        mcp_config,
+        "--permission-prompt-tool",
+        "mcp__igris__approve",
+        "--no-session-persistence",
+    ]
+    .map(String::from)
+    .to_vec();
+    if let Some(m) = model {
+        a.extend(["--model".into(), m.into()]);
+    }
+    a.extend(["--max-turns".into(), max_turns.to_string()]);
+    a
+}
+
+/// A request `igris mcp-approve` carried from Claude Code: the tool and its input exactly as
+/// Claude sent them (`raw`, nothing dropped), with the command, paths and hosts it names
+/// pulled out for the card.
+pub fn request(id: &str, tool_name: &str, input: &Value, cwd: &Path) -> PermissionRequest {
+    let field = |k: &str| input[k].as_str();
+    PermissionRequest {
+        id: id.into(),
+        kind: tool_kind(tool_name),
+        command: field("command").map(str::to_owned),
+        paths: ["file_path", "notebook_path", "path"]
+            .iter()
+            .filter_map(|k| field(k))
+            .map(PathBuf::from)
+            .collect(),
+        cwd: cwd.into(),
+        network_hosts: field("url").and_then(host).into_iter().collect(),
+        raw: json!({"tool_name": tool_name, "input": input}),
+    }
+}
+
+/// The host of a URL: after the scheme, before any path, query, port or user name.
+fn host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// The folder holding the user's Claude Code login, as Claude Code picks it:
+/// `$CLAUDE_CONFIG_DIR` when set, otherwise `~/.claude`.
+pub fn login_folder(config_dir_var: Option<&OsStr>, home: &Path) -> PathBuf {
+    match config_dir_var.filter(|v| !v.is_empty()) {
+        Some(v) => PathBuf::from(v),
+        None => home.join(".claude"),
+    }
+}
+
+/// Rebuilds the task's config folder (`<home>/.claude`) before a launch: everything the agent
+/// left there goes except `projects/`; then an empty `settings.json` and `.claude.json`, and
+/// links to the login file and the user's `CLAUDE.md` in `login` (the real files, which the
+/// sandbox lets the agent read but not change). A link or file in the folder's place is
+/// removed, never followed. IGris never reads the login file. Returns the folder.
+pub fn rebuild_config(home: &Root, login: &Path) -> io::Result<PathBuf> {
+    let at = home.path().join(CONFIG);
+    match fs::symlink_metadata(&at) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => home.remove_file(Path::new(CONFIG))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    home.create_private_dir_all(Path::new(CONFIG))?;
+    let cfg = home.open_dir(Path::new(CONFIG))?;
+    for name in cfg.entries(Path::new(""))? {
+        if name != "projects" {
+            cfg.remove_dir_all(Path::new(&name))?;
+        }
+    }
+    for name in ["settings.json", ".claude.json"] {
+        cfg.write(Path::new(name))?.write_all(b"{}\n")?;
+    }
+    for name in [".credentials.json", "CLAUDE.md"] {
+        match login.join(name).canonicalize() {
+            Ok(real) => cfg.symlink(&real, Path::new(name))?,
+            // The login may live elsewhere (macOS keeps it in the Keychain); no memory file
+            // is fine.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(at)
+}
+
+/// The real Claude Code binary, as an absolute path with every link resolved: `explicit` when
+/// given, else the native installer's `~/.local/bin/claude`, else `claude` on `path_var`.
+pub fn locate(
+    explicit: Option<&Path>,
+    home: &Path,
+    path_var: Option<&OsStr>,
+) -> Result<PathBuf, AgentError> {
+    let on_path = path_var
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|d| d.join("claude"));
+    let candidates: Vec<PathBuf> = match explicit {
+        Some(p) => vec![p.to_owned()],
+        None => std::iter::once(home.join(".local/bin/claude"))
+            .chain(on_path)
+            .collect(),
+    };
+    candidates
+        .iter()
+        .filter_map(|c| c.canonicalize().ok())
+        .find(|c| fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .ok_or_else(|| AgentError::NotFound(candidates.first().cloned().unwrap_or_default()))
+}
+
+/// The version `bin --version` reports (`2.1.355 (Claude Code)` → `2.1.355`), with updates
+/// off and nothing from IGris's environment but `HOME` and a plain `PATH`.
+pub fn version(bin: &Path) -> Result<String, AgentError> {
+    let mut c = Command::new(bin);
+    c.arg("--version")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("DISABLE_UPDATES", "1");
+    if let Some(h) = std::env::var_os("HOME") {
+        c.env("HOME", h);
+    }
+    let out = c
+        .output()
+        .map_err(|e| AgentError::Spawn(format!("{}: {e}", bin.display())))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace()
+        .next()
+        .filter(|v| out.status.success() && is_version(v))
+        .map(str::to_owned)
+        .ok_or_else(|| AgentError::Protocol(format!("unexpected `--version` output: {text:?}")))
+}
+
+fn is_version(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }

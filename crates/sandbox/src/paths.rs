@@ -118,6 +118,25 @@ impl Root {
         remove_tree(parent.as_fd(), name)
     }
 
+    /// The names in a directory beneath this root (no `.` or `..`).
+    pub fn entries(&self, rel: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut dir = Dir::from_fd(self.open_beneath(rel, dir_flags(), Mode::empty())?)?;
+        let names = dir
+            .iter()
+            .map(|e| e.map(|e| OsStr::from_bytes(e.file_name().to_bytes()).to_owned()))
+            .filter(|n| !matches!(n.as_ref().map(|n| n.as_bytes()), Ok(b".") | Ok(b"..")))
+            .collect::<Result<_, _>>()?;
+        Ok(names)
+    }
+
+    /// Makes `rel` a symlink to `target`. The link is made beneath the root; its target is
+    /// written as given and never followed here.
+    pub fn symlink(&self, target: &Path, rel: &Path) -> io::Result<()> {
+        let (parent, name) = self.parent_and_name(rel)?;
+        Ok(nix::unistd::symlinkat(target, &parent, name)?)
+    }
+
     fn parent_and_name<'a>(&self, rel: &'a Path) -> io::Result<(OwnedFd, &'a OsStr)> {
         let rel = self.relative(rel)?;
         let name = rel.file_name().ok_or_else(|| refused("the root itself"))?;
