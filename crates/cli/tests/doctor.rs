@@ -735,6 +735,7 @@ fn claude_code_is_not_checked_on_macos() {
 }
 
 /// Whether process `pid` is gone, waiting up to 2 s for it to be reaped.
+#[cfg(target_os = "linux")]
 fn gone(pid: &str) -> bool {
     let t = Instant::now();
     while Path::new("/proc").join(pid).exists() {

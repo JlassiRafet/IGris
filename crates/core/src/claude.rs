@@ -141,6 +141,8 @@ pub(crate) fn prepare(
             srt_dir.display()
         )
     })?;
+    // srt runs on the `node` first on IGris's own PATH, the one it is given.
+    node_supported(std::env::var_os("PATH").as_deref()).map_err(|why| format!("{why}."))?;
     let program = claude::locate(host.claude.as_deref(), &host.home, host.path.as_deref())
         .map_err(|e| match e {
             AgentError::NotFound(_) => {
@@ -530,6 +532,79 @@ async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<A
     let _ = tx.send(AgentEvent::Exited { code }).await;
 }
 
+/// srt runs as `/usr/bin/env node …` on IGris's `PATH`: that Node.js must be the version srt
+/// needs or newer (a prerelease of that version is older).
+fn node_supported(path_var: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    let (major, minor, patch) = srt::NODE_MIN;
+    let min = format!("{major}.{minor}.{patch}");
+    let needs = format!("srt {} runs on Node.js {min} or newer", srt::VERSION);
+    let node = path_var
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("node"))
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .ok_or_else(|| {
+            format!("{needs}, and there's no `node` on IGris's PATH. Run `igris doctor`")
+        })?;
+    let mut child = Command::new(&node)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{needs}; {} couldn't start ({e})", node.display()))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut text = String::new();
+            let _ = out.by_ref().take(4096).read_to_string(&mut text);
+            let _ = tx.send(text);
+        });
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{needs}; {} didn't answer `--version`. Run `igris doctor`",
+                    node.display()
+                ));
+            }
+        }
+    }
+    let text = rx
+        .recv_timeout(Duration::from_millis(300))
+        .unwrap_or_default();
+    let word = text.trim().trim_start_matches('v');
+    let (release, pre) = word
+        .split_once('-')
+        .map_or((word, false), |(r, _)| (r, true));
+    let mut parts = release.split('.').map(|n| n.parse::<u32>().ok());
+    let have = (|| Some((parts.next()??, parts.next()??, parts.next()??)))();
+    match have {
+        Some(v) if v > srt::NODE_MIN || (v == srt::NODE_MIN && !pre) => Ok(()),
+        Some(_) => Err(format!(
+            "{needs}; the `node` first on IGris's PATH ({}) is Node.js {}. Run `igris doctor`",
+            node.display(),
+            crate::text::clean(word)
+        )),
+        None => Err(format!(
+            "{needs}; {} didn't report a version. Run `igris doctor`",
+            node.display()
+        )),
+    }
+}
+
 /// Claude Code runs on Linux only in this version (D147): its protected config was tested
 /// inside srt there, not on macOS.
 fn os_supported(os: Os) -> Result<(), String> {
@@ -546,6 +621,32 @@ fn os_supported(os: Os) -> Result<(), String> {
 #[cfg(test)]
 mod os_tests {
     use super::*;
+
+    #[test]
+    fn srt_runs_only_on_the_node_it_needs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |v: &str| {
+            let d = dir.path().join(v);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("node"), format!("#!/bin/sh\necho {v}\n")).unwrap();
+            std::fs::set_permissions(d.join("node"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            OsString::from(d)
+        };
+        for v in ["v22.11.0", "v22.12.0-rc.1", "v20.19.0"] {
+            let why = node_supported(Some(&path(v))).unwrap_err();
+            assert!(why.contains(v.trim_start_matches('v')), "{v}: {why}");
+            assert!(why.contains("22.12.0 or newer"), "{v}: {why}");
+        }
+        for v in ["v22.12.0", "v22.12.1-pre", "v26.15.0"] {
+            assert_eq!(node_supported(Some(&path(v))), Ok(()), "{v}");
+        }
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let why = node_supported(Some(empty.as_os_str())).unwrap_err();
+        assert!(why.contains("no `node`"), "{why}");
+    }
 
     #[test]
     fn claude_launches_only_on_linux_in_this_version() {

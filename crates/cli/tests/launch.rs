@@ -57,6 +57,15 @@ fn send(s: &mut UnixStream, id: u64, msg: ClientMsg) {
 /// What a Claude task did, in order: the core's notes and refusals, the agent's start, text
 /// and exit, and a failed state. Runs the real `igris core` with the stand-in.
 fn run_claude_task(env: &common::Env, srt: &Path) -> Vec<String> {
+    run_claude_task_with_path(env, srt, std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// [`run_claude_task`] with the core's `PATH`, where srt finds `node`.
+fn run_claude_task_with_path(
+    env: &common::Env,
+    srt: &Path,
+    path: std::ffi::OsString,
+) -> Vec<String> {
     let dir = env.dir.path();
     let data = dir.join("data/igris");
     fs::create_dir_all(&data).unwrap();
@@ -80,6 +89,7 @@ fn run_claude_task(env: &common::Env, srt: &Path) -> Vec<String> {
         .arg("core")
         .env("IGRIS_CLAUDE", &claude)
         .env("CLAUDE_CONFIG_DIR", &login)
+        .env("PATH", path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
@@ -202,6 +212,25 @@ fn a_refused_launch_is_a_problem_and_claude_code_never_starts() {
         "error launch_refused: Claude Code wasn't started: the task's worktree has a file named",
     );
     at(&seen, "note: Failed: Claude Code wasn't started");
+    at(&seen, "failed");
+    assert!(!seen.iter().any(|l| l == "started"), "{seen:#?}");
+}
+
+/// srt runs on the first `node` on IGris's `PATH`: one older than srt needs refuses the launch.
+#[test]
+fn a_node_older_than_srt_needs_refuses_the_launch() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let bin = env.dir.path().join("old-node");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join("node"), "#!/bin/sh\necho v22.11.0\n").unwrap();
+    fs::set_permissions(bin.join("node"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = std::ffi::OsString::from(&bin);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let seen = run_claude_task_with_path(&env, srt, path);
+    at(&seen, "error launch_refused: Claude Code wasn't started.");
+    at(&seen, "Node.js 22.11.0");
     at(&seen, "failed");
     assert!(!seen.iter().any(|l| l == "started"), "{seen:#?}");
 }
