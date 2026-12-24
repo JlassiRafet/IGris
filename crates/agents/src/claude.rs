@@ -164,6 +164,8 @@ pub fn capabilities() -> Capabilities {
         effort: false,
         resume: false,
         tested_version: Some(TESTED_VERSION.into()),
+        // The id of Claude's tool call: `igris mcp-approve` leaves it out of the request.
+        dropped_from_raw: vec!["tool_use_id".into()],
     }
 }
 

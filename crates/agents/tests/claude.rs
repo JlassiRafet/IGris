@@ -409,6 +409,19 @@ mod launch {
     }
 
     #[test]
+    fn the_record_lists_what_is_dropped_from_a_request() {
+        // Claude's approval call carries `tool_use_id`, a request id that names the call, not
+        // what it does; `igris mcp-approve` leaves it out of the request, and the record says so
+        // (D108). Two calls that differ only by it are the same operation.
+        assert_eq!(claude::capabilities().dropped_from_raw, ["tool_use_id"]);
+        let input = json!({"command": "cargo test"});
+        let a = claude::request("r1", "Bash", &input, Path::new("/w"));
+        let b = claude::request("r2", "Bash", &input, Path::new("/w"));
+        assert_eq!(a.raw, b.raw);
+        assert!(a.raw.get("tool_use_id").is_none());
+    }
+
+    #[test]
     fn a_claude_that_never_answers_its_version_is_stopped() {
         let t = tempfile::tempdir().unwrap();
         let hung = script(t.path(), "claude", "exec /bin/sleep 600");
