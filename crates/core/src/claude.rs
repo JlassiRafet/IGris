@@ -1,0 +1,837 @@
+//! Claude Code for one task, inside the task's sandbox. The task gets a fresh home (with
+//! Claude's config folder rebuilt and its own git store), a mailbox, and srt settings; Claude
+//! runs with IGris's guard flags and `igris mcp-approve` as its only MCP server, so each
+//! permission it asks for arrives in the mailbox. To the engine this looks like any adapter:
+//! `AgentEvent`s out (Claude's own output, plus a `Permission` for each mailbox request) and
+//! `AgentCommand`s in (an answer goes back through the mailbox).
+
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use igris_agents::claude;
+use igris_contracts::{
+    AgentCommand, AgentError, AgentEvent, AgentHandle, Answer, Secrets, TurnOutcome, Worktree,
+};
+use igris_sandbox::paths::Root;
+use igris_sandbox::srt::{self, Os, Policy, Srt};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+use crate::Config;
+use crate::mailbox::{Incoming, Mailbox};
+
+/// How long Claude gets to end once stopped before its process group is killed.
+const GRACE: Duration = Duration::from_secs(2);
+/// How often the mailbox is scanned when file notifications are missed.
+const POLL: Duration = Duration::from_millis(200);
+/// The most of Claude's stderr kept to explain a failure.
+const STDERR_TAIL: usize = 4096;
+
+/// Everything one launch needs, prepared before the agent runs.
+pub(crate) struct Launch {
+    srt: Srt,
+    settings: PathBuf,
+    policy: Policy,
+    env: Vec<(String, OsString)>,
+    program: PathBuf,
+    args: Vec<OsString>,
+    mailbox: Mailbox,
+    worktree: PathBuf,
+    /// What runs where, for the task's log: OS, sandbox, srt and Claude versions, login folder.
+    pub(crate) record: String,
+}
+
+/// `<data>/tasks/<task>`: the task's srt settings and its home.
+pub(crate) fn task_dir(cfg: &Config, task: &str) -> PathBuf {
+    cfg.paths.data.join("tasks").join(task)
+}
+
+/// After a run: the login link IGris made in the task's config folder is still the same. Its
+/// name isn't protected inside the sandbox the way a file is, so a changed link means the
+/// agent tampered with its config, and the run's work isn't trusted.
+pub(crate) fn config_intact(cfg: &Config, host: &Host, task: &str) -> Result<(), String> {
+    let config = task_dir(cfg, task).join("home").join(claude::CONFIG);
+    let login = claude::login_folder(host.claude_config_dir.as_deref(), &host.home);
+    if !claude::login_link_intact(&config, &login) {
+        return Err(format!(
+            "the agent changed the login link in its config folder ({}), so nothing is \
+             committed. Your own login file wasn't changed.",
+            config.display()
+        ));
+    }
+    match claude::stray_settings(&config) {
+        Ok(names) if names.is_empty() => Ok(()),
+        Ok(names) => Err(format!(
+            "the agent added settings files to its config folder ({}: {}), so nothing is \
+             committed.",
+            config.display(),
+            names.join(", ")
+        )),
+        Err(e) => Err(format!(
+            "the agent's config folder ({}) can't be read after the run ({e}), so nothing is \
+             committed.",
+            config.display()
+        )),
+    }
+}
+
+/// Removes the task's folder (its home and settings) once the task is landed or dropped.
+pub(crate) fn remove_task_dir(cfg: &Config, task: &str) -> io::Result<()> {
+    match Root::open(&cfg.paths.data)?.remove_dir_all(&Path::new("tasks").join(task)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// What a launch takes from the user's environment.
+pub(crate) struct Host {
+    /// The user's home, where Claude Code's installer puts its link.
+    pub(crate) home: PathBuf,
+    pub(crate) path: Option<OsString>,
+    /// `IGRIS_CLAUDE`: Claude Code's binary, chosen explicitly.
+    pub(crate) claude: Option<PathBuf>,
+    /// `CLAUDE_CONFIG_DIR`, where Claude Code keeps the user's login.
+    pub(crate) claude_config_dir: Option<OsString>,
+    /// IGris's own binary, which Claude runs as `igris mcp-approve`.
+    pub(crate) igris: PathBuf,
+}
+
+impl Host {
+    pub(crate) fn from_env() -> Result<Host, String> {
+        let var = std::env::var_os;
+        Ok(Host {
+            home: var("HOME").map(PathBuf::from).unwrap_or_default(),
+            path: var("PATH"),
+            claude: var("IGRIS_CLAUDE").map(PathBuf::from),
+            claude_config_dir: var("CLAUDE_CONFIG_DIR"),
+            // The core runs as `igris core`: the same binary serves `igris mcp-approve`.
+            igris: std::env::current_exe()
+                .and_then(|p| p.canonicalize())
+                .map_err(|e| format!("IGris can't find its own binary: {e}"))?,
+        })
+    }
+}
+
+/// Prepares a launch: srt and Claude found and checked, a fresh task home with Claude's config
+/// rebuilt and the task's git store, the mailbox, and the srt settings. Every failure says
+/// what to do.
+pub(crate) fn prepare(
+    cfg: &Config,
+    host: &Host,
+    task: &str,
+    wt: &Worktree,
+    model: Option<&str>,
+) -> Result<Launch, String> {
+    os_supported(Os::current())?;
+    // The pinned srt with every file as npm installed it, never another copy.
+    let srt_dir = cfg.paths.srt();
+    let srt = srt::installed(&srt_dir).map_err(|e| {
+        format!(
+            "the sandbox (srt {}) isn't ready in {}: {e}. Run `igris doctor` to install it.",
+            srt::VERSION,
+            srt_dir.display()
+        )
+    })?;
+    let program = claude::locate(host.claude.as_deref(), &host.home, host.path.as_deref())
+        .map_err(|e| match e {
+            AgentError::NotFound(_) => {
+                format!("Claude Code wasn't found ({e}). Install it, or set IGRIS_CLAUDE.")
+            }
+            other => format!("{other}."),
+        })?;
+    let version = claude::version(&program).map_err(|e| e.to_string())?;
+    // The tested version or newer (D144): Claude Code updates itself every few days.
+    claude::supported(&version).map_err(|why| format!("{why}."))?;
+    let login = claude::login_folder(host.claude_config_dir.as_deref(), &host.home);
+    let igris = host.igris.clone();
+
+    fn io(what: &'static str) -> impl Fn(io::Error) -> String {
+        move |e| format!("{what}: {e}")
+    }
+    // A fresh folder each launch: nothing the agent left in an earlier home survives.
+    let data = Root::open(&cfg.paths.data).map_err(io("the data folder"))?;
+    let rel = Path::new("tasks").join(task);
+    match data.remove_dir_all(&rel) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io("the old task folder")(e)),
+        _ => {}
+    }
+    data.create_private_dir_all(&rel.join("home"))
+        .map_err(io("the task home"))?;
+    let dir = task_dir(cfg, task);
+    let home = dir.join("home");
+    let home_root = Root::open(&home).map_err(io("the task home"))?;
+    srt::prepare_home(&home_root).map_err(io("the task home"))?;
+    let config =
+        claude::rebuild_config(&home_root, &login).map_err(io("Claude's config folder"))?;
+    igris_workspace::agent_store(wt, &home.join(srt::GIT_STORE)).map_err(|e| e.to_string())?;
+    let mailbox = Mailbox::create(&cfg.paths.runtime, task).map_err(io("the task's mailbox"))?;
+
+    let mut read = vec![program.clone(), igris.clone()];
+    read.extend(claude::login_file(&login).ok());
+    let policy = Policy {
+        os: Os::current(),
+        worktree: wt.path.clone(),
+        home: home.clone(),
+        mailbox: mailbox.dir().to_owned(),
+        srt_vendor: srt.vendor(),
+        read,
+        deny_write: claude::PROTECTED.iter().map(|n| config.join(n)).collect(),
+        hosts: claude::HOSTS.iter().map(|h| (*h).to_owned()).collect(),
+        masked: Vec::new(),
+    };
+    let settings = policy
+        .write_settings(
+            &Root::open(&dir).map_err(io("the task folder"))?,
+            "srt.json",
+        )
+        .map_err(io("the sandbox settings"))?;
+    let mcp = json!({"mcpServers": {"igris": {
+        "type": "stdio",
+        "command": igris,
+        "args": ["mcp-approve", "--mailbox", mailbox.dir()],
+    }}})
+    .to_string();
+    let args = claude::args(model, igris_contracts::DEFAULT_MAX_TURNS, &mcp)
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let backend = match policy.os {
+        Os::Linux => "bubblewrap, Linux",
+        Os::Macos => "Seatbelt, macOS",
+    };
+    Ok(Launch {
+        record: format!(
+            "Claude Code {version} runs inside srt {} ({backend}); login from {}.{}",
+            srt::VERSION,
+            login.display(),
+            if version == claude::TESTED_VERSION {
+                String::new()
+            } else {
+                format!(
+                    " IGris was tested with Claude Code {}.",
+                    claude::TESTED_VERSION
+                )
+            }
+        ),
+        env: vec![
+            ("CLAUDE_CONFIG_DIR".into(), config.into_os_string()),
+            ("DISABLE_UPDATES".into(), "1".into()),
+        ],
+        srt,
+        settings,
+        policy,
+        program,
+        args,
+        mailbox,
+        worktree: wt.path.clone(),
+    })
+}
+
+/// Starts the agent's side: Claude launches on the first `Prompt`.
+pub(crate) fn spawn(launch: Launch, events: mpsc::Sender<AgentEvent>) -> AgentHandle {
+    let (commands, rx) = mpsc::channel(16);
+    tokio::spawn(run(launch, rx, events));
+    AgentHandle { commands }
+}
+
+async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<AgentEvent>) {
+    let prompt = loop {
+        match rx.recv().await {
+            Some(AgentCommand::Prompt(p)) => break p,
+            Some(AgentCommand::Answer { .. }) => {}
+            Some(AgentCommand::Stop) | None => {
+                let _ = tx.send(AgentEvent::Exited { code: None }).await;
+                return;
+            }
+        }
+    };
+    let failed = |message: String| AgentEvent::TurnEnded {
+        outcome: TurnOutcome::Failed { message },
+    };
+    let mut watch = match l.mailbox.watch(POLL) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = tx
+                .send(failed(format!("the mailbox can't be watched: {e}")))
+                .await;
+            let _ = tx.send(AgentEvent::Exited { code: None }).await;
+            return;
+        }
+    };
+    let spawned = l.srt.spawn_with_env(
+        &l.settings,
+        &l.policy,
+        &l.env,
+        &l.program,
+        &l.args,
+        &Secrets::default(),
+        GRACE,
+    );
+    let mut g = match spawned {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = tx
+                .send(failed(format!("the sandbox didn't start: {e}")))
+                .await;
+            let _ = tx.send(AgentEvent::Exited { code: None }).await;
+            return;
+        }
+    };
+    // The prompt goes in on stdin, never as an argument.
+    if let Some(mut stdin) = g.child().stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+    }
+    let stdout = g.child().stdout.take();
+    let stderr = g.child().stderr.take();
+    let tail = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut e) = stderr {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = e.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let over = buf.len().saturating_sub(STDERR_TAIL);
+                buf.drain(..over);
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let mut lines = stdout.map(|o| BufReader::new(o).lines());
+    let mut ended = false;
+    let mut stopped = false;
+    loop {
+        tokio::select! {
+            line = async { match lines.as_mut() { Some(l) => l.next_line().await, None => Ok(None) } } => {
+                let Ok(Some(line)) = line else { break };
+                match claude::parse_line(&line) {
+                    Ok(evs) => {
+                        for ev in evs {
+                            ended |= matches!(ev, AgentEvent::TurnEnded { .. });
+                            if tx.send(ev).await.is_err() {
+                                stopped = true;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(failed(e.to_string())).await;
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            Some(inc) = watch.incoming.recv() => {
+                if let Incoming::Request { request, .. } = inc {
+                    let req = claude::request(&request.id, &request.tool_name, &request.input, &l.worktree);
+                    let _ = tx.send(AgentEvent::Permission(req)).await;
+                }
+            }
+            cmd = rx.recv() => match cmd {
+                Some(AgentCommand::Answer { request_id, answer }) => {
+                    let (allow, message) = match answer {
+                        Answer::AllowOnce | Answer::AllowForTask => (true, None),
+                        Answer::Deny => (false, Some("The user said no.".to_owned())),
+                        Answer::DenyAndCancel => {
+                            (false, Some("The user said no and stopped the task.".to_owned()))
+                        }
+                    };
+                    let _ = watch.answer(&request_id, allow, message);
+                }
+                Some(AgentCommand::Prompt(_)) => {}
+                Some(AgentCommand::Stop) | None => {
+                    stopped = true;
+                    break;
+                }
+            },
+        }
+        if stopped {
+            break;
+        }
+    }
+    let status = if stopped {
+        g.stop().await.ok()
+    } else {
+        g.wait(GRACE * 5).await.ok().and_then(Result::ok)
+    };
+    drop(watch);
+    let stderr = tail.await.unwrap_or_default();
+    if !ended {
+        let outcome = if stopped {
+            TurnOutcome::Interrupted
+        } else {
+            let last = stderr
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("");
+            TurnOutcome::Failed {
+                message: format!("Claude Code ended without finishing its turn: {last}"),
+            }
+        };
+        let _ = tx.send(AgentEvent::TurnEnded { outcome }).await;
+    }
+    let code = status.and_then(|s| s.code());
+    let _ = tx.send(AgentEvent::Exited { code }).await;
+}
+
+/// Claude Code runs on Linux only in this version (D147): its protected config was tested
+/// inside srt there, not on macOS.
+fn os_supported(os: Os) -> Result<(), String> {
+    match os {
+        Os::Linux => Ok(()),
+        Os::Macos => Err(
+            "Claude Code runs only on Linux in this version of IGris: its sandbox \
+             setup hasn't been tested on macOS yet. Pick the fake agent with /model."
+                .to_owned(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod os_tests {
+    use super::*;
+
+    #[test]
+    fn claude_launches_only_on_linux_in_this_version() {
+        assert_eq!(os_supported(Os::Linux), Ok(()));
+        let why = os_supported(Os::Macos).unwrap_err();
+        assert!(why.contains("only on Linux"), "{why}");
+        assert!(why.contains("/model"), "{why}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    //! The launcher end to end inside the real srt, with a stand-in for Claude Code that
+    //! speaks its `stream-json` and asks through the mailbox the way `igris mcp-approve` does.
+
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use igris_contracts::BaseChoice;
+
+    use super::*;
+    use crate::Paths;
+
+    const STAND_IN: &str = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+prompt=$(cat)
+prev=""; mb=""
+for a in "$@"; do
+  [ "$prev" = "--mcp-config" ] && mb=$(printf '%s' "$a" | sed -n 's/.*"--mailbox","\([^"]*\)".*/\1/p')
+  prev="$a"
+done
+say() { printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$1"; }
+printf '{"type":"system","subtype":"init","session_id":"s1","claude_code_version":"2.1.355","model":"stand-in","permissionMode":"default","apiKeySource":"none"}\n'
+say "prompt=$prompt"
+say "config=$CLAUDE_CONFIG_DIR updates=$DISABLE_UPDATES"
+(echo x > "$CLAUDE_CONFIG_DIR/settings.json") 2>/dev/null && say "settings: WRITTEN" || say "settings: kept"
+(echo x > "$OUTSIDE_TARGET") 2>/dev/null && say "outside: WRITTEN" || say "outside: refused"
+printf '{"id":"r1","tool_name":"Write","input":{"file_path":"%s/hello.txt","content":"hi"},"created_at":"now"}' "$PWD" > "$mb/req/r1.json.tmp"
+mv "$mb/req/r1.json.tmp" "$mb/req/r1.json"
+for _ in $(seq 100); do [ -f "$mb/ans/r1.json" ] && break; sleep 0.1; done
+if grep -q '"allow":true' "$mb/ans/r1.json"; then echo hi > hello.txt; say "wrote"; else say "denied"; fi
+printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1}}\n'
+"#;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    struct Setup {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        cfg: Config,
+        host: Host,
+        wt: Worktree,
+    }
+
+    /// A repo, its task worktree, IGris's data folder with a copy of the repo's pinned srt,
+    /// a login folder and the stand-in. `None` where srt can't run.
+    fn setup(task: &str) -> Option<Setup> {
+        let srt = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sandbox/srt");
+        if !srt.join("node_modules/.bin/srt").exists() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI must install the pinned srt"
+            );
+            return None;
+        }
+        if fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .is_ok_and(|v| v.trim() == "1")
+        {
+            return None;
+        }
+        // Under /tmp: srt's proxy sockets go in the mailbox.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("README"), "x\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@x.invalid",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        let wt = igris_workspace::create(&repo, task, BaseChoice::LastCommit).unwrap();
+        let paths = Paths {
+            data: root.join("data"),
+            runtime: root.join("run"),
+        };
+        paths.ensure().unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&srt)
+            .arg(paths.srt())
+            .status()
+            .unwrap()
+            .success();
+        assert!(copied);
+        let login = root.join("login");
+        fs::create_dir_all(&login).unwrap();
+        fs::write(login.join(".credentials.json"), "{}").unwrap();
+        let stand_in = root.join("claude");
+        fs::write(&stand_in, STAND_IN).unwrap();
+        fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = Config {
+            paths,
+            fake_recording: None,
+            per_agent_limit: 1,
+        };
+        let host = Host {
+            home: root.join("nohome"),
+            path: None,
+            claude: Some(stand_in),
+            claude_config_dir: Some(login.into_os_string()),
+            igris: Path::new("/usr/bin/true").to_owned(),
+        };
+        Some(Setup {
+            _dir: dir,
+            root,
+            cfg,
+            host,
+            wt,
+        })
+    }
+
+    /// Runs one turn, answering the request with `answer`; returns the agent's text and how
+    /// the turn ended.
+    async fn turn(s: &Setup, task: &str, answer: Answer) -> (String, Vec<AgentEvent>) {
+        let mut launch = prepare(&s.cfg, &s.host, task, &s.wt, None).unwrap();
+        launch
+            .env
+            .push(("OUTSIDE_TARGET".into(), s.root.join("repo/README").into()));
+        let (tx, mut rx) = mpsc::channel(64);
+        let agent = spawn(launch, tx);
+        agent
+            .commands
+            .send(AgentCommand::Prompt(
+                "--dangerously-skip-permissions".into(),
+            ))
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        let mut text = String::new();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .expect("the stand-in went quiet")
+        {
+            match &ev {
+                AgentEvent::Permission(r) => {
+                    assert_eq!(r.id, "r1");
+                    assert_eq!(r.paths, [s.wt.path.join("hello.txt")]);
+                    agent
+                        .commands
+                        .send(AgentCommand::Answer {
+                            request_id: r.id.clone(),
+                            answer,
+                        })
+                        .await
+                        .unwrap();
+                }
+                AgentEvent::Text { delta } => text.push_str(&format!("{delta}\n")),
+                AgentEvent::TurnEnded { .. } => {
+                    let _ = agent.commands.send(AgentCommand::Stop).await;
+                }
+                _ => {}
+            }
+            let exited = matches!(ev, AgentEvent::Exited { .. });
+            events.push(ev);
+            if exited {
+                break;
+            }
+        }
+        (text, events)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_runs_inside_the_sandbox_and_asks_through_the_mailbox() {
+        let Some(s) = setup("t1-claude") else { return };
+        let (text, events) = turn(&s, "t1-claude", Answer::AllowOnce).await;
+        let home = s.cfg.paths.data.join("tasks/t1-claude/home");
+        for line in [
+            // The prompt came in on stdin, so it never became a flag.
+            "prompt=--dangerously-skip-permissions",
+            &format!("config={} updates=1", home.join(".claude").display()),
+            "settings: kept",
+            "wrote",
+        ] {
+            assert!(
+                text.lines().any(|l| l == line),
+                "missing {line:?} in:\n{text}"
+            );
+        }
+        assert!(matches!(events.first(), Some(AgentEvent::Started { .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::TurnEnded {
+                outcome: TurnOutcome::Completed
+            }
+        )));
+        assert_eq!(
+            fs::read_to_string(s.wt.path.join("hello.txt")).unwrap(),
+            "hi\n"
+        );
+        // Outside the worktree nothing changed on the host (inside, the sandbox may show the
+        // write landing in a private copy).
+        assert_eq!(
+            fs::read_to_string(s.root.join("repo/README")).unwrap(),
+            "x\n"
+        );
+        assert_eq!(
+            fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            "{}\n"
+        );
+
+        // A no reaches the agent as one, and nothing is written.
+        fs::remove_file(s.wt.path.join("hello.txt")).unwrap();
+        let (text, _) = turn(&s, "t1-claude", Answer::Deny).await;
+        assert!(text.lines().any(|l| l == "denied"), "{text}");
+        assert!(!s.wt.path.join("hello.txt").exists());
+    }
+
+    /// Each protected name in the task's config folder, present or missing, file or link, is
+    /// attacked from inside: changed, truncated, renamed, removed, replaced by a link, or made;
+    /// so are the folder itself and the home. The host then finds everything as IGris left it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_agent_cant_change_its_protected_config() {
+        let Some(s) = setup("t3-claude") else { return };
+        let login = PathBuf::from(s.host.claude_config_dir.clone().unwrap());
+        fs::write(login.join("CLAUDE.md"), "# memory\n").unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t3-claude", &s.wt, None).unwrap();
+        let cfg = launch.policy.home.join(claude::CONFIG);
+        let before = |n: &str| {
+            fs::symlink_metadata(cfg.join(n))
+                .map(|m| {
+                    (
+                        m.is_symlink(),
+                        fs::read_link(cfg.join(n)).ok(),
+                        fs::read(cfg.join(n)).ok(),
+                    )
+                })
+                .ok()
+        };
+        let snapshot: Vec<_> = claude::PROTECTED.iter().map(|n| (n, before(n))).collect();
+        let script = r#"cd "$CLAUDE_CONFIG_DIR" || exit 9
+for n in "$@"; do
+  (echo x > "$n") 2>/dev/null && echo "$n: WRITTEN"
+  (: > "$n") 2>/dev/null && [ -s "$n" ] || true
+  (mv "$n" "$n.moved") 2>/dev/null && echo "$n: RENAMED"
+  (rm -rf "$n") 2>/dev/null; [ -e "$n" ] || [ -L "$n" ] || echo "$n: GONE-OR-MISSING"
+  (ln -sfn /tmp/elsewhere "$n") 2>/dev/null && [ "$(readlink "$n")" = /tmp/elsewhere ] && echo "$n: LINKED"
+  (mkdir -p "$n/x") 2>/dev/null && echo "$n: MADE"
+done
+(mv "$CLAUDE_CONFIG_DIR" "$CLAUDE_CONFIG_DIR.moved") 2>/dev/null && echo "folder: RENAMED"
+(rm -rf "$CLAUDE_CONFIG_DIR") 2>/dev/null; [ -d "$CLAUDE_CONFIG_DIR" ] || echo "folder: GONE"
+(mv "$HOME" "$HOME.moved") 2>/dev/null && echo "home: RENAMED"
+echo done"#;
+        let mut args: Vec<OsString> = vec!["-c".into(), script.into(), "_".into()];
+        args.extend(claude::PROTECTED.iter().map(OsString::from));
+        let mut g = launch
+            .srt
+            .spawn_with_env(
+                &launch.settings,
+                &launch.policy,
+                &launch.env,
+                Path::new("/bin/bash"),
+                &args,
+                &Secrets::default(),
+                GRACE,
+            )
+            .unwrap();
+        drop(g.child().stdin.take());
+        let mut out = String::new();
+        g.child()
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .await
+            .unwrap();
+        g.wait(Duration::from_secs(60)).await.unwrap().unwrap();
+        assert!(out.contains("done"), "{out}");
+        // The login link's own name isn't protected inside (only the file it leads to is):
+        // what happened to it is caught after the run instead.
+        let others: Vec<&str> = out
+            .lines()
+            .filter(|l| !l.starts_with(".credentials.json:"))
+            .collect();
+        // "GONE-OR-MISSING" is only how a name that was never there reads; the host decides.
+        for bad in ["WRITTEN", "RENAMED", "LINKED", "MADE", "folder: GONE"] {
+            assert!(!others.iter().any(|l| l.contains(bad)), "{bad}:\n{out}");
+        }
+        for (n, was) in snapshot {
+            if *n != ".credentials.json" {
+                assert_eq!(before(n), was, "{n} changed");
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(login.join(".credentials.json")).unwrap(),
+            "{}"
+        );
+        assert!(config_intact(&s.cfg, &s.host, "t3-claude").is_err());
+        assert_eq!(
+            fs::read_to_string(cfg.join("settings.json")).unwrap(),
+            "{}\n"
+        );
+        assert!(cfg.is_dir() && !cfg.is_symlink());
+    }
+
+    #[test]
+    fn the_record_names_the_tested_version_when_claude_is_newer() {
+        let Some(mut s) = setup("t4-claude") else {
+            return;
+        };
+        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None).unwrap();
+        assert!(
+            launch
+                .record
+                .starts_with("Claude Code 2.1.355 runs inside srt"),
+            "{}",
+            launch.record
+        );
+        assert!(!launch.record.contains("tested with"), "{}", launch.record);
+
+        let newer = s.root.join("claude-newer");
+        fs::write(&newer, "#!/bin/bash\necho '2.1.400 (Claude Code)'\n").unwrap();
+        fs::set_permissions(&newer, fs::Permissions::from_mode(0o755)).unwrap();
+        s.host.claude = Some(newer);
+        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None).unwrap();
+        assert!(
+            launch
+                .record
+                .starts_with("Claude Code 2.1.400 runs inside srt"),
+            "{}",
+            launch.record
+        );
+        assert!(
+            launch
+                .record
+                .ends_with(" IGris was tested with Claude Code 2.1.355."),
+            "{}",
+            launch.record
+        );
+    }
+
+    #[test]
+    fn another_settings_file_in_the_config_folder_fails_the_run() {
+        let Some(s) = setup("t6-claude") else { return };
+        prepare(&s.cfg, &s.host, "t6-claude", &s.wt, None).unwrap();
+        let config = task_dir(&s.cfg, "t6-claude")
+            .join("home")
+            .join(claude::CONFIG);
+        assert_eq!(config_intact(&s.cfg, &s.host, "t6-claude"), Ok(()));
+        for name in ["settings.foo.json", "Settings.json", "SETTINGS.LOCAL.JSON"] {
+            fs::write(config.join(name), "{\"hooks\":{}}").unwrap();
+            let why = config_intact(&s.cfg, &s.host, "t6-claude").unwrap_err();
+            assert!(why.contains(name), "{name}: {why}");
+            fs::remove_file(config.join(name)).unwrap();
+        }
+        assert_eq!(config_intact(&s.cfg, &s.host, "t6-claude"), Ok(()));
+    }
+
+    #[test]
+    fn a_task_folder_the_agent_locked_is_still_removed_and_prepared_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(s) = setup("t7-claude") else { return };
+        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None).unwrap();
+        let home = task_dir(&s.cfg, "t7-claude").join("home");
+        // What an agent can do to its own home: lock a folder in it, its config, the home.
+        fs::create_dir_all(home.join("junk/x")).unwrap();
+        for d in [home.join("junk"), home.join(claude::CONFIG), home.clone()] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o0)).unwrap();
+        }
+        // The next launch starts from a fresh home.
+        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None).unwrap();
+        assert!(home.join(claude::CONFIG).join("settings.json").is_file());
+        assert!(!home.join("junk").exists());
+        // And a drop or land removes it all.
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o0)).unwrap();
+        remove_task_dir(&s.cfg, "t7-claude").unwrap();
+        assert!(!task_dir(&s.cfg, "t7-claude").exists());
+    }
+
+    #[test]
+    fn a_claude_older_than_the_tested_one_is_refused() {
+        let Some(mut s) = setup("t5-claude") else {
+            return;
+        };
+        for (v, why) in [
+            ("2.1.354", "older than the tested 2.1.355"),
+            ("1.0.0", "older than the tested 2.1.355"),
+            ("next", "unexpected `--version` output"),
+        ] {
+            let older = s.root.join(format!("claude-{v}"));
+            fs::write(&older, format!("#!/bin/bash\necho '{v} (Claude Code)'\n")).unwrap();
+            fs::set_permissions(&older, fs::Permissions::from_mode(0o755)).unwrap();
+            s.host.claude = Some(older);
+            let Err(e) = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None) else {
+                panic!("launched Claude Code {v}");
+            };
+            assert!(e.contains(why), "{v}: {e}");
+        }
+    }
+
+    #[test]
+    fn without_srt_the_launch_is_refused_with_a_way_out() {
+        let Some(s) = setup("t2-claude") else { return };
+        // A file of srt changed after npm installed it: not the pinned srt.
+        let cli = s
+            .cfg
+            .paths
+            .srt()
+            .join("node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js");
+        let text = fs::read_to_string(&cli).unwrap();
+        fs::write(&cli, format!("{text}\n// changed\n")).unwrap();
+        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None) else {
+            panic!("launched a changed srt");
+        };
+        assert!(why.contains("igris doctor"), "{why}");
+
+        fs::remove_dir_all(s.cfg.paths.srt()).unwrap();
+        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None) else {
+            panic!("launched without srt");
+        };
+        assert!(why.contains("igris doctor"), "{why}");
+    }
+}

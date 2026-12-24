@@ -148,4 +148,8 @@ pub struct Capabilities {
     pub effort: bool,
     pub resume: bool,
     pub tested_version: Option<String>,
+    /// Fields of the agent's permission request left out of `PermissionRequest::raw` (D108):
+    /// only ids, timestamps or display text that can't change what the operation does.
+    #[serde(default)]
+    pub dropped_from_raw: Vec<String>,
 }

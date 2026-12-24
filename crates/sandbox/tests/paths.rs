@@ -174,3 +174,68 @@ fn open_dir_is_a_root_of_its_own() {
         assert!(sub.read(Path::new("../inside/secret")).is_err());
     });
 }
+
+#[test]
+fn lists_a_folder_and_makes_links_beneath_the_root_only() {
+    let t = setup();
+    symlink(t.path().join("outside"), t.path().join("root/out")).unwrap();
+    both(&t, |root| {
+        let mut names = root.entries(Path::new("inside")).unwrap();
+        names.sort();
+        assert_eq!(names, ["secret"]);
+        // A folder reached through a link out of the root is never listed.
+        assert!(root.entries(Path::new("out")).is_err());
+        root.symlink(Path::new("/some/target"), Path::new("inside/l"))
+            .unwrap();
+        assert_eq!(
+            fs::read_link(t.path().join("root/inside/l")).unwrap(),
+            Path::new("/some/target")
+        );
+        fs::remove_file(t.path().join("root/inside/l")).unwrap();
+        // Nor is a link made through one.
+        assert!(root.symlink(Path::new("/x"), Path::new("out/l")).is_err());
+        assert!(!t.path().join("outside/l").exists());
+        assert!(root.symlink(Path::new("/x"), Path::new("../l")).is_err());
+    });
+}
+
+#[test]
+fn a_folder_its_owner_locked_is_still_removed_and_nothing_outside_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = setup();
+    let root = t.path().join("root");
+    let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+    // What an agent can leave in its own home: a folder nobody may enter, one nobody may
+    // write to, a file inside each, and a link to a folder outside that it locked too.
+    fs::create_dir_all(root.join("home/locked/deeper")).unwrap();
+    fs::write(root.join("home/locked/deeper/f"), "x").unwrap();
+    fs::create_dir_all(root.join("home/readonly")).unwrap();
+    fs::write(root.join("home/readonly/f"), "x").unwrap();
+    symlink(t.path().join("outside"), root.join("home/out")).unwrap();
+    fs::set_permissions(t.path().join("outside"), fs::Permissions::from_mode(0o500)).unwrap();
+    fs::set_permissions(
+        root.join("home/locked/deeper"),
+        fs::Permissions::from_mode(0o0),
+    )
+    .unwrap();
+    fs::set_permissions(root.join("home/locked"), fs::Permissions::from_mode(0o0)).unwrap();
+    fs::set_permissions(
+        root.join("home/readonly"),
+        fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
+    fs::set_permissions(root.join("home"), fs::Permissions::from_mode(0o0)).unwrap();
+
+    Root::open(&root)
+        .unwrap()
+        .remove_dir_all(Path::new("home"))
+        .unwrap();
+    assert!(!root.join("home").exists());
+    // The link was removed, not followed: the folder outside keeps its files and its mode.
+    assert_eq!(mode(&t.path().join("outside")), 0o500);
+    assert_eq!(
+        fs::read_to_string(t.path().join("outside/secret")).unwrap(),
+        "OUTSIDE"
+    );
+    fs::set_permissions(t.path().join("outside"), fs::Permissions::from_mode(0o755)).unwrap();
+}

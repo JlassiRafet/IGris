@@ -483,6 +483,13 @@ async fn remove_worktree(sh: &Arc<Shared>, t: &TaskRecord) {
             TaskEvent::Note(format!("The worktree couldn't be removed: {e}")),
         );
     }
+    let (cfg, id) = (sh.cfg.clone(), t.id.clone());
+    if let Err(e) = blocking(move || crate::claude::remove_task_dir(&cfg, &id)).await {
+        let _ = sh.emit(
+            &t.id,
+            TaskEvent::Note(format!("The task's folder couldn't be removed: {e}")),
+        );
+    }
 }
 
 #[cfg(test)]

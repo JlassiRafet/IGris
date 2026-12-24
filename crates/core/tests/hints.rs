@@ -1,8 +1,9 @@
 //! Every fix the core sends must name something that exists: a real `igris` command, or a
 //! screen the TUI has. Scans the core's source, where every `Problem` text is written.
 
-/// The commands `igris` has today (bare `igris` opens the TUI).
-const COMMANDS: [&str; 4] = ["", "version", "doctor", "core"];
+/// The commands `igris` has today (bare `igris` opens the TUI; `mcp-approve` is the MCP
+/// server Claude Code runs inside a task's sandbox).
+const COMMANDS: [&str; 5] = ["", "version", "doctor", "core", "mcp-approve"];
 
 fn sources() -> Vec<(String, String)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

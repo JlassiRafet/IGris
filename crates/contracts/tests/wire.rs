@@ -563,7 +563,14 @@ fn round_trip_types_outside_the_wire_files() {
         effort: false,
         resume: true,
         tested_version: Some("2.1.347".into()),
+        dropped_from_raw: vec!["tool_use_id".into()],
     });
+    // A record written before `dropped_from_raw` existed reads as dropping nothing.
+    let old: Capabilities = serde_json::from_str(
+        r#"{"read_only_modes":[],"approvals":true,"effort":false,"resume":false,"tested_version":null}"#,
+    )
+    .unwrap();
+    assert!(old.dropped_from_raw.is_empty());
     for c in [
         AgentCommand::Prompt("go".into()),
         AgentCommand::Answer {
