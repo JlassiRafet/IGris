@@ -66,6 +66,16 @@ fn run_claude_task_with_path(
     srt: &Path,
     path: std::ffi::OsString,
 ) -> Vec<String> {
+    run_claude_task_in(env, srt, path, &env.dir.path().join("run"))
+}
+
+/// [`run_claude_task`] with the core's `PATH` and `XDG_RUNTIME_DIR`.
+fn run_claude_task_in(
+    env: &common::Env,
+    srt: &Path,
+    path: std::ffi::OsString,
+    runtime: &Path,
+) -> Vec<String> {
     let dir = env.dir.path();
     let data = dir.join("data/igris");
     fs::create_dir_all(&data).unwrap();
@@ -90,13 +100,14 @@ fn run_claude_task_with_path(
         .env("IGRIS_CLAUDE", &claude)
         .env("CLAUDE_CONFIG_DIR", &login)
         .env("PATH", path)
+        .env("XDG_RUNTIME_DIR", runtime)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
     let t = Instant::now();
     let mut s = loop {
-        match UnixStream::connect(env.socket()) {
+        match UnixStream::connect(runtime.join("igris/core.sock")) {
             Ok(s) => break s,
             Err(_) if t.elapsed() < Duration::from_secs(10) => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -268,4 +279,20 @@ fn a_node_in_the_repo_never_runs_whatever_the_path_says() {
         "the repo's node ran on the host: {seen:#?}"
     );
     at(&seen, "text: stand-in ran");
+}
+
+/// srt's sockets go in the task's mailbox; under a runtime folder too deep for them the
+/// launch is refused and says so, instead of failing inside the sandbox.
+#[test]
+fn a_runtime_folder_too_deep_for_srts_sockets_refuses_the_launch() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let deep = env.dir.path().join("a-rather-long-runtime-folder-name");
+    fs::create_dir(&deep).unwrap();
+    fs::set_permissions(&deep, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let seen = run_claude_task_in(&env, srt, path, &deep);
+    at(&seen, "error launch_refused: Claude Code wasn't started.");
+    at(&seen, "XDG_RUNTIME_DIR");
+    assert!(!seen.iter().any(|l| l == "started"), "{seen:#?}");
 }
