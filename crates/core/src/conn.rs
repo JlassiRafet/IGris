@@ -275,6 +275,10 @@ fn subscribe(
                 CoreMsg::CardClosed { card } => task
                     .as_ref()
                     .is_none_or(|x| card.starts_with(&format!("{x}:"))),
+                // Not tied to one task in the message: for clients watching every task.
+                CoreMsg::Error { id: None, code, .. } => {
+                    task.is_none() && code == engine::LAUNCH_REFUSED
+                }
                 _ => false,
             };
             if wanted && out.send(msg).await.is_err() {

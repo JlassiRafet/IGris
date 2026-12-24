@@ -568,13 +568,13 @@ fn claude_code(h: &Host) -> Check {
             clean(&e.to_string()),
             format!("Set IGRIS_CLAUDE to Claude Code's own program, {again}"),
         )),
-        Ok(bin) => match claude::version(&bin) {
-            Err(e) => Outcome::Fail(problem_of(
+        Ok(bin) => match claude_version(h, &bin) {
+            Err(why) => Outcome::Fail(problem_of(
                 format!(
                     "Claude Code at {} didn't report its version.",
                     bin.display()
                 ),
-                clean(&e.to_string()),
+                why,
                 format!("Check that `{} --version` works, {again}", bin.display()),
             )),
             Ok(v) => match claude::supported(&v) {
@@ -598,6 +598,47 @@ fn claude_code(h: &Host) -> Check {
         },
     };
     Check { name, outcome }
+}
+
+/// `claude --version` as a launch runs it (updates off, a plain `PATH`, `HOME`), but through
+/// [`run_briefly`], so nothing it starts outlives the doctor: its first word when that is an
+/// `x.y.z` version, or why not.
+fn claude_version(h: &Host, bin: &Path) -> Result<String, String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("DISABLE_UPDATES", "1");
+    if let Some(home) = &h.home {
+        cmd.env("HOME", home);
+    }
+    let printed = match run_briefly(cmd) {
+        Ran::Said(text) => text,
+        Ran::Failed(_) => return Err(format!("`{} --version` failed.", bin.display())),
+        Ran::NotStarted(why) => return Err(format!("It couldn't start ({}).", clean(&why))),
+        Ran::Hung => {
+            return Err(format!(
+                "It didn't answer `--version` within {} s, so it was stopped.",
+                WAIT.as_secs()
+            ));
+        }
+    };
+    let word = printed.split_whitespace().next().unwrap_or("");
+    let numbers = word.split('.').collect::<Vec<_>>();
+    if numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        Ok(word.to_owned())
+    } else {
+        let shown: String = printed.trim().chars().take(80).collect();
+        Err(format!(
+            "`{} --version` printed {:?}, not a version.",
+            bin.display(),
+            clean(&shown)
+        ))
+    }
 }
 
 /// Only whether Claude's login file exists; IGris never opens it.

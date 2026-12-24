@@ -787,3 +787,33 @@ fn a_program_that_cant_start_says_why() {
     line(&out, "✗ Node.js at ");
     assert!(out.contains("Why: It couldn't start ("), "{out}");
 }
+
+/// The Claude Code check too: what `claude --version` starts is stopped with it.
+#[cfg(target_os = "linux")]
+#[test]
+fn nothing_the_claude_code_check_runs_outlives_the_doctor() {
+    let h = Host::new();
+    let claude = h.path("bin/claude");
+    for (name, tail) in [
+        ("answers", "echo '2.1.355 (Claude Code)'"),
+        ("hangs", "wait"),
+    ] {
+        let pid = h.path(&format!("{name}.pid"));
+        h.tool(
+            "claude",
+            &format!(
+                "/bin/sleep 600 > /dev/null 2>&1 & echo $! > '{}'; {tail}",
+                pid.display()
+            ),
+        );
+        let (_, out) = h.doctor(&[("IGRIS_CLAUDE", &claude)]);
+        assert!(out.contains("Claude Code"), "{out}");
+        let pid = fs::read_to_string(&pid).unwrap();
+        let pid = pid.trim();
+        let gone = gone(pid);
+        if !gone {
+            let _ = Command::new("kill").arg(pid).status();
+        }
+        assert!(gone, "{name}: process {pid} outlived the doctor");
+    }
+}

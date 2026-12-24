@@ -54,10 +54,9 @@ fn send(s: &mut UnixStream, id: u64, msg: ClientMsg) {
     s.write_all(&line).unwrap();
 }
 
-#[test]
-fn the_core_checks_the_sandbox_before_claude_code_starts() {
-    let Some(srt) = srt_here() else { return };
-    let env = common::env("");
+/// What a Claude task did, in order: the core's notes and refusals, the agent's start, text
+/// and exit, and a failed state. Runs the real `igris core` with the stand-in.
+fn run_claude_task(env: &common::Env, srt: &Path) -> Vec<String> {
     let dir = env.dir.path();
     let data = dir.join("data/igris");
     fs::create_dir_all(&data).unwrap();
@@ -123,15 +122,23 @@ fn the_core_checks_the_sandbox_before_claude_code_starts() {
         },
     );
     s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
-    // What happened, in order: the core's notes and the agent's start, text and exit.
     let mut seen: Vec<String> = Vec::new();
     for line in BufReader::new(s).lines() {
         let line = line.expect("the core went quiet");
         let Ok(msg) = serde_json::from_str::<CoreMsg>(&line) else {
             continue;
         };
-        let CoreMsg::Event { event, .. } = msg else {
-            continue;
+        let event = match msg {
+            CoreMsg::Event { event, .. } => event,
+            CoreMsg::Error {
+                id: None,
+                code,
+                problem,
+            } => {
+                seen.push(format!("error {code}: {}", problem.what));
+                continue;
+            }
+            _ => continue,
         };
         match event {
             TaskEvent::Note(n) => seen.push(format!("note: {n}")),
@@ -150,12 +157,51 @@ fn the_core_checks_the_sandbox_before_claude_code_starts() {
     }
     let _ = core.kill();
     let _ = core.wait();
-    let at = |what: &str| {
-        seen.iter()
-            .position(|l| l.contains(what))
-            .unwrap_or_else(|| panic!("no {what:?} in {seen:#?}"))
-    };
-    let checked = at("note: Before launch, IGris's sandbox check passed");
-    assert!(checked < at("started"), "{seen:#?}");
-    at("text: stand-in ran");
+    seen
+}
+
+fn at(seen: &[String], what: &str) -> usize {
+    seen.iter()
+        .position(|l| l.contains(what))
+        .unwrap_or_else(|| panic!("no {what:?} in {seen:#?}"))
+}
+
+#[test]
+fn the_core_checks_the_sandbox_before_claude_code_starts() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let seen = run_claude_task(&env, srt);
+    let checked = at(&seen, "note: Before launch, IGris's sandbox check passed");
+    assert!(checked < at(&seen, "started"), "{seen:#?}");
+    at(&seen, "text: stand-in ran");
+}
+
+/// A refused launch reaches the client as a `Problem` (an `error` with no request id), and
+/// the task fails with the reason in its log; the agent never starts.
+#[test]
+fn a_refused_launch_is_a_problem_and_claude_code_never_starts() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    // A repo file named like the probe's mark: the check refuses rather than touch it.
+    fs::write(env.repo.join("igris-probe"), "mine\n").unwrap();
+    common::git(&env.repo, &["add", "igris-probe"]);
+    common::git(
+        &env.repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "mark",
+        ],
+    );
+    let seen = run_claude_task(&env, srt);
+    at(
+        &seen,
+        "error launch_refused: Claude Code wasn't started: the task's worktree has a file named",
+    );
+    at(&seen, "note: Failed: Claude Code wasn't started");
+    at(&seen, "failed");
+    assert!(!seen.iter().any(|l| l == "started"), "{seen:#?}");
 }

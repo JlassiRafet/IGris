@@ -206,6 +206,21 @@ async fn drive(sh: Arc<Shared>, rec: TaskRecord) {
     schedule(&sh);
 }
 
+/// A launch IGris refused: the `Problem` goes to every client watching all tasks, and its
+/// text becomes the reason the task failed (kept in the task's log).
+fn refused(sh: &Shared, p: Problem) -> String {
+    let text = format!("{} {} {}", p.what, p.why, p.fix);
+    let _ = sh.tx.send(CoreMsg::Error {
+        id: None,
+        code: LAUNCH_REFUSED.into(),
+        problem: p,
+    });
+    text
+}
+
+/// The `error` code of a refused launch, sent without a request id.
+pub(crate) const LAUNCH_REFUSED: &str = "launch_refused";
+
 /// Worktree, agent turn, stop the agent, commit, Ready.
 async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
     let id = rec.id.as_str();
@@ -254,10 +269,22 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                 let host = crate::claude::Host::from_env()?;
                 crate::claude::prepare(&cfg, &host, &task, &w, model.as_deref())
             })
-            .await?;
+            .await
+            .map_err(|why| {
+                refused(
+                    sh,
+                    problem(
+                        "Claude Code wasn't started.",
+                        why,
+                        "Fix that, then start a new task.",
+                    ),
+                )
+            })?;
             sh.emit(id, TaskEvent::Note(launch.record.clone()))?;
             // D82: the sandbox is checked under this task's policy, or nothing launches.
-            let checked = crate::claude::check(&launch, &sh.cfg, id).await?;
+            let checked = crate::claude::check(&launch, &sh.cfg, id)
+                .await
+                .map_err(|p| refused(sh, p))?;
             sh.emit(id, TaskEvent::Note(checked))?;
             crate::claude::spawn(launch, etx)
         }

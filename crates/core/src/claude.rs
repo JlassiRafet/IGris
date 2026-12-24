@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use igris_agents::claude;
 use igris_contracts::{
-    AgentCommand, AgentError, AgentEvent, AgentHandle, Answer, Secrets, TurnOutcome, Worktree,
+    AgentCommand, AgentError, AgentEvent, AgentHandle, Answer, Problem, Secrets, TurnOutcome,
+    Worktree,
 };
 use igris_sandbox::paths::Root;
 use igris_sandbox::probe::{self, Canaries, Outcome, Report};
@@ -242,7 +243,7 @@ pub(crate) fn prepare(
 /// needs works (its worktree, home, temp and cache folders, git). A breach, a failed control
 /// or a check that can't run refuses the launch; there is no fallback. Returns the line for
 /// the task's log.
-pub(crate) async fn check(l: &Launch, cfg: &Config, task: &str) -> Result<String, String> {
+pub(crate) async fn check(l: &Launch, cfg: &Config, task: &str) -> Result<String, Problem> {
     check_with(l, cfg, task, &l.igris, &["sandbox-probe".into()]).await
 }
 
@@ -277,21 +278,49 @@ async fn check_with(
     task: &str,
     program: &Path,
     lead: &[OsString],
-) -> Result<String, String> {
+) -> Result<String, Problem> {
     let refused = |why: String| {
-        crate::text::clean(&format!(
-            "IGris's sandbox check before launch failed, so Claude Code wasn't started: {why}. \
-             Run `igris doctor`; if it finds nothing wrong, please report this."
-        ))
+        crate::engine::problem(
+            "IGris's sandbox check before launch failed, so Claude Code wasn't started.",
+            crate::text::clean(&format!("{why}.")),
+            "Run `igris doctor`; if it finds nothing wrong, please report this.",
+        )
     };
     // The probe writes this file in the worktree and removes it: a repo's own is never touched.
     if fs::symlink_metadata(l.worktree.join(probe::MARK)).is_ok() {
-        return Err(format!(
-            "The task's worktree has a file named `{}`, which IGris's sandbox check writes and \
-             removes before each launch, so Claude Code wasn't started. Rename it in the \
-             repository, then start a new task.",
-            probe::MARK
+        return Err(crate::engine::problem(
+            format!(
+                "Claude Code wasn't started: the task's worktree has a file named `{}`.",
+                probe::MARK
+            ),
+            "IGris's sandbox check writes and removes a file of that name before each launch.",
+            "Rename it in the repository, then start a new task.",
         ));
+    }
+    // srt runs with exactly the settings IGris wrote for this task: a changed file could be
+    // weaker in ways no canary or control shows (a nested sandbox, unfiltered sockets).
+    let own = l.policy.settings().map_err(|e| refused(e.to_string()))?;
+    let written = l
+        .settings
+        .parent()
+        .zip(l.settings.file_name())
+        .ok_or_else(|| io::Error::other("no folder"))
+        .and_then(|(dir, name)| Root::open(dir)?.read(Path::new(name)))
+        .and_then(|f| serde_json::from_reader::<_, serde_json::Value>(f).map_err(io::Error::other));
+    match written {
+        Ok(v) if v == own => {}
+        Ok(_) => {
+            return Err(refused(format!(
+                "the sandbox settings in {} aren't the ones IGris wrote for this task",
+                l.settings.display()
+            )));
+        }
+        Err(e) => {
+            return Err(refused(format!(
+                "the sandbox settings in {} can't be read ({e})",
+                l.settings.display()
+            )));
+        }
     }
     let places = launch_canaries(cfg, task);
     // Canaries a check cut short left behind, removed beneath IGris's own folders only.
@@ -935,6 +964,11 @@ echo done"#;
         }
     }
 
+    /// A refusal as one line, for asserting on.
+    fn said(p: &Problem) -> String {
+        format!("{} {} {}", p.what, p.why, p.fix)
+    }
+
     /// Marks a run of this test binary inside the sandbox as the probe (see [`sandbox_probe`]).
     const PROBE: &str = "IGRIS-TEST-PROBE";
 
@@ -1021,21 +1055,26 @@ echo done"#;
         let Some(mut s) = setup("t9-claude") else {
             return;
         };
-        let l = launch_for_check(&mut s, "t9-claude");
-        // Test-only: the folders holding the canaries readable and writable inside.
-        let mut v: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&l.settings).unwrap()).unwrap();
-        for key in ["allowRead", "allowWrite"] {
-            let list = v["filesystem"][key].as_array_mut().unwrap();
-            for (_, p) in launch_canaries(&s.cfg, "t9-claude") {
-                list.push(p.parent().unwrap().to_str().unwrap().into());
-            }
+        let mut l = launch_for_check(&mut s, "t9-claude");
+        // Test-only: a policy that lets the task read where the canaries go, written out the
+        // way IGris writes every task's settings (a read rule needs the path to exist).
+        for (_, p) in launch_canaries(&s.cfg, "t9-claude") {
+            fs::write(&p, "old").unwrap();
+            l.policy.read.push(p);
         }
-        fs::write(&l.settings, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        l.settings = l
+            .policy
+            .write_settings(
+                &Root::open(&task_dir(&s.cfg, "t9-claude")).unwrap(),
+                "srt.json",
+            )
+            .unwrap();
         let (program, lead) = probe();
-        let why = check_with(&l, &s.cfg, "t9-claude", &program, &lead)
-            .await
-            .unwrap_err();
+        let why = said(
+            &check_with(&l, &s.cfg, "t9-claude", &program, &lead)
+                .await
+                .unwrap_err(),
+        );
         assert!(why.contains("Claude Code wasn't started"), "{why}");
         for (name, _) in launch_canaries(&s.cfg, "t9-claude") {
             assert!(
@@ -1044,6 +1083,51 @@ echo done"#;
             );
         }
         assert_eq!(leftovers(&s), Vec::<PathBuf>::new());
+    }
+
+    /// The settings srt runs with must be the ones IGris wrote for the task: any other file,
+    /// weaker in ways no canary or control can see, refuses the launch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sandbox_settings_other_than_igriss_own_refuse_the_launch() {
+        let Some(mut s) = setup("t14-claude") else {
+            return;
+        };
+        let l = launch_for_check(&mut s, "t14-claude");
+        let own = fs::read_to_string(&l.settings).unwrap();
+        type Change = fn(&mut serde_json::Value);
+        let changes: [(&str, Change); 4] = [
+            ("enableWeakerNestedSandbox", |v| {
+                v["enableWeakerNestedSandbox"] = true.into();
+            }),
+            ("allowAllUnixSockets", |v| {
+                v["network"]["allowAllUnixSockets"] = true.into();
+            }),
+            ("denyWrite", |v| v["filesystem"]["denyWrite"] = json!([])),
+            ("allowRead /home", |v| {
+                v["filesystem"]["allowRead"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push("/home".into());
+            }),
+        ];
+        let (program, lead) = probe();
+        for (what, change) in changes {
+            let mut v: serde_json::Value = serde_json::from_str(&own).unwrap();
+            change(&mut v);
+            fs::write(&l.settings, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+            let why = check_with(&l, &s.cfg, "t14-claude", &program, &lead)
+                .await
+                .unwrap_err();
+            assert!(why.why.contains("sandbox settings"), "{what}: {why:?}");
+            assert!(
+                why.what.contains("Claude Code wasn't started"),
+                "{what}: {why:?}"
+            );
+        }
+        fs::write(&l.settings, &own).unwrap();
+        check_with(&l, &s.cfg, "t14-claude", &program, &lead)
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1056,7 +1140,7 @@ echo done"#;
         let (program, lead) = probe();
         let got = check_with(&l, &s.cfg, "t10-claude", &program, &lead).await;
         fs::set_permissions(&s.wt.path, fs::Permissions::from_mode(0o755)).unwrap();
-        let why = got.unwrap_err();
+        let why = said(&got.unwrap_err());
         assert!(why.contains("Claude Code wasn't started"), "{why}");
         assert!(why.contains("worktree"), "{why}");
     }
@@ -1068,9 +1152,11 @@ echo done"#;
             return;
         };
         let l = launch_for_check(&mut s, "t11-claude");
-        let why = check_with(&l, &s.cfg, "t11-claude", Path::new("/usr/bin/true"), &[])
-            .await
-            .unwrap_err();
+        let why = said(
+            &check_with(&l, &s.cfg, "t11-claude", Path::new("/usr/bin/true"), &[])
+                .await
+                .unwrap_err(),
+        );
         assert!(why.contains("Claude Code wasn't started"), "{why}");
         assert_eq!(leftovers(&s), Vec::<PathBuf>::new());
     }
@@ -1086,9 +1172,11 @@ echo done"#;
         let mark = s.wt.path.join(igris_sandbox::probe::MARK);
         fs::write(&mark, "mine\n").unwrap();
         let (program, lead) = probe();
-        let why = check_with(&l, &s.cfg, "t12-claude", &program, &lead)
-            .await
-            .unwrap_err();
+        let why = said(
+            &check_with(&l, &s.cfg, "t12-claude", &program, &lead)
+                .await
+                .unwrap_err(),
+        );
         assert!(why.contains(igris_sandbox::probe::MARK), "{why}");
         assert_eq!(fs::read_to_string(&mark).unwrap(), "mine\n");
     }
