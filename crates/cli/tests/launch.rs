@@ -1,0 +1,161 @@
+//! A Claude task through the real `igris core`: before Claude Code starts, the core checks the
+//! task's sandbox with the real `igris sandbox-probe` (D82), then launches it. A stand-in for
+//! Claude Code answers `--version` and speaks its `stream-json`. Linux only (Claude Code runs
+//! only there in this version); needs the pinned srt (`npm ci --ignore-scripts` in
+//! `crates/sandbox/srt`): without it this skips locally and fails under `CI`, and under
+//! Ubuntu's AppArmor user-namespace limit srt can't run, so it skips.
+
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use igris_contracts::{
+    AgentEvent, AgentKind, ClientMsg, CoreMsg, Mode, PROTO, Request, TaskEvent, TaskState,
+};
+
+const STAND_IN: &str = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+cat > /dev/null
+printf '{"type":"system","subtype":"init","session_id":"s1","claude_code_version":"2.1.355","model":"stand-in","permissionMode":"default","apiKeySource":"none"}\n'
+printf '{"type":"assistant","message":{"content":[{"type":"text","text":"stand-in ran"}]}}\n'
+printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1}}\n'
+"#;
+
+fn srt_here() -> Option<&'static Path> {
+    let srt = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../sandbox/srt"));
+    if !srt.join("node_modules/.bin/srt").exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must install the pinned srt: npm ci --ignore-scripts in crates/sandbox/srt"
+        );
+        eprintln!("skipped: the pinned srt is not installed (npm ci in crates/sandbox/srt)");
+        return None;
+    }
+    if fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|v| v.trim() == "1")
+    {
+        eprintln!("skipped: AppArmor limits user namespaces here, so srt can't run");
+        return None;
+    }
+    Some(srt)
+}
+
+fn send(s: &mut UnixStream, id: u64, msg: ClientMsg) {
+    let mut line = serde_json::to_vec(&Request { id, msg }).unwrap();
+    line.push(b'\n');
+    s.write_all(&line).unwrap();
+}
+
+#[test]
+fn the_core_checks_the_sandbox_before_claude_code_starts() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let dir = env.dir.path();
+    let data = dir.join("data/igris");
+    fs::create_dir_all(&data).unwrap();
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(srt)
+        .arg(data.join("srt"))
+        .status()
+        .unwrap()
+        .success();
+    assert!(copied);
+    let login = dir.join("login");
+    fs::create_dir(&login).unwrap();
+    fs::write(login.join(".credentials.json"), "{}").unwrap();
+    let claude = dir.join("claude");
+    fs::write(&claude, STAND_IN).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut core = env
+        .igris()
+        .arg("core")
+        .env("IGRIS_CLAUDE", &claude)
+        .env("CLAUDE_CONFIG_DIR", &login)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    let mut s = loop {
+        match UnixStream::connect(env.socket()) {
+            Ok(s) => break s,
+            Err(_) if t.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("the core didn't start: {e}"),
+        }
+    };
+    send(
+        &mut s,
+        1,
+        ClientMsg::Hello {
+            proto: PROTO,
+            client: "test".into(),
+        },
+    );
+    send(
+        &mut s,
+        2,
+        ClientMsg::Subscribe {
+            task: None,
+            since_seq: 0,
+        },
+    );
+    send(
+        &mut s,
+        3,
+        ClientMsg::StartTask {
+            repo: env.repo.clone(),
+            text: "hello".into(),
+            mode: Mode::Build,
+            agent: AgentKind::Claude,
+            model: None,
+        },
+    );
+    s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    // What happened, in order: the core's notes and the agent's start, text and exit.
+    let mut seen: Vec<String> = Vec::new();
+    for line in BufReader::new(s).lines() {
+        let line = line.expect("the core went quiet");
+        let Ok(msg) = serde_json::from_str::<CoreMsg>(&line) else {
+            continue;
+        };
+        let CoreMsg::Event { event, .. } = msg else {
+            continue;
+        };
+        match event {
+            TaskEvent::Note(n) => seen.push(format!("note: {n}")),
+            TaskEvent::Agent(AgentEvent::Started { .. }) => seen.push("started".into()),
+            TaskEvent::Agent(AgentEvent::Text { delta }) => seen.push(format!("text: {delta}")),
+            TaskEvent::State(TaskState::Failed) => {
+                seen.push("failed".into());
+                break;
+            }
+            TaskEvent::Agent(AgentEvent::Exited { .. }) => {
+                seen.push("exited".into());
+                break;
+            }
+            _ => {}
+        }
+    }
+    let _ = core.kill();
+    let _ = core.wait();
+    let at = |what: &str| {
+        seen.iter()
+            .position(|l| l.contains(what))
+            .unwrap_or_else(|| panic!("no {what:?} in {seen:#?}"))
+    };
+    let checked = at("note: Before launch, IGris's sandbox check passed");
+    assert!(checked < at("started"), "{seen:#?}");
+    at("text: stand-in ran");
+}

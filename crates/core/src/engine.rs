@@ -256,6 +256,9 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
             })
             .await?;
             sh.emit(id, TaskEvent::Note(launch.record.clone()))?;
+            // D82: the sandbox is checked under this task's policy, or nothing launches.
+            let checked = crate::claude::check(&launch, &sh.cfg, id).await?;
+            sh.emit(id, TaskEvent::Note(checked))?;
             crate::claude::spawn(launch, etx)
         }
         ref other => return Err(format!("the {other:?} agent arrives in a later version")),

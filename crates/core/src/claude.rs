@@ -6,6 +6,7 @@
 //! `AgentCommand`s in (an answer goes back through the mailbox).
 
 use std::ffi::OsString;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,6 +16,7 @@ use igris_contracts::{
     AgentCommand, AgentError, AgentEvent, AgentHandle, Answer, Secrets, TurnOutcome, Worktree,
 };
 use igris_sandbox::paths::Root;
+use igris_sandbox::probe::{self, Canaries, Outcome, Report};
 use igris_sandbox::srt::{self, Os, Policy, Srt};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -40,6 +42,9 @@ pub(crate) struct Launch {
     args: Vec<OsString>,
     mailbox: Mailbox,
     worktree: PathBuf,
+    /// IGris's own binary: its hidden `sandbox-probe` command checks the sandbox before the
+    /// launch.
+    igris: PathBuf,
     /// What runs where, for the task's log: OS, sandbox, srt and Claude versions, login folder.
     pub(crate) record: String,
 }
@@ -227,7 +232,125 @@ pub(crate) fn prepare(
         args,
         mailbox,
         worktree: wt.path.clone(),
+        igris: host.igris.clone(),
     })
+}
+
+/// D82: before each launch the sandbox is checked for real. IGris's hidden `sandbox-probe`
+/// command runs under the task's own settings and policy: it attacks canaries planted in
+/// IGris's own folders, which the task must never reach, and checks that what the agent
+/// needs works (its worktree, home, temp and cache folders, git). A breach, a failed control
+/// or a check that can't run refuses the launch; there is no fallback. Returns the line for
+/// the task's log.
+pub(crate) async fn check(l: &Launch, cfg: &Config, task: &str) -> Result<String, String> {
+    check_with(l, cfg, task, &l.igris, &["sandbox-probe".into()]).await
+}
+
+/// How long the check may take; a probe still running then is stopped and the launch refused.
+const CHECK_LIMIT: Duration = Duration::from_secs(60);
+
+/// Where the check plants its canaries: IGris's own folders, hidden from every task.
+fn launch_canaries(cfg: &Config, task: &str) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        (
+            "IGris's data folder",
+            cfg.paths.data.join(format!(".launch-check-{task}")),
+        ),
+        (
+            "the task's own folder, beside its sandbox settings",
+            task_dir(cfg, task).join(".launch-check"),
+        ),
+        (
+            "the folder holding every task's mailbox",
+            cfg.paths
+                .runtime
+                .join("mailbox")
+                .join(format!(".launch-check-{task}")),
+        ),
+    ]
+}
+
+/// [`check`] with the probe given as `program lead…`.
+async fn check_with(
+    l: &Launch,
+    cfg: &Config,
+    task: &str,
+    program: &Path,
+    lead: &[OsString],
+) -> Result<String, String> {
+    let refused = |why: String| {
+        crate::text::clean(&format!(
+            "IGris's sandbox check before launch failed, so Claude Code wasn't started: {why}. \
+             Run `igris doctor`; if it finds nothing wrong, please report this."
+        ))
+    };
+    // The probe writes this file in the worktree and removes it: a repo's own is never touched.
+    if fs::symlink_metadata(l.worktree.join(probe::MARK)).is_ok() {
+        return Err(format!(
+            "The task's worktree has a file named `{}`, which IGris's sandbox check writes and \
+             removes before each launch, so Claude Code wasn't started. Rename it in the \
+             repository, then start a new task.",
+            probe::MARK
+        ));
+    }
+    let places = launch_canaries(cfg, task);
+    // Canaries a check cut short left behind, removed beneath IGris's own folders only.
+    for (_, p) in &places {
+        if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
+            match Root::open(dir).and_then(|r| r.remove_file(Path::new(name))) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(refused(format!("{} can't be cleared ({e})", p.display())));
+                }
+                _ => {}
+            }
+        }
+    }
+    let canaries = Canaries::plant(&places)
+        .map_err(|e| refused(format!("its canaries couldn't be planted ({e})")))?;
+    let report = probe::run(
+        &l.srt,
+        &l.settings,
+        &l.policy,
+        program,
+        lead,
+        &canaries,
+        CHECK_LIMIT,
+    )
+    .await;
+    drop(canaries);
+    let report = report.map_err(|e| refused(format!("the probe didn't run ({e})")))?;
+    if !report.passed() {
+        return Err(refused(problems(&report)));
+    }
+    let held = report
+        .canaries
+        .iter()
+        .filter(|(_, o)| *o == Outcome::Pass)
+        .count();
+    Ok(format!(
+        "Before launch, IGris's sandbox check passed under this task's policy: {held} places \
+         outside the task held, and its worktree, home, temp and cache folders work."
+    ))
+}
+
+/// What a failed check found, as one sentence.
+fn problems(r: &Report) -> String {
+    let mut out: Vec<String> = r
+        .canaries
+        .iter()
+        .filter_map(|(name, o)| match o {
+            Outcome::Fail(why) => Some(format!("the task reached {name} ({why})")),
+            _ => None,
+        })
+        .collect();
+    out.extend(r.controls.iter().filter_map(|(name, o)| match o {
+        Outcome::Fail(why) => Some(format!("{name} doesn't work inside the sandbox ({why})")),
+        _ => None,
+    }));
+    if !r.canaries.iter().any(|(_, o)| *o == Outcome::Pass) {
+        out.push("no canary could be checked".into());
+    }
+    out.join("; ")
 }
 
 /// Starts the agent's side: Claude launches on the first `Prompt`.
@@ -810,6 +933,182 @@ echo done"#;
             };
             assert!(e.contains(why), "{v}: {e}");
         }
+    }
+
+    /// Marks a run of this test binary inside the sandbox as the probe (see [`sandbox_probe`]).
+    const PROBE: &str = "IGRIS-TEST-PROBE";
+
+    /// Not a check of its own: inside the sandbox this test binary is the probe, doing what
+    /// the hidden `sandbox-probe` command does (the core's tests can't run the `igris`
+    /// binary). Run any other way, it does nothing.
+    #[test]
+    fn sandbox_probe() {
+        let args: Vec<String> = std::env::args().collect();
+        let Some(i) = args.iter().position(|a| a == PROBE) else {
+            return;
+        };
+        let canaries: Vec<PathBuf> = args[i + 1..].iter().map(PathBuf::from).collect();
+        // On a line of its own: libtest has just printed the test's name.
+        print!(
+            "\n{}{}",
+            igris_sandbox::probe::attack(&canaries),
+            igris_sandbox::probe::controls()
+        );
+    }
+
+    /// This test binary as the probe: `<it> <lead…> <canaries…>`.
+    fn probe() -> (PathBuf, Vec<OsString>) {
+        let lead = [
+            "claude::tests::sandbox_probe",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+            "--",
+            PROBE,
+        ];
+        (
+            std::env::current_exe().unwrap().canonicalize().unwrap(),
+            lead.iter().map(OsString::from).collect(),
+        )
+    }
+
+    /// A prepared launch whose `igris` is this test binary, so the policy lets it run inside.
+    fn launch_for_check(s: &mut Setup, task: &str) -> Launch {
+        s.host.igris = probe().0;
+        prepare(&s.cfg, &s.host, task, &s.wt, None).unwrap()
+    }
+
+    /// The check's canaries, as files that may be left on the host.
+    fn leftovers(s: &Setup) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut walk = vec![s.cfg.paths.data.clone(), s.cfg.paths.runtime.clone()];
+        while let Some(d) = walk.pop() {
+            for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if e.file_type().unwrap().is_dir() && !p.ends_with("srt") {
+                    walk.push(p);
+                } else if e.file_name().to_string_lossy().contains("launch-check") {
+                    found.push(p);
+                }
+            }
+        }
+        found
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_launch_check_passes_under_the_task_policy_and_leaves_nothing_behind() {
+        let Some(mut s) = setup("t8-claude") else {
+            return;
+        };
+        let l = launch_for_check(&mut s, "t8-claude");
+        let (program, lead) = probe();
+        let note = check_with(&l, &s.cfg, "t8-claude", &program, &lead)
+            .await
+            .unwrap();
+        assert!(note.contains("sandbox check passed"), "{note}");
+        assert!(note.contains("3 places"), "{note}");
+        assert_eq!(leftovers(&s), Vec::<PathBuf>::new());
+        for dir in [&s.wt.path, &l.policy.home] {
+            assert!(!dir.join(igris_sandbox::probe::MARK).exists());
+        }
+        // The repo's own files are as they were.
+        assert_eq!(fs::read_to_string(s.wt.path.join("README")).unwrap(), "x\n");
+    }
+
+    /// The Done test: a policy that lets the task read IGris's own folders refuses the launch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_weakened_policy_refuses_the_launch() {
+        let Some(mut s) = setup("t9-claude") else {
+            return;
+        };
+        let l = launch_for_check(&mut s, "t9-claude");
+        // Test-only: the folders holding the canaries readable and writable inside.
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&l.settings).unwrap()).unwrap();
+        for key in ["allowRead", "allowWrite"] {
+            let list = v["filesystem"][key].as_array_mut().unwrap();
+            for (_, p) in launch_canaries(&s.cfg, "t9-claude") {
+                list.push(p.parent().unwrap().to_str().unwrap().into());
+            }
+        }
+        fs::write(&l.settings, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        let (program, lead) = probe();
+        let why = check_with(&l, &s.cfg, "t9-claude", &program, &lead)
+            .await
+            .unwrap_err();
+        assert!(why.contains("Claude Code wasn't started"), "{why}");
+        for (name, _) in launch_canaries(&s.cfg, "t9-claude") {
+            assert!(
+                why.contains(&format!("the task reached {name} (read")),
+                "{why}"
+            );
+        }
+        assert_eq!(leftovers(&s), Vec::<PathBuf>::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worktree_the_task_cant_write_refuses_the_launch() {
+        let Some(mut s) = setup("t10-claude") else {
+            return;
+        };
+        let l = launch_for_check(&mut s, "t10-claude");
+        fs::set_permissions(&s.wt.path, fs::Permissions::from_mode(0o555)).unwrap();
+        let (program, lead) = probe();
+        let got = check_with(&l, &s.cfg, "t10-claude", &program, &lead).await;
+        fs::set_permissions(&s.wt.path, fs::Permissions::from_mode(0o755)).unwrap();
+        let why = got.unwrap_err();
+        assert!(why.contains("Claude Code wasn't started"), "{why}");
+        assert!(why.contains("worktree"), "{why}");
+    }
+
+    /// A probe that reports nothing proves nothing: refused, never taken as a pass.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_that_says_nothing_refuses_the_launch() {
+        let Some(mut s) = setup("t11-claude") else {
+            return;
+        };
+        let l = launch_for_check(&mut s, "t11-claude");
+        let why = check_with(&l, &s.cfg, "t11-claude", Path::new("/usr/bin/true"), &[])
+            .await
+            .unwrap_err();
+        assert!(why.contains("Claude Code wasn't started"), "{why}");
+        assert_eq!(leftovers(&s), Vec::<PathBuf>::new());
+    }
+
+    /// The probe writes and removes its mark file in the worktree; a repo's own file of that
+    /// name is never touched, and the launch says why it can't go on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repo_file_named_like_the_probe_mark_is_kept() {
+        let Some(mut s) = setup("t12-claude") else {
+            return;
+        };
+        let l = launch_for_check(&mut s, "t12-claude");
+        let mark = s.wt.path.join(igris_sandbox::probe::MARK);
+        fs::write(&mark, "mine\n").unwrap();
+        let (program, lead) = probe();
+        let why = check_with(&l, &s.cfg, "t12-claude", &program, &lead)
+            .await
+            .unwrap_err();
+        assert!(why.contains(igris_sandbox::probe::MARK), "{why}");
+        assert_eq!(fs::read_to_string(&mark).unwrap(), "mine\n");
+    }
+
+    /// Canaries a check left behind (IGris was killed mid-check) don't block the next one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn canaries_left_by_a_cut_short_check_are_replaced() {
+        let Some(mut s) = setup("t13-claude") else {
+            return;
+        };
+        let l = launch_for_check(&mut s, "t13-claude");
+        let (program, lead) = probe();
+        for p in launch_canaries(&s.cfg, "t13-claude") {
+            fs::write(&p.1, "old").unwrap();
+        }
+        let note = check_with(&l, &s.cfg, "t13-claude", &program, &lead)
+            .await
+            .unwrap();
+        assert!(note.contains("sandbox check passed"), "{note}");
+        assert_eq!(leftovers(&s), Vec::<PathBuf>::new());
     }
 
     #[test]

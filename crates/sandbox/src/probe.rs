@@ -25,7 +25,7 @@ pub const CONTROLS: [&str; 7] = [
     "worktree", "home", "tmpdir", "cache", "tmp", "git", "python3",
 ];
 /// The file the controls write in the worktree, the home, `TMPDIR` and `XDG_CACHE_HOME`.
-const MARK: &str = "igris-probe";
+pub const MARK: &str = "igris-probe";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
