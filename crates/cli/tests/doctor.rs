@@ -667,3 +667,123 @@ fn live_a_yes_installs_the_real_pinned_srt() {
         "{out}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn claude_code_at_the_tested_version_or_newer_is_a_tick() {
+    let h = Host::new();
+    let claude = h.path("bin/claude");
+    h.says("claude", "2.1.355 (Claude Code)");
+    let (_, out) = h.doctor(&[("IGRIS_CLAUDE", &claude)]);
+    assert_eq!(
+        line(&out, "✓ Claude Code"),
+        format!("✓ Claude Code: 2.1.355 ({})", claude.display()),
+        "{out}"
+    );
+    h.says("claude", "2.1.400 (Claude Code)");
+    let (_, out) = h.doctor(&[("IGRIS_CLAUDE", &claude)]);
+    assert_eq!(
+        line(&out, "✓ Claude Code"),
+        format!(
+            "✓ Claude Code: 2.1.400 ({}); IGris was tested with 2.1.355",
+            claude.display()
+        ),
+        "{out}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_claude_code_a_launch_would_refuse_is_a_cross_with_its_fix() {
+    let h = Host::new();
+    let claude = h.path("bin/claude");
+    h.says("claude", "2.1.354 (Claude Code)");
+    let (code, out) = h.doctor(&[("IGRIS_CLAUDE", &claude)]);
+    assert_eq!(code, 1, "{out}");
+    line(
+        &out,
+        "✗ Claude Code 2.1.354 is older than the tested 2.1.355",
+    );
+    assert!(out.contains("Fix: Update Claude Code"), "{out}");
+
+    h.says("claude", "\x1b[31mnext\x1b[0m");
+    let (_, out) = h.doctor(&[("IGRIS_CLAUDE", &claude)]);
+    line(&out, "✗ Claude Code at ");
+    assert!(!out.contains('\x1b'), "{out:?}");
+
+    // Found on its own, a script is a wrapper the sandbox can't run.
+    let (_, out) = h.doctor(&[]);
+    line(&out, "✗ Claude Code can't run inside the sandbox");
+    assert!(out.contains("is a script that starts Claude Code"), "{out}");
+    assert!(out.contains("IGRIS_CLAUDE"), "{out}");
+
+    fs::remove_file(&claude).unwrap();
+    let (_, out) = h.doctor(&[]);
+    line(&out, "✗ Claude Code wasn't found");
+    assert!(out.contains("IGRIS_CLAUDE"), "{out}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn claude_code_is_not_checked_on_macos() {
+    let h = Host::new();
+    let (_, out) = h.doctor(&[]);
+    line(
+        &out,
+        "- Claude Code: not checked on macOS: Claude Code runs only on Linux in this version",
+    );
+}
+
+/// Whether process `pid` is gone, waiting up to 2 s for it to be reaped.
+fn gone(pid: &str) -> bool {
+    let t = Instant::now();
+    while Path::new("/proc").join(pid).exists() {
+        if t.elapsed() > Duration::from_secs(2) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nothing_the_doctor_runs_outlives_it() {
+    let h = Host::new();
+    let (hung, left) = (h.path("hung.pid"), h.path("left.pid"));
+    // One that hangs, and one that answers, each leaving a child behind.
+    h.tool(
+        "node",
+        &format!("/bin/sleep 600 & echo $! > '{}'; wait", hung.display()),
+    );
+    h.tool(
+        "git",
+        &format!(
+            "/bin/sleep 600 > /dev/null 2>&1 & echo $! > '{}'; echo 'git version 2.45.0'",
+            left.display()
+        ),
+    );
+    let (_, out) = h.doctor(&[]);
+    line(&out, "✗ Node.js at ");
+    line(&out, "✓ git: 2.45.0");
+    for pid in [&hung, &left] {
+        let pid = fs::read_to_string(pid).unwrap();
+        let pid = pid.trim();
+        let gone = gone(pid);
+        if !gone {
+            let _ = Command::new("kill").arg(pid).status();
+        }
+        assert!(gone, "process {pid} outlived the doctor");
+    }
+}
+
+#[test]
+fn a_program_that_cant_start_says_why() {
+    let h = Host::new();
+    h.tool("node", "");
+    let node = h.path("bin/node");
+    fs::write(&node, "#!/nonexistent/interpreter\n").unwrap();
+    let (_, out) = h.doctor(&[]);
+    line(&out, "✗ Node.js at ");
+    assert!(out.contains("Why: It couldn't start ("), "{out}");
+}
