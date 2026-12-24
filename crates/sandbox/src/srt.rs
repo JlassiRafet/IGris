@@ -283,6 +283,19 @@ impl Policy {
     }
 }
 
+/// The absolute folders of a `PATH` value, in order, as the `PATH` srt is given; `None`
+/// when none is left. An empty or relative entry is dropped: it would name a folder relative
+/// to wherever a program starts.
+pub fn absolute_path(var: Option<&std::ffi::OsStr>) -> Option<OsString> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(var?)
+        .filter(|d| d.is_absolute())
+        .collect();
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 /// Creates the task home's XDG folders and `tmp`, owner-only, never through a link.
 pub fn prepare_home(home: &Root) -> io::Result<()> {
     for d in [
@@ -470,6 +483,30 @@ impl Srt {
         secrets: &Secrets,
         grace: Duration,
     ) -> io::Result<Group> {
+        self.spawn_with_env(settings, policy, &[], program, args, secrets, grace)
+    }
+
+    /// Like [`Srt::spawn`], and the child also gets `env`, the agent's own plain variables
+    /// (never secrets). A name the sandbox sets itself (`HOME`, `PATH`, `GIT_DIR`, …), or one
+    /// that is empty or holds `=`, is refused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_env(
+        &self,
+        settings: &Path,
+        policy: &Policy,
+        env: &[(String, OsString)],
+        program: &Path,
+        args: &[OsString],
+        secrets: &Secrets,
+        grace: Duration,
+    ) -> io::Result<Group> {
+        let fixed = policy.child_env();
+        if let Some((name, _)) = env
+            .iter()
+            .find(|(n, _)| n.is_empty() || n.contains('=') || fixed.iter().any(|(f, _)| f == n))
+        {
+            return Err(refused(format!("{name:?} can't be set for the agent")));
+        }
         // `env` would read a program named `a=b` as a variable.
         if !program.is_absolute() || program.as_os_str().as_encoded_bytes().contains(&b'=') {
             return Err(refused(format!(
@@ -489,10 +526,13 @@ impl Srt {
             .env("LANG", "C.UTF-8")
             .env("TERM", "dumb")
             .env("TMPDIR", policy.mailbox.join("srt-tmp"));
-        for var in ["PATH", "HOME"] {
-            if let Some(v) = std::env::var_os(var) {
-                cmd.env(var, v);
-            }
+        // Only absolute folders: srt starts in the worktree, where an empty or relative entry
+        // would find the repo's own `node` and run it outside the sandbox.
+        if let Some(v) = absolute_path(std::env::var_os("PATH").as_deref()) {
+            cmd.env("PATH", v);
+        }
+        if let Some(v) = std::env::var_os("HOME") {
+            cmd.env("HOME", v);
         }
         for (name, value) in &secrets.0 {
             cmd.env(name, value.as_str());
@@ -501,7 +541,10 @@ impl Srt {
             .arg(settings)
             .arg("--")
             .arg("/usr/bin/env");
-        for (k, v) in policy.child_env() {
+        let fixed = fixed
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.into_os_string()));
+        for (k, v) in fixed.chain(env.iter().cloned()) {
             let mut kv = OsString::from(format!("{k}="));
             kv.push(v);
             cmd.arg(kv);

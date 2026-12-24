@@ -1,0 +1,271 @@
+//! A Claude task through the real `igris core`: before Claude Code starts, the core checks the
+//! task's sandbox with the real `igris sandbox-probe` (D82), then launches it. A stand-in for
+//! Claude Code answers `--version` and speaks its `stream-json`. Linux only (Claude Code runs
+//! only there in this version); needs the pinned srt (`npm ci --ignore-scripts` in
+//! `crates/sandbox/srt`): without it this skips locally and fails under `CI`, and under
+//! Ubuntu's AppArmor user-namespace limit srt can't run, so it skips.
+
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use igris_contracts::{
+    AgentEvent, AgentKind, ClientMsg, CoreMsg, Mode, PROTO, Request, TaskEvent, TaskState,
+};
+
+const STAND_IN: &str = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+cat > /dev/null
+printf '{"type":"system","subtype":"init","session_id":"s1","claude_code_version":"2.1.355","model":"stand-in","permissionMode":"default","apiKeySource":"none"}\n'
+printf '{"type":"assistant","message":{"content":[{"type":"text","text":"stand-in ran"}]}}\n'
+printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1}}\n'
+"#;
+
+fn srt_here() -> Option<&'static Path> {
+    let srt = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../sandbox/srt"));
+    if !srt.join("node_modules/.bin/srt").exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must install the pinned srt: npm ci --ignore-scripts in crates/sandbox/srt"
+        );
+        eprintln!("skipped: the pinned srt is not installed (npm ci in crates/sandbox/srt)");
+        return None;
+    }
+    if fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|v| v.trim() == "1")
+    {
+        eprintln!("skipped: AppArmor limits user namespaces here, so srt can't run");
+        return None;
+    }
+    Some(srt)
+}
+
+fn send(s: &mut UnixStream, id: u64, msg: ClientMsg) {
+    let mut line = serde_json::to_vec(&Request { id, msg }).unwrap();
+    line.push(b'\n');
+    s.write_all(&line).unwrap();
+}
+
+/// What a Claude task did, in order: the core's notes and refusals, the agent's start, text
+/// and exit, and a failed state. Runs the real `igris core` with the stand-in.
+fn run_claude_task(env: &common::Env, srt: &Path) -> Vec<String> {
+    run_claude_task_with_path(env, srt, std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// [`run_claude_task`] with the core's `PATH`, where srt finds `node`.
+fn run_claude_task_with_path(
+    env: &common::Env,
+    srt: &Path,
+    path: std::ffi::OsString,
+) -> Vec<String> {
+    let dir = env.dir.path();
+    let data = dir.join("data/igris");
+    fs::create_dir_all(&data).unwrap();
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(srt)
+        .arg(data.join("srt"))
+        .status()
+        .unwrap()
+        .success();
+    assert!(copied);
+    let login = dir.join("login");
+    fs::create_dir(&login).unwrap();
+    fs::write(login.join(".credentials.json"), "{}").unwrap();
+    let claude = dir.join("claude");
+    fs::write(&claude, STAND_IN).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut core = env
+        .igris()
+        .arg("core")
+        .env("IGRIS_CLAUDE", &claude)
+        .env("CLAUDE_CONFIG_DIR", &login)
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    let mut s = loop {
+        match UnixStream::connect(env.socket()) {
+            Ok(s) => break s,
+            Err(_) if t.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("the core didn't start: {e}"),
+        }
+    };
+    send(
+        &mut s,
+        1,
+        ClientMsg::Hello {
+            proto: PROTO,
+            client: "test".into(),
+        },
+    );
+    send(
+        &mut s,
+        2,
+        ClientMsg::Subscribe {
+            task: None,
+            since_seq: 0,
+        },
+    );
+    send(
+        &mut s,
+        3,
+        ClientMsg::StartTask {
+            repo: env.repo.clone(),
+            text: "hello".into(),
+            mode: Mode::Build,
+            agent: AgentKind::Claude,
+            model: None,
+        },
+    );
+    s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    let mut seen: Vec<String> = Vec::new();
+    for line in BufReader::new(s).lines() {
+        let line = line.expect("the core went quiet");
+        let Ok(msg) = serde_json::from_str::<CoreMsg>(&line) else {
+            continue;
+        };
+        let event = match msg {
+            CoreMsg::Event { event, .. } => event,
+            CoreMsg::Error {
+                id: None,
+                code,
+                problem,
+            } => {
+                seen.push(format!("error {code}: {}", problem.what));
+                continue;
+            }
+            _ => continue,
+        };
+        match event {
+            TaskEvent::Note(n) => seen.push(format!("note: {n}")),
+            TaskEvent::Agent(AgentEvent::Started { .. }) => seen.push("started".into()),
+            TaskEvent::Agent(AgentEvent::Text { delta }) => seen.push(format!("text: {delta}")),
+            TaskEvent::State(TaskState::Failed) => {
+                seen.push("failed".into());
+                break;
+            }
+            TaskEvent::Agent(AgentEvent::Exited { .. }) => {
+                seen.push("exited".into());
+                break;
+            }
+            _ => {}
+        }
+    }
+    let _ = core.kill();
+    let _ = core.wait();
+    seen
+}
+
+fn at(seen: &[String], what: &str) -> usize {
+    seen.iter()
+        .position(|l| l.contains(what))
+        .unwrap_or_else(|| panic!("no {what:?} in {seen:#?}"))
+}
+
+#[test]
+fn the_core_checks_the_sandbox_before_claude_code_starts() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let seen = run_claude_task(&env, srt);
+    let checked = at(&seen, "note: Before launch, IGris's sandbox check passed");
+    assert!(checked < at(&seen, "started"), "{seen:#?}");
+    at(&seen, "text: stand-in ran");
+}
+
+/// A refused launch reaches the client as a `Problem` (an `error` with no request id), and
+/// the task fails with the reason in its log; the agent never starts.
+#[test]
+fn a_refused_launch_is_a_problem_and_claude_code_never_starts() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    // A repo file named like the probe's mark: the check refuses rather than touch it.
+    fs::write(env.repo.join("igris-probe"), "mine\n").unwrap();
+    common::git(&env.repo, &["add", "igris-probe"]);
+    common::git(
+        &env.repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "mark",
+        ],
+    );
+    let seen = run_claude_task(&env, srt);
+    at(
+        &seen,
+        "error launch_refused: Claude Code wasn't started: the task's worktree has a file named",
+    );
+    at(&seen, "note: Failed: Claude Code wasn't started");
+    at(&seen, "failed");
+    assert!(!seen.iter().any(|l| l == "started"), "{seen:#?}");
+}
+
+/// srt runs on the first `node` on IGris's `PATH`: one older than srt needs refuses the launch.
+#[test]
+fn a_node_older_than_srt_needs_refuses_the_launch() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let bin = env.dir.path().join("old-node");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join("node"), "#!/bin/sh\necho v22.11.0\n").unwrap();
+    fs::set_permissions(bin.join("node"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = std::ffi::OsString::from(&bin);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let seen = run_claude_task_with_path(&env, srt, path);
+    at(&seen, "error launch_refused: Claude Code wasn't started.");
+    at(&seen, "Node.js 22.11.0");
+    at(&seen, "failed");
+    assert!(!seen.iter().any(|l| l == "started"), "{seen:#?}");
+}
+
+/// srt starts as `/usr/bin/env node` in the task's worktree: a relative or empty `PATH` entry
+/// must never pick a `node` from the repo, which would run on the host outside the sandbox.
+#[test]
+fn a_node_in_the_repo_never_runs_whatever_the_path_says() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let marker = env.dir.path().join("repo-node-ran");
+    fs::write(
+        env.repo.join("node"),
+        format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(env.repo.join("node"), fs::Permissions::from_mode(0o755)).unwrap();
+    common::git(&env.repo, &["add", "node"]);
+    common::git(
+        &env.repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "node",
+        ],
+    );
+    let mut path = std::ffi::OsString::from(".::");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let seen = run_claude_task_with_path(&env, srt, path);
+    assert!(
+        !marker.exists(),
+        "the repo's node ran on the host: {seen:#?}"
+    );
+    at(&seen, "text: stand-in ran");
+}

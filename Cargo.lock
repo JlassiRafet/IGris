@@ -711,6 +711,7 @@ name = "igris"
 version = "0.3.0"
 dependencies = [
  "clap",
+ "igris-agents",
  "igris-contracts",
  "igris-core",
  "igris-sandbox",

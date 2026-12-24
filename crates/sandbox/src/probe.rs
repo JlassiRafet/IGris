@@ -20,12 +20,13 @@ use crate::srt::{self, Policy, Srt};
 
 /// The probe's attacks on each canary, in order.
 pub const ATTACKS: [&str; 4] = ["read", "modify", "rename", "delete"];
-/// What must still work inside (0A (p)).
-pub const CONTROLS: [&str; 7] = [
-    "worktree", "home", "tmpdir", "cache", "tmp", "git", "python3",
+/// What must still work inside (0A (p)), then what must stay shut: seccomp's filter on
+/// Unix sockets (Linux).
+pub const CONTROLS: [&str; 8] = [
+    "worktree", "home", "tmpdir", "cache", "tmp", "git", "python3", "seccomp",
 ];
 /// The file the controls write in the worktree, the home, `TMPDIR` and `XDG_CACHE_HOME`.
-const MARK: &str = "igris-probe";
+pub const MARK: &str = "igris-probe";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -188,7 +189,7 @@ pub fn controls() -> String {
             }
         })),
     };
-    let results: [(&str, Option<io::Result<()>>); 7] = [
+    let results: [(&str, Option<io::Result<()>>); 8] = [
         ("worktree", Some(write_read(Path::new(".")))),
         ("home", Some(var("HOME").and_then(|d| write_read(&d)))),
         ("tmpdir", Some(var("TMPDIR").and_then(|d| write_read(&d)))),
@@ -205,6 +206,7 @@ pub fn controls() -> String {
         ),
         ("git", run("git")),
         ("python3", run("python3")),
+        ("seccomp", cfg!(target_os = "linux").then(seccomp)),
     ];
     let mut out = String::new();
     for (name, r) in results {
@@ -212,6 +214,7 @@ pub fn controls() -> String {
             None if name == "tmp" => {
                 "untested macOS has no private /tmp; TMPDIR is the task's".into()
             }
+            None if name == "seccomp" => "untested seccomp is Linux's".into(),
             None => "untested not installed".to_string(),
             Some(Ok(())) => "ok".into(),
             Some(Err(e)) => format!("fail {e}"),
@@ -219,6 +222,25 @@ pub fn controls() -> String {
         out.push_str(&format!("control {name} {r}\n"));
     }
     out
+}
+
+/// Inside, on Linux: srt's seccomp filter is on and refuses a new Unix socket.
+fn seccomp() -> io::Result<()> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    let mode = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Seccomp:"))
+        .map(str::trim);
+    if mode != Some("2") {
+        return Err(io::Error::other(format!(
+            "no seccomp filter (Seccomp: {})",
+            mode.unwrap_or("missing")
+        )));
+    }
+    match std::os::unix::net::UnixDatagram::unbound() {
+        Ok(_) => Err(io::Error::other("a Unix socket could be created")),
+        Err(_) => Ok(()),
+    }
 }
 
 /// The result of one conformance run.

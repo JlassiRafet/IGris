@@ -39,6 +39,9 @@ pub fn run(version: &'static str) -> io::Result<Exit> {
 fn run_loop(version: &'static str, tx: Sender<Msg>, rx: &Receiver<Msg>) -> io::Result<Exit> {
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let core = link::start(tx.clone());
+    // Checking the machine runs `claude --version`: off the loop, so the screen never waits.
+    let offers = tx.clone();
+    std::thread::spawn(move || drop(offers.send(Msg::Offers(igris_core::agent_offers()))));
     std::thread::spawn(move || {
         loop {
             // A quiet second becomes a tick, so elapsed times move.

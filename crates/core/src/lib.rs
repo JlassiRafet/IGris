@@ -4,6 +4,7 @@
 // A lock guard kept alive by a `match` or `if let` deadlocks the next lock of the same mutex.
 #![deny(clippy::significant_drop_in_scrutinee)]
 
+mod claude;
 mod conn;
 mod engine;
 mod land;
@@ -17,11 +18,14 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use igris_contracts::{AgentError, AgentKind};
 use igris_sandbox::paths::Root;
+use igris_sandbox::srt;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
 
+pub use igris_sandbox::srt::Os;
 pub use paths::Paths;
 
 /// At most this many tasks per agent type run at once; more wait as `Queued`.
@@ -33,8 +37,139 @@ pub const REMEMBERED: &str = "Allowed again by your earlier \"allow for this tas
 
 /// Where an agent's tasks run, in the words the screens show. One place, so the words change
 /// when the sandbox arrives (M4) and never stay as fixed text in a client.
-pub fn runs_where(_agent: &igris_contracts::AgentKind) -> &'static str {
-    "host, no isolation"
+pub fn runs_where(agent: &igris_contracts::AgentKind) -> &'static str {
+    match agent {
+        igris_contracts::AgentKind::Claude => "sandboxed (srt)",
+        _ => "host, no isolation",
+    }
+}
+
+/// The combination IGris's own runs tested Claude Code on, end to end. Claude Code at
+/// `claude` or newer is offered (D144): it updates itself every few days, and the sandbox
+/// holds whatever its version; a newer one is labelled with the tested version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tested {
+    pub os: Os,
+    pub backend: &'static str,
+    pub srt: &'static str,
+    pub claude: &'static str,
+}
+
+/// The one combination tested with Claude Code. macOS runs IGris's sandbox tests in CI only,
+/// never Claude Code, so it isn't here.
+pub const TESTED: Tested = Tested {
+    os: Os::Linux,
+    backend: "bubblewrap",
+    srt: srt::VERSION,
+    claude: igris_agents::claude::TESTED_VERSION,
+};
+
+/// What this machine has, as a launch would find it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Machine {
+    pub os: Os,
+    /// The srt version IGris would run, or why it can't run one.
+    pub srt: Result<String, String>,
+    /// The Claude Code version IGris would run, or why it can't run one.
+    pub claude: Result<String, String>,
+}
+
+/// An agent the picker shows; it can be picked only when `why_not` is `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub agent: AgentKind,
+    /// The agent's name in the picker.
+    pub label: String,
+    /// Why this machine doesn't match a tested combination, in plain words.
+    pub why_not: Option<String>,
+    /// Shown next to an offered agent: what it was tested with, when that differs.
+    pub note: Option<String>,
+}
+
+/// Claude Code, offered where the machine matches [`TESTED`] with Claude Code at its version
+/// or newer; then the fake agent, always offered.
+pub fn offers(m: &Machine) -> Vec<Offer> {
+    let why_not = mismatch(m);
+    let (label, note) = match (&why_not, &m.claude) {
+        (None, Ok(v)) => (
+            format!("Claude Code {v}"),
+            (v != TESTED.claude).then(|| format!("tested with {}", TESTED.claude)),
+        ),
+        _ => ("Claude Code".into(), None),
+    };
+    vec![
+        Offer {
+            agent: AgentKind::Claude,
+            label,
+            why_not,
+            note,
+        },
+        Offer {
+            agent: AgentKind::Fake,
+            label: "Fake agent (replays a demo recording)".into(),
+            why_not: None,
+            note: None,
+        },
+    ]
+}
+
+/// The first way `m` differs from [`TESTED`], as a sentence.
+fn mismatch(m: &Machine) -> Option<String> {
+    let t = TESTED;
+    let why = match (&m.srt, &m.claude) {
+        _ if m.os != t.os => {
+            let os = match t.os {
+                Os::Linux => "Linux",
+                Os::Macos => "macOS",
+            };
+            format!("Claude Code is tested only on {os} with {}", t.backend)
+        }
+        (Err(why), _) => why.clone(),
+        (Ok(v), _) if v != t.srt => format!("srt {v} isn't the tested {}", t.srt),
+        (_, Err(why)) => why.clone(),
+        // The rule a launch applies (D144).
+        (_, Ok(v)) => igris_agents::claude::supported(v).err()?,
+    };
+    Some(format!("{why}."))
+}
+
+/// [`offers`] for this machine: the srt the core runs (`<data>/srt`), and Claude Code found
+/// the way a launch finds it. Runs `claude --version`, so keep it off a screen's loop.
+pub fn agent_offers() -> Vec<Offer> {
+    let srt = Paths::from_env()
+        .map_err(|e| format!("IGris's data folder: {e}"))
+        .and_then(|p| srt_version(&p));
+    let claude = claude::Host::from_env().and_then(|h| claude_version(&h));
+    offers(&Machine {
+        os: Os::current(),
+        srt,
+        claude,
+    })
+}
+
+/// The version of the Claude Code a launch would find, or why there's none.
+fn claude_version(h: &claude::Host) -> Result<String, String> {
+    let bin = igris_agents::claude::locate(h.claude.as_deref(), &h.home, h.path.as_deref())
+        .map_err(|e| match e {
+            AgentError::NotFound(_) => {
+                "Claude Code wasn't found; install it, or set IGRIS_CLAUDE".to_owned()
+            }
+            other => other.to_string(),
+        })?;
+    claude::claude_version(&bin).map_err(|e| format!("Claude Code's version: {e}"))
+}
+
+/// The version of the srt a launch runs: only the pinned one is ever accepted.
+fn srt_version(paths: &Paths) -> Result<String, String> {
+    // The same check a launch makes: every file as npm installed it.
+    match srt::installed(&paths.srt()) {
+        Ok(_) => Ok(srt::VERSION.to_owned()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(format!(
+            "srt {} isn't installed; run `igris doctor` in a terminal to install it",
+            srt::VERSION
+        )),
+        Err(e) => Err(format!("srt can't run ({e}); run `igris doctor` to fix it")),
+    }
 }
 
 const DEFAULT_FAKE_RECORDING: &str = include_str!("default-fake.jsonl");
@@ -135,4 +270,198 @@ fn write_default_recording(paths: &Paths) -> io::Result<PathBuf> {
     let rel = std::path::Path::new("fake/default.jsonl");
     io::Write::write_all(&mut root.write(rel)?, DEFAULT_FAKE_RECORDING.as_bytes())?;
     Ok(paths.data.join(rel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tested() -> Machine {
+        Machine {
+            os: Os::Linux,
+            srt: Ok(TESTED.srt.into()),
+            claude: Ok(TESTED.claude.into()),
+        }
+    }
+
+    /// Claude's offer, and that the fake is offered after it whatever the machine.
+    fn claude(m: &Machine) -> Offer {
+        let list = offers(m);
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list[1].agent, AgentKind::Fake);
+        assert_eq!(list[1].why_not, None, "the fake is always offered");
+        assert_eq!(list[0].agent, AgentKind::Claude);
+        list[0].clone()
+    }
+
+    #[test]
+    fn the_record_is_linux_with_the_pinned_srt_and_the_tested_claude() {
+        assert_eq!(
+            TESTED,
+            Tested {
+                os: Os::Linux,
+                backend: "bubblewrap",
+                srt: "0.0.83",
+                claude: "2.1.355",
+            }
+        );
+    }
+
+    #[test]
+    fn claude_is_offered_on_the_tested_combination() {
+        let c = claude(&tested());
+        assert_eq!(c.why_not, None);
+        assert_eq!(c.label, "Claude Code 2.1.355");
+    }
+
+    #[test]
+    fn a_newer_claude_is_offered_with_a_note() {
+        for v in ["2.1.400", "2.2.0", "3.0.0"] {
+            let c = claude(&Machine {
+                claude: Ok(v.into()),
+                ..tested()
+            });
+            assert_eq!(c.why_not, None, "{v}");
+            assert_eq!(c.label, format!("Claude Code {v}"));
+            assert_eq!(c.note.as_deref(), Some("tested with 2.1.355"), "{v}");
+        }
+        assert_eq!(claude(&tested()).note, None);
+    }
+
+    #[test]
+    fn an_older_or_unreadable_claude_is_not_offered() {
+        let c = claude(&Machine {
+            claude: Ok("2.1.300".into()),
+            ..tested()
+        });
+        assert_eq!(c.label, "Claude Code");
+        assert_eq!(
+            c.why_not.as_deref(),
+            Some("Claude Code 2.1.300 is older than the tested 2.1.355; update Claude Code.")
+        );
+        let c = claude(&Machine {
+            claude: Ok("next".into()),
+            ..tested()
+        });
+        assert_eq!(
+            c.why_not.as_deref(),
+            Some("Claude Code reported its version as \"next\", which IGris can't read.")
+        );
+    }
+
+    #[test]
+    fn another_srt_version_is_not_offered() {
+        let m = Machine {
+            srt: Ok("0.0.84".into()),
+            ..tested()
+        };
+        assert_eq!(
+            claude(&m).why_not.as_deref(),
+            Some("srt 0.0.84 isn't the tested 0.0.83.")
+        );
+    }
+
+    #[test]
+    fn a_missing_srt_or_claude_says_why() {
+        let m = Machine {
+            srt: Err("srt 0.0.83 isn't installed".into()),
+            ..tested()
+        };
+        assert_eq!(
+            claude(&m).why_not.as_deref(),
+            Some("srt 0.0.83 isn't installed.")
+        );
+        let m = Machine {
+            claude: Err("Claude Code wasn't found".into()),
+            ..tested()
+        };
+        assert_eq!(
+            claude(&m).why_not.as_deref(),
+            Some("Claude Code wasn't found.")
+        );
+    }
+
+    #[test]
+    fn only_the_pinned_srt_as_npm_installed_it_counts() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            data: d.path().join("data"),
+            runtime: d.path().join("run"),
+        };
+        let Err(why) = srt_version(&paths) else {
+            panic!("no srt counted");
+        };
+        assert_eq!(
+            why,
+            "srt 0.0.83 isn't installed; run `igris doctor` in a terminal to install it"
+        );
+        // Laid out like srt 0.0.83, but not npm's files.
+        let pkg = paths
+            .srt()
+            .join("node_modules/@anthropic-ai/sandbox-runtime");
+        std::fs::create_dir_all(pkg.join("dist")).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"@anthropic-ai/sandbox-runtime","version":"0.0.83"}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg.join("dist/cli.js"), "").unwrap();
+        for arch in ["x64", "arm64"] {
+            let helper = pkg.join("vendor/seccomp").join(arch);
+            std::fs::create_dir_all(&helper).unwrap();
+            std::fs::write(helper.join("apply-seccomp"), "").unwrap();
+        }
+        std::fs::create_dir_all(paths.srt().join("node_modules/.bin")).unwrap();
+        std::os::unix::fs::symlink(
+            "../@anthropic-ai/sandbox-runtime/dist/cli.js",
+            paths.srt().join("node_modules/.bin/srt"),
+        )
+        .unwrap();
+        for (name, text) in [
+            ("package.json", srt::PACKAGE_JSON),
+            ("package-lock.json", srt::PACKAGE_LOCK),
+        ] {
+            std::fs::write(paths.srt().join(name), text).unwrap();
+        }
+        let Err(why) = srt_version(&paths) else {
+            panic!("a fake srt counted");
+        };
+        assert!(why.contains("igris doctor"), "{why}");
+    }
+
+    #[test]
+    fn a_wrapper_script_on_path_says_what_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let wrapper = d.path().join("claude");
+        std::fs::write(&wrapper, "#!/bin/sh\nexec /opt/elsewhere/claude \"$@\"\n").unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = claude::Host {
+            home: d.path().join("nohome"),
+            path: Some(d.path().as_os_str().to_owned()),
+            claude: None,
+            claude_config_dir: None,
+            igris: PathBuf::from("/usr/bin/true"),
+        };
+        let why = claude_version(&host).unwrap_err();
+        assert!(why.contains("is a script"), "{why}");
+        assert!(why.contains("IGRIS_CLAUDE"), "{why}");
+        let host = claude::Host { path: None, ..host };
+        assert_eq!(
+            claude_version(&host).unwrap_err(),
+            "Claude Code wasn't found; install it, or set IGRIS_CLAUDE"
+        );
+    }
+
+    #[test]
+    fn macos_is_not_offered_claude() {
+        let m = Machine {
+            os: Os::Macos,
+            ..tested()
+        };
+        assert_eq!(
+            claude(&m).why_not.as_deref(),
+            Some("Claude Code is tested only on Linux with bubblewrap.")
+        );
+    }
 }

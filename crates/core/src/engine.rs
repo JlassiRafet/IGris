@@ -206,6 +206,21 @@ async fn drive(sh: Arc<Shared>, rec: TaskRecord) {
     schedule(&sh);
 }
 
+/// A launch IGris refused: the `Problem` goes to every client watching all tasks, and its
+/// text becomes the reason the task failed (kept in the task's log).
+fn refused(sh: &Shared, p: Problem) -> String {
+    let text = format!("{} {} {}", p.what, p.why, p.fix);
+    let _ = sh.tx.send(CoreMsg::Error {
+        id: None,
+        code: LAUNCH_REFUSED.into(),
+        problem: p,
+    });
+    text
+}
+
+/// The `error` code of a refused launch, sent without a request id.
+pub(crate) const LAUNCH_REFUSED: &str = "launch_refused";
+
 /// Worktree, agent turn, stop the agent, commit, Ready.
 async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
     let id = rec.id.as_str();
@@ -219,31 +234,62 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     sh.set_state(id, TaskState::Running)?;
 
-    let program = match rec.agent {
-        AgentKind::Fake => sh
-            .cfg
-            .fake_recording
-            .clone()
-            .ok_or("no fake recording is set")?,
+    let (etx, mut erx) = mpsc::channel(256);
+    let agent = match rec.agent {
+        AgentKind::Fake => {
+            let spec = AgentSpec {
+                kind: rec.agent.clone(),
+                program: sh
+                    .cfg
+                    .fake_recording
+                    .clone()
+                    .ok_or("no fake recording is set")?,
+                args: vec![],
+                cwd: wt.path.clone(),
+                mode: rec.mode_sent,
+                role: Role::Builder,
+                model: rec.model.clone(),
+                effort: None,
+                resume: None,
+                max_turns: DEFAULT_MAX_TURNS,
+                env: Secrets::default(),
+            };
+            Fake::default()
+                .spawn(spec, etx)
+                .map_err(|e| e.to_string())?
+        }
+        AgentKind::Claude => {
+            let (cfg, task, w, model) = (
+                sh.cfg.clone(),
+                rec.id.clone(),
+                wt.clone(),
+                rec.model.clone(),
+            );
+            let launch = blocking(move || {
+                let host = crate::claude::Host::from_env()?;
+                crate::claude::prepare(&cfg, &host, &task, &w, model.as_deref())
+            })
+            .await
+            .map_err(|why| {
+                refused(
+                    sh,
+                    problem(
+                        "Claude Code wasn't started.",
+                        why,
+                        "Fix that, then start a new task.",
+                    ),
+                )
+            })?;
+            sh.emit(id, TaskEvent::Note(launch.record.clone()))?;
+            // D82: the sandbox is checked under this task's policy, or nothing launches.
+            let checked = crate::claude::check(&launch, &sh.cfg, id)
+                .await
+                .map_err(|p| refused(sh, p))?;
+            sh.emit(id, TaskEvent::Note(checked))?;
+            crate::claude::spawn(launch, etx)
+        }
         ref other => return Err(format!("the {other:?} agent arrives in a later version")),
     };
-    let spec = AgentSpec {
-        kind: rec.agent.clone(),
-        program,
-        args: vec![],
-        cwd: wt.path.clone(),
-        mode: rec.mode_sent,
-        role: Role::Builder,
-        model: rec.model.clone(),
-        effort: None,
-        resume: None,
-        max_turns: DEFAULT_MAX_TURNS,
-        env: Secrets::default(),
-    };
-    let (etx, mut erx) = mpsc::channel(256);
-    let agent = Fake::default()
-        .spawn(spec, etx)
-        .map_err(|e| e.to_string())?;
     if let Some(l) = sh.live().get_mut(id) {
         l.agent = Some(agent.commands.clone());
     }
@@ -333,6 +379,29 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
             AgentEvent::Exited { .. } => break,
             _ => {}
         }
+    }
+    // After every run, failed ones too: nothing the agent left may lead a person's git into
+    // its repos. If that can't be done, nothing is committed.
+    let path = wt.clone();
+    let removed = blocking(move || igris_workspace::clean_after_run(&path))
+        .await
+        .map_err(|e| format!("the cleanup after the run failed: {e}"))?;
+    for p in removed {
+        sh.emit(
+            id,
+            TaskEvent::Note(format!(
+                "Removed {} after the run (a repo or a link out of the worktree).",
+                p.display()
+            )),
+        )?;
+    }
+    if rec.agent == AgentKind::Claude {
+        let (cfg, task) = (sh.cfg.clone(), rec.id.clone());
+        blocking(move || {
+            let host = crate::claude::Host::from_env()?;
+            crate::claude::config_intact(&cfg, &host, &task)
+        })
+        .await?;
     }
     let cancelled = sh.live().get(id).is_some_and(|l| l.cancelled);
     match outcome {
@@ -728,6 +797,10 @@ async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
             .await
             .map_err(store_err)?;
     }
+    let (cfg, id) = (sh.cfg.clone(), task.to_owned());
+    blocking(move || crate::claude::remove_task_dir(&cfg, &id))
+        .await
+        .map_err(store_err)?;
     sh.set_state(task, TaskState::Dropped).map_err(store_err)?;
     Ok(vec![])
 }

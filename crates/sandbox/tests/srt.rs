@@ -1093,6 +1093,64 @@ async fn a_protected_file_in_the_writable_home_cannot_be_changed_moved_or_remove
     assert!(!agent.join("moved.json").exists());
 }
 
+#[tokio::test]
+async fn an_agents_own_variables_reach_it_but_never_replace_the_sandboxes() {
+    let Some(s) = installed() else { return };
+    let t = task(&s, &[], vec![]);
+    let env = |pairs: &[(&str, &str)]| -> Vec<(String, OsString)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), OsString::from(v)))
+            .collect()
+    };
+    let mut g = s
+        .spawn_with_env(
+            &t.settings,
+            &t.policy,
+            &env(&[("DISABLE_UPDATES", "1"), ("CLAUDE_CONFIG_DIR", "/c")]),
+            Path::new("/bin/bash"),
+            &[
+                "-c".into(),
+                "echo \"$DISABLE_UPDATES $CLAUDE_CONFIG_DIR\"".into(),
+            ],
+            &Secrets::default(),
+            GRACE,
+        )
+        .unwrap();
+    drop(g.child().stdin.take());
+    let mut out = String::new();
+    g.child()
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .await
+        .unwrap();
+    assert!(g.wait(LIMIT).await.unwrap().unwrap().success());
+    assert_eq!(out.trim(), "1 /c");
+    for bad in [
+        ("HOME", "/x"),
+        ("PATH", "/x"),
+        ("GIT_DIR", "/x"),
+        ("A=B", "x"),
+        ("", "x"),
+    ] {
+        assert!(
+            s.spawn_with_env(
+                &t.settings,
+                &t.policy,
+                &env(&[bad]),
+                Path::new("/bin/true"),
+                &[],
+                &Secrets::default(),
+                GRACE,
+            )
+            .is_err(),
+            "{bad:?} was accepted"
+        );
+    }
+}
+
 // ---- the pin built into igris --------------------------------------------------------------
 
 #[test]
@@ -1105,4 +1163,17 @@ fn the_embedded_lockfile_pins_this_version_and_its_node_minimum() {
     assert_eq!(pkg["engines"]["node"], format!(">={major}.{minor}.{patch}"));
     let meta: Value = serde_json::from_str(srt::PACKAGE_JSON).unwrap();
     assert_eq!(meta["dependencies"][srt::PACKAGE], srt::VERSION);
+}
+
+/// srt is started with only the absolute folders of `PATH`: an empty or relative entry would
+/// find programs in the task's worktree, where srt starts, outside the sandbox.
+#[test]
+fn srt_gets_only_absolute_path_entries() {
+    use std::ffi::OsStr;
+    assert_eq!(
+        srt::absolute_path(Some(OsStr::new(".::bin:/usr/bin::/bin:./x"))),
+        Some("/usr/bin:/bin".into())
+    );
+    assert_eq!(srt::absolute_path(Some(OsStr::new(".:"))), None);
+    assert_eq!(srt::absolute_path(None), None);
 }
