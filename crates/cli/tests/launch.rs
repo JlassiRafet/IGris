@@ -234,3 +234,38 @@ fn a_node_older_than_srt_needs_refuses_the_launch() {
     at(&seen, "failed");
     assert!(!seen.iter().any(|l| l == "started"), "{seen:#?}");
 }
+
+/// srt starts as `/usr/bin/env node` in the task's worktree: a relative or empty `PATH` entry
+/// must never pick a `node` from the repo, which would run on the host outside the sandbox.
+#[test]
+fn a_node_in_the_repo_never_runs_whatever_the_path_says() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let marker = env.dir.path().join("repo-node-ran");
+    fs::write(
+        env.repo.join("node"),
+        format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(env.repo.join("node"), fs::Permissions::from_mode(0o755)).unwrap();
+    common::git(&env.repo, &["add", "node"]);
+    common::git(
+        &env.repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "node",
+        ],
+    );
+    let mut path = std::ffi::OsString::from(".::");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let seen = run_claude_task_with_path(&env, srt, path);
+    assert!(
+        !marker.exists(),
+        "the repo's node ran on the host: {seen:#?}"
+    );
+    at(&seen, "text: stand-in ran");
+}

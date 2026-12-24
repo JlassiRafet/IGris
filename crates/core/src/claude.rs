@@ -46,6 +46,8 @@ pub(crate) struct Launch {
     /// IGris's own binary: its hidden `sandbox-probe` command checks the sandbox before the
     /// launch.
     igris: PathBuf,
+    /// Claude's login file, the one host file the task may read besides the programs.
+    login_file: Option<PathBuf>,
     /// What runs where, for the task's log: OS, sandbox, srt and Claude versions, login folder.
     pub(crate) record: String,
 }
@@ -142,7 +144,8 @@ pub(crate) fn prepare(
         )
     })?;
     // srt runs on the `node` first on IGris's own PATH, the one it is given.
-    node_supported(std::env::var_os("PATH").as_deref()).map_err(|why| format!("{why}."))?;
+    node_supported(srt::absolute_path(std::env::var_os("PATH").as_deref()).as_deref())
+        .map_err(|why| format!("{why}."))?;
     let program = claude::locate(host.claude.as_deref(), &host.home, host.path.as_deref())
         .map_err(|e| match e {
             AgentError::NotFound(_) => {
@@ -177,8 +180,9 @@ pub(crate) fn prepare(
     igris_workspace::agent_store(wt, &home.join(srt::GIT_STORE)).map_err(|e| e.to_string())?;
     let mailbox = Mailbox::create(&cfg.paths.runtime, task).map_err(io("the task's mailbox"))?;
 
+    let login_file = claude::login_file(&login).ok();
     let mut read = vec![program.clone(), igris.clone()];
-    read.extend(claude::login_file(&login).ok());
+    read.extend(login_file.clone());
     let policy = Policy {
         os: Os::current(),
         worktree: wt.path.clone(),
@@ -236,6 +240,7 @@ pub(crate) fn prepare(
         mailbox,
         worktree: wt.path.clone(),
         igris: host.igris.clone(),
+        login_file,
     })
 }
 
@@ -281,13 +286,7 @@ async fn check_with(
     program: &Path,
     lead: &[OsString],
 ) -> Result<String, Problem> {
-    let refused = |why: String| {
-        crate::engine::problem(
-            "IGris's sandbox check before launch failed, so Claude Code wasn't started.",
-            crate::text::clean(&format!("{why}.")),
-            "Run `igris doctor`; if it finds nothing wrong, please report this.",
-        )
-    };
+    let refused = check_refused;
     // The probe writes this file in the worktree and removes it: a repo's own is never touched.
     if fs::symlink_metadata(l.worktree.join(probe::MARK)).is_ok() {
         return Err(crate::engine::problem(
@@ -299,6 +298,12 @@ async fn check_with(
             "Rename it in the repository, then start a new task.",
         ));
     }
+    // The policy is a Claude task's: its own folders, the protected config, Claude's hosts.
+    policy_is_the_tasks(l, cfg, task).map_err(|why| {
+        refused(format!(
+            "the sandbox policy isn't the one IGris builds for a Claude task ({why})"
+        ))
+    })?;
     // srt runs with exactly the settings IGris wrote for this task: a changed file could be
     // weaker in ways no canary or control shows (a nested sandbox, unfiltered sockets).
     let own = l.policy.settings().map_err(|e| refused(e.to_string()))?;
@@ -324,6 +329,28 @@ async fn check_with(
             )));
         }
     }
+    probe_check(l, cfg, task, program, lead).await
+}
+
+/// A refusal of the check, from what it found.
+fn check_refused(why: String) -> Problem {
+    crate::engine::problem(
+        "IGris's sandbox check before launch failed, so Claude Code wasn't started.",
+        crate::text::clean(&format!("{why}.")),
+        "Run `igris doctor`; if it finds nothing wrong, please report this.",
+    )
+}
+
+/// The probe's part of [`check_with`]: canaries in IGris's own folders and the controls,
+/// under the settings already checked.
+async fn probe_check(
+    l: &Launch,
+    cfg: &Config,
+    task: &str,
+    program: &Path,
+    lead: &[OsString],
+) -> Result<String, Problem> {
+    let refused = check_refused;
     let places = launch_canaries(cfg, task);
     // Canaries a check cut short left behind, removed beneath IGris's own folders only.
     for (_, p) in &places {
@@ -362,6 +389,32 @@ async fn check_with(
         "Before launch, IGris's sandbox check passed under this task's policy: {held} places \
          outside the task held, and its worktree, home, temp and cache folders work."
     ))
+}
+
+/// D81, D83: what a Claude task's policy must be, field by field.
+fn policy_is_the_tasks(l: &Launch, cfg: &Config, task: &str) -> Result<(), String> {
+    let p = &l.policy;
+    let home = task_dir(cfg, task).join("home");
+    let config = home.join(claude::CONFIG);
+    let mut read = vec![l.program.clone(), l.igris.clone()];
+    read.extend(l.login_file.clone());
+    let deny: Vec<PathBuf> = claude::PROTECTED.iter().map(|n| config.join(n)).collect();
+    let hosts: Vec<String> = claude::HOSTS.iter().map(|h| (*h).to_owned()).collect();
+    let wrong = [
+        ("system", p.os != Os::current()),
+        ("worktree", p.worktree != l.worktree),
+        ("home", p.home != home),
+        ("mailbox", p.mailbox != l.mailbox.dir()),
+        ("srt", p.srt_vendor != l.srt.vendor()),
+        ("read", p.read != read),
+        ("protected config", p.deny_write != deny),
+        ("network", p.hosts != hosts),
+        ("secrets", !p.masked.is_empty()),
+    ];
+    match wrong.iter().find(|(_, w)| *w) {
+        Some((what, _)) => Err(format!("its {what} differs")),
+        None => Ok(()),
+    }
 }
 
 /// What a failed check found, as one sentence.
@@ -1171,8 +1224,14 @@ echo done"#;
             )
             .unwrap();
         let (program, lead) = probe();
+        // The policy check refuses this first; the probe's canaries catch it too.
+        assert!(
+            check_with(&l, &s.cfg, "t9-claude", &program, &lead)
+                .await
+                .is_err()
+        );
         let why = said(
-            &check_with(&l, &s.cfg, "t9-claude", &program, &lead)
+            &probe_check(&l, &s.cfg, "t9-claude", &program, &lead)
                 .await
                 .unwrap_err(),
         );
@@ -1227,6 +1286,47 @@ echo done"#;
         }
         fs::write(&l.settings, &own).unwrap();
         check_with(&l, &s.cfg, "t14-claude", &program, &lead)
+            .await
+            .unwrap();
+    }
+
+    /// A policy other than the one IGris builds for a Claude task refuses the launch, even
+    /// one whose weakening no canary would show: a protected name left writable, a wider
+    /// network, an extra folder to read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_policy_other_than_the_tasks_own_refuses_the_launch() {
+        let Some(mut s) = setup("t15-claude") else {
+            return;
+        };
+        type Change = fn(&mut Policy);
+        let changes: [(&str, Change); 4] = [
+            ("protected", |p| {
+                p.deny_write.pop();
+            }),
+            ("hosts", |p| p.hosts.push("example.com".into())),
+            ("read", |p| p.read.push("/home".into())),
+            ("worktree", |p| p.worktree = p.home.join("elsewhere")),
+        ];
+        let (program, lead) = probe();
+        for (what, change) in changes {
+            let mut l = launch_for_check(&mut s, "t15-claude");
+            change(&mut l.policy);
+            l.settings = l
+                .policy
+                .write_settings(
+                    &Root::open(&task_dir(&s.cfg, "t15-claude")).unwrap(),
+                    "srt.json",
+                )
+                .unwrap();
+            let why = said(
+                &check_with(&l, &s.cfg, "t15-claude", &program, &lead)
+                    .await
+                    .unwrap_err(),
+            );
+            assert!(why.contains("isn't the one IGris builds"), "{what}: {why}");
+        }
+        let l = launch_for_check(&mut s, "t15-claude");
+        check_with(&l, &s.cfg, "t15-claude", &program, &lead)
             .await
             .unwrap();
     }

@@ -1164,3 +1164,16 @@ fn the_embedded_lockfile_pins_this_version_and_its_node_minimum() {
     let meta: Value = serde_json::from_str(srt::PACKAGE_JSON).unwrap();
     assert_eq!(meta["dependencies"][srt::PACKAGE], srt::VERSION);
 }
+
+/// srt is started with only the absolute folders of `PATH`: an empty or relative entry would
+/// find programs in the task's worktree, where srt starts, outside the sandbox.
+#[test]
+fn srt_gets_only_absolute_path_entries() {
+    use std::ffi::OsStr;
+    assert_eq!(
+        srt::absolute_path(Some(OsStr::new(".::bin:/usr/bin::/bin:./x"))),
+        Some("/usr/bin:/bin".into())
+    );
+    assert_eq!(srt::absolute_path(Some(OsStr::new(".:"))), None);
+    assert_eq!(srt::absolute_path(None), None);
+}
