@@ -9,6 +9,7 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use igris_contracts::{AgentKind, Card, ClientMsg, CoreMsg, Mode, TaskId, TaskState, TaskSummary};
+use igris_core::Offer;
 use igris_core::text::clean;
 use ratatui::style::Style;
 use ratatui_textarea::TextArea;
@@ -29,6 +30,8 @@ pub enum Msg {
     Core(Box<CoreMsg>),
     /// The connection to the core ended, and why.
     CoreGone(String),
+    /// The agents this machine can run (`igris_core::agent_offers`).
+    Offers(Vec<Offer>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +106,11 @@ pub struct Overlay {
     pub top: usize,
 }
 
+/// `/model`'s list of offers; `at` is the highlighted one, always one that can be picked.
+pub struct Picker {
+    pub at: usize,
+}
+
 pub struct Task {
     pub s: TaskSummary,
     /// When the summary arrived, so a working task's time can count on.
@@ -117,6 +125,11 @@ pub struct Model {
     pub runs_where: fn(&AgentKind) -> &'static str,
     pub input: TextArea<'static>,
     pub mode: Mode,
+    /// The agent new tasks start with.
+    pub agent: AgentKind,
+    /// What `/model` lists; empty until this machine has been checked.
+    pub offers: Vec<Offer>,
+    pub picker: Option<Picker>,
     pub hint: Option<Hint>,
     /// The last problem, cleaned, shown above the input.
     pub notice: Option<String>,
@@ -143,12 +156,6 @@ pub struct Model {
     pub now: Instant,
 }
 
-/// shortcut: the fake agent is the only one until real adapters arrive (M4); then the model
-/// chip picks one.
-pub fn agent() -> AgentKind {
-    AgentKind::Fake
-}
-
 pub fn new_input(placeholder: &str) -> TextArea<'static> {
     let mut t = TextArea::default();
     t.set_placeholder_text(placeholder);
@@ -169,6 +176,9 @@ impl Model {
             runs_where,
             input: new_input(HOME_PLACEHOLDER),
             mode: Mode::Build,
+            agent: AgentKind::Fake,
+            offers: Vec::new(),
+            picker: None,
             hint: None,
             notice: None,
             tasks: Vec::new(),
@@ -309,6 +319,17 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
         },
         Msg::Term(_) => {}
         Msg::Tick(now) => m.now = now,
+        Msg::Offers(list) => {
+            // The core lists Claude Code first: it is the default wherever it can run.
+            m.agent = list
+                .iter()
+                .find(|o| o.why_not.is_none())
+                .map_or(AgentKind::Fake, |o| o.agent.clone());
+            m.offers = list;
+            if m.picker.is_some() {
+                m.picker = Some(Picker { at: picker_at(m) });
+            }
+        }
         Msg::Tasks(list) => {
             m.tabs = list
                 .iter()
@@ -413,6 +434,10 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
     }
     if m.overlay.is_some() {
         overlay_key(m, k);
+        return None;
+    }
+    if m.picker.is_some() {
+        picker_key(m, k);
         return None;
     }
     if let Focus::Card(id) = m.focus.clone()
@@ -567,6 +592,42 @@ fn overlay_key(m: &mut Model, k: KeyEvent) {
     .min(last);
 }
 
+/// The picker opens on the agent in use.
+fn picker_at(m: &Model) -> usize {
+    m.offers
+        .iter()
+        .position(|o| o.agent == m.agent && o.why_not.is_none())
+        .unwrap_or(0)
+}
+
+/// Keys in the picker: ↑/↓ move between agents that can be picked, Enter picks the highlighted
+/// one for new tasks, Esc closes.
+fn picker_key(m: &mut Model, k: KeyEvent) {
+    let Some(at) = m.picker.as_ref().map(|p| p.at) else {
+        return;
+    };
+    let can = |i: &usize| m.offers[*i].why_not.is_none();
+    let to = match k.code {
+        KeyCode::Up => (0..at).rev().find(can),
+        KeyCode::Down => (at + 1..m.offers.len()).find(can),
+        KeyCode::Enter => {
+            if let Some(o) = m.offers.get(at).filter(|o| o.why_not.is_none()) {
+                m.agent = o.agent.clone();
+            }
+            m.picker = None;
+            None
+        }
+        KeyCode::Esc => {
+            m.picker = None;
+            None
+        }
+        _ => None,
+    };
+    if let Some(at) = to {
+        m.picker = Some(Picker { at });
+    }
+}
+
 /// Keys while a card has focus: arrows or a letter only pick; Enter confirms the pick once.
 fn card_key(m: &mut Model, id: &str, k: KeyEvent) -> Option<Cmd> {
     let shown = cards::visible(m);
@@ -652,10 +713,15 @@ fn scroll(m: &mut Model, by: isize) {
     }
 }
 
-/// Enter: on Home the text becomes a task in the folder `igris` was opened in; in a task tab
-/// it is a message to that task's agent.
+/// Enter: `/model` opens the picker anywhere; otherwise on Home the text becomes a task in the
+/// folder `igris` was opened in, and in a task tab a message to that task's agent.
 fn send(m: &mut Model) -> Option<Cmd> {
     let text = m.input.lines().join("\n");
+    if text.trim() == "/model" {
+        m.input = new_input(m.placeholder());
+        m.picker = Some(Picker { at: picker_at(m) });
+        return None;
+    }
     if text.trim().is_empty() || (m.active.is_some() && !m.can_message()) {
         return None;
     }
@@ -669,7 +735,7 @@ fn send(m: &mut Model) -> Option<Cmd> {
         repo: m.repo.clone(),
         text,
         mode: m.mode,
-        agent: agent(),
+        agent: m.agent.clone(),
         model: None,
     }))
 }
@@ -1570,5 +1636,117 @@ pub mod tests {
         update(&mut m, Msg::CoreGone("eof".into()));
         press(&mut m, KeyCode::Char('2'), KeyModifiers::ALT);
         assert!(m.notice.is_some());
+    }
+
+    /// The picker's list for a Linux machine with these srt and Claude Code versions.
+    pub fn offers(srt: &str, claude: &str) -> Vec<Offer> {
+        igris_core::offers(&igris_core::Machine {
+            os: igris_core::Os::Linux,
+            srt: Ok(srt.into()),
+            claude: Ok(claude.into()),
+        })
+    }
+
+    /// A model told this machine runs the tested combination, or a Claude Code it hasn't.
+    pub fn with_offers(claude: &str) -> Model {
+        let mut m = model();
+        update(&mut m, Msg::Offers(offers(igris_core::TESTED.srt, claude)));
+        m
+    }
+
+    fn slash_model(m: &mut Model) -> Option<Cmd> {
+        typed(m, "/model");
+        key(m, KeyCode::Enter)
+    }
+
+    fn start(m: &mut Model) -> AgentKind {
+        typed(m, "add csv");
+        match key(m, KeyCode::Enter) {
+            Some(Cmd::Send(ClientMsg::StartTask { agent, .. })) => agent,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn claude_is_the_default_once_offered_else_the_fake() {
+        let mut m = model();
+        assert_eq!(m.agent, AgentKind::Fake, "nothing checked yet");
+        assert_eq!(with_offers("2.1.355").agent, AgentKind::Claude);
+        assert_eq!(with_offers("2.1.400").agent, AgentKind::Claude);
+        assert_eq!(with_offers("2.1.300").agent, AgentKind::Fake);
+        assert_eq!(start(&mut m), AgentKind::Fake);
+    }
+
+    #[test]
+    fn slash_model_opens_the_picker_and_esc_closes_it_unchanged() {
+        let mut m = with_offers("2.1.355");
+        assert_eq!(slash_model(&mut m), None, "/model is never sent");
+        assert!(m.input.is_empty());
+        let p = m.picker.as_ref().expect("the picker is open");
+        assert_eq!(
+            m.offers[p.at].agent,
+            AgentKind::Claude,
+            "starts on the agent in use"
+        );
+        key(&mut m, KeyCode::Down);
+        key(&mut m, KeyCode::Esc);
+        assert!(m.picker.is_none());
+        assert_eq!(m.agent, AgentKind::Claude);
+        assert_eq!(start(&mut m), AgentKind::Claude);
+    }
+
+    #[test]
+    fn enter_picks_the_highlighted_agent_for_new_tasks() {
+        let mut m = with_offers("2.1.355");
+        slash_model(&mut m);
+        key(&mut m, KeyCode::Down);
+        assert_eq!(key(&mut m, KeyCode::Enter), None);
+        assert!(m.picker.is_none());
+        assert_eq!(m.agent, AgentKind::Fake);
+        assert_eq!(start(&mut m), AgentKind::Fake);
+        slash_model(&mut m);
+        key(&mut m, KeyCode::Up);
+        key(&mut m, KeyCode::Enter);
+        assert_eq!(start(&mut m), AgentKind::Claude);
+    }
+
+    #[test]
+    fn an_agent_not_offered_cant_be_picked() {
+        for mut m in [with_offers("2.1.300"), {
+            let mut m = model();
+            update(&mut m, Msg::Offers(offers("0.0.84", "2.1.355")));
+            m
+        }] {
+            assert!(m.offers[0].why_not.is_some(), "{:?}", m.offers);
+            slash_model(&mut m);
+            for k in [KeyCode::Up, KeyCode::Down, KeyCode::Down, KeyCode::Up] {
+                key(&mut m, k);
+                let at = m.picker.as_ref().unwrap().at;
+                assert_eq!(m.offers[at].agent, AgentKind::Fake, "after {k:?}");
+            }
+            key(&mut m, KeyCode::Enter);
+            assert_eq!(start(&mut m), AgentKind::Fake);
+        }
+    }
+
+    #[test]
+    fn slash_model_in_a_task_tab_opens_the_picker_and_messages_nothing() {
+        let mut m = on_task_tab();
+        update(
+            &mut m,
+            Msg::Offers(offers(igris_core::TESTED.srt, "2.1.355")),
+        );
+        assert_eq!(slash_model(&mut m), None);
+        assert!(m.picker.is_some());
+        assert!(m.logs["fix-login-9f3c"].entries.is_empty());
+    }
+
+    #[test]
+    fn keys_in_the_picker_never_reach_the_input() {
+        let mut m = with_offers("2.1.355");
+        slash_model(&mut m);
+        key(&mut m, KeyCode::Char('q'));
+        assert!(m.input.is_empty());
+        assert!(m.picker.is_some());
     }
 }
