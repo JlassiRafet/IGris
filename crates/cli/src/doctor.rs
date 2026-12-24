@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use igris_agents::claude;
 use igris_contracts::{AgentError, Problem};
 use igris_core::Paths;
-use igris_core::paths::SOCKET_PATH_MAX;
+use igris_core::paths::{LINUX_SOCKET_MAX, LONGEST_TASK_ID, SOCKET_PATH_MAX};
 use igris_core::text::clean;
 use igris_sandbox::host::{self, Userns};
 use igris_sandbox::paths::Root;
@@ -520,6 +520,22 @@ fn runtime(h: &Host) -> Check {
                  folder of your own.",
             )),
         }
+    };
+    // A folder fit for the core can still be too deep for the sandbox's sockets.
+    let outcome = match (outcome, h.os, h.paths.srt_sockets_fit(LONGEST_TASK_ID)) {
+        (Outcome::Pass(_), Os::Linux, Err(srt_len)) => Outcome::Fail(problem_of(
+            format!(
+                "The runtime folder {} is too deep for the sandbox's sockets.",
+                dir.display()
+            ),
+            format!(
+                "srt puts its sockets in each task's mailbox there; the longest path is \
+                 {srt_len} bytes, and the limit is {LINUX_SOCKET_MAX}."
+            ),
+            "Set XDG_RUNTIME_DIR to a shorter folder of your own (such as /run/user/<your \
+             uid>), then run `igris doctor` again.",
+        )),
+        (outcome, ..) => outcome,
     };
     Check {
         name: "runtime folder",

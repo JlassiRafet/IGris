@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 
 /// `sun_path` is 104 bytes on macOS and the BSDs (108 on Linux), including the final NUL.
 pub const SOCKET_PATH_MAX: usize = 103;
+/// Linux's `sun_path` limit without the final NUL; srt's sockets exist only on Linux here.
+pub const LINUX_SOCKET_MAX: usize = 107;
+/// The longest task id IGris makes: a 24-byte slug, `-`, 4 hex digits.
+pub const LONGEST_TASK_ID: usize = 29;
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -37,6 +41,23 @@ impl Paths {
 
     pub fn socket(&self) -> PathBuf {
         self.runtime.join("core.sock")
+    }
+
+    /// srt puts its proxy sockets in each task's `mailbox/<task>/srt-tmp/`: whether the
+    /// longest of them fits a Linux socket path for a task id of `task_len` bytes. `Err`
+    /// holds that socket path's length.
+    pub fn srt_sockets_fit(&self, task_len: usize) -> Result<(), usize> {
+        // `<runtime>/mailbox/<task>/srt-tmp/claude-socks-<16 hex>.sock`, srt's longest.
+        let len = self.runtime.as_os_str().len()
+            + "/mailbox/".len()
+            + task_len
+            + "/srt-tmp/".len()
+            + "claude-socks-0123456789abcdef.sock".len();
+        if len > LINUX_SOCKET_MAX {
+            Err(len)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn db(&self) -> PathBuf {
@@ -85,4 +106,34 @@ fn private_dir(dir: &Path) -> io::Result<()> {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime(r: &str) -> Paths {
+        Paths {
+            data: PathBuf::from("/d"),
+            runtime: PathBuf::from(r),
+        }
+    }
+
+    #[test]
+    fn srt_sockets_fit_under_the_usual_runtime_folders_only() {
+        for r in [
+            "/run/user/1000/igris",
+            "/run/user/1000000/igris",
+            "/tmp/igris-1000",
+        ] {
+            assert_eq!(runtime(r).srt_sockets_fit(LONGEST_TASK_ID), Ok(()), "{r}");
+        }
+        let long = runtime("/home/someone/a-kit-folder/s3/run/igris");
+        let len = long.srt_sockets_fit(LONGEST_TASK_ID).unwrap_err();
+        assert!(len > LINUX_SOCKET_MAX, "{len}");
+        // A short task id leaves more room than the longest.
+        let edge = runtime("/run/user/1000/igris/xxxxxx");
+        assert!(edge.srt_sockets_fit(LONGEST_TASK_ID).is_err());
+        assert_eq!(edge.srt_sockets_fit(4), Ok(()));
+    }
 }

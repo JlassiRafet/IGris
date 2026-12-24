@@ -134,6 +134,15 @@ pub(crate) fn prepare(
     model: Option<&str>,
 ) -> Result<Launch, String> {
     os_supported(Os::current())?;
+    cfg.paths.srt_sockets_fit(task.len()).map_err(|len| {
+        format!(
+            "the sandbox's sockets would need a {len}-byte path under IGris's runtime folder \
+             {}, more than the {} bytes a socket path allows. Set XDG_RUNTIME_DIR to a \
+             shorter folder of your own, such as /run/user/<your uid>",
+            cfg.paths.runtime.display(),
+            crate::paths::LINUX_SOCKET_MAX
+        )
+    })?;
     // The pinned srt with every file as npm installed it, never another copy.
     let srt_dir = cfg.paths.srt();
     let srt = srt::installed(&srt_dir).map_err(|e| {
