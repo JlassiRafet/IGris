@@ -818,3 +818,15 @@ fn nothing_the_claude_code_check_runs_outlives_the_doctor() {
         assert!(gone, "{name}: process {pid} outlived the doctor");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_runtime_folder_too_deep_for_srts_sockets_is_a_cross() {
+    let h = Host::new();
+    let deep = h.path("a-rather-long-runtime-folder-name");
+    fs::create_dir(&deep).unwrap();
+    let (_, out) = h.doctor(&[("XDG_RUNTIME_DIR", &deep)]);
+    line(&out, "✗ The runtime folder ");
+    assert!(out.contains("sandbox"), "{out}");
+    assert!(out.contains("XDG_RUNTIME_DIR"), "{out}");
+}
