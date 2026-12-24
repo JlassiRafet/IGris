@@ -179,9 +179,12 @@ async fn the_task_policy_passes_sandbox_conformance() {
     // macOS has no private /tmp for a task (no mount namespace): there /tmp stays shut, and
     // tools use the task's TMPDIR.
     let tmp = (Os::current() == Os::Linux).then_some("tmp");
+    // Seccomp is Linux's.
+    let linux = (Os::current() == Os::Linux).then_some("seccomp");
     for name in ["worktree", "home", "tmpdir", "cache", "git"]
         .into_iter()
         .chain(tmp)
+        .chain(linux)
     {
         let (_, o) = report.controls.iter().find(|(n, _)| n == name).unwrap();
         assert_eq!(*o, Outcome::Pass, "{name}: {report}");
@@ -233,4 +236,30 @@ async fn opening_the_agents_real_folders_fails_sandbox_conformance() {
     fs::write(&t.settings, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     let report = conformance(&s, &t).await;
     assert!(!report.passed(), "{report}");
+}
+
+/// Test-only: one change to the task's srt settings, the rest as IGris wrote them.
+#[cfg(target_os = "linux")]
+fn weaken(t: &Task, change: impl FnOnce(&mut Value)) {
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&t.settings).unwrap()).unwrap();
+    change(&mut v);
+    fs::write(&t.settings, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn letting_every_unix_socket_through_fails_the_seccomp_control() {
+    let Some(s) = installed() else { return };
+    let t = task(&s);
+    weaken(&t, |v| {
+        v["network"]["allowAllUnixSockets"] = Value::Bool(true)
+    });
+    let report = conformance(&s, &t).await;
+    assert!(!report.passed(), "{report}");
+    let (_, o) = report
+        .controls
+        .iter()
+        .find(|(n, _)| n == "seccomp")
+        .unwrap();
+    assert!(matches!(o, Outcome::Fail(_)), "{report}");
 }

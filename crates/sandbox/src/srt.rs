@@ -283,6 +283,19 @@ impl Policy {
     }
 }
 
+/// The absolute folders of a `PATH` value, in order, as the `PATH` srt is given; `None`
+/// when none is left. An empty or relative entry is dropped: it would name a folder relative
+/// to wherever a program starts.
+pub fn absolute_path(var: Option<&std::ffi::OsStr>) -> Option<OsString> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(var?)
+        .filter(|d| d.is_absolute())
+        .collect();
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 /// Creates the task home's XDG folders and `tmp`, owner-only, never through a link.
 pub fn prepare_home(home: &Root) -> io::Result<()> {
     for d in [
@@ -513,10 +526,13 @@ impl Srt {
             .env("LANG", "C.UTF-8")
             .env("TERM", "dumb")
             .env("TMPDIR", policy.mailbox.join("srt-tmp"));
-        for var in ["PATH", "HOME"] {
-            if let Some(v) = std::env::var_os(var) {
-                cmd.env(var, v);
-            }
+        // Only absolute folders: srt starts in the worktree, where an empty or relative entry
+        // would find the repo's own `node` and run it outside the sandbox.
+        if let Some(v) = absolute_path(std::env::var_os("PATH").as_deref()) {
+            cmd.env("PATH", v);
+        }
+        if let Some(v) = std::env::var_os("HOME") {
+            cmd.env("HOME", v);
         }
         for (name, value) in &secrets.0 {
             cmd.env(name, value.as_str());

@@ -6,19 +6,23 @@ use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use igris_contracts::Problem;
+use igris_agents::claude;
+use igris_contracts::{AgentError, Problem};
 use igris_core::Paths;
 use igris_core::paths::SOCKET_PATH_MAX;
 use igris_core::text::clean;
 use igris_sandbox::host::{self, Userns};
 use igris_sandbox::paths::Root;
 use igris_sandbox::srt::{self, Os};
+use nix::sys::signal::{Signal, killpg};
 use nix::sys::stat::{Mode, umask};
+use nix::unistd::Pid;
 
 use crate::out::{colour, paint, problem, problem_of};
 
@@ -61,6 +65,8 @@ struct Host {
     paths: Paths,
     /// Claude's own default config folder: `$CLAUDE_CONFIG_DIR` if set, else `~/.claude`.
     claude: Option<PathBuf>,
+    /// `IGRIS_CLAUDE`: Claude Code's program, chosen explicitly.
+    igris_claude: Option<PathBuf>,
     proc_sys: PathBuf,
     /// Standard input and output are a terminal, so the doctor may ask.
     interactive: bool,
@@ -79,6 +85,9 @@ impl Host {
             home,
             paths: Paths::from_env()?,
             claude,
+            igris_claude: std::env::var_os("IGRIS_CLAUDE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             proc_sys: PathBuf::from("/proc/sys"),
             interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),
         })
@@ -133,6 +142,7 @@ fn checks(h: &Host) -> Vec<Check> {
             "IGris lands work with `git merge-tree --write-tree`, new in git 2.38.",
         ),
         runtime(h),
+        claude_code(h),
         sign_in(h),
     ]);
     out
@@ -450,6 +460,7 @@ fn bwrap_makes_one(h: &Host, bwrap: &Path) -> Result<(), String> {
     let said = match run_briefly(cmd) {
         Ran::Said(_) => return Ok(()),
         Ran::Failed(said) => said,
+        Ran::NotStarted(why) => format!("it couldn't start ({why})"),
         Ran::Hung => return Err(format!("it didn't finish within {} s", WAIT.as_secs())),
     };
     let last = said
@@ -532,6 +543,104 @@ fn makeable(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("{} isn't a folder you can write to ({e}).", above.display()))
 }
 
+/// The Claude Code a task would run, found and its version read the way a launch does.
+fn claude_code(h: &Host) -> Check {
+    let name = "Claude Code";
+    if h.os == Os::Macos {
+        return Check {
+            name,
+            outcome: Outcome::NotChecked(
+                "on macOS: Claude Code runs only on Linux in this version of IGris".to_owned(),
+            ),
+        };
+    }
+    let again = "then run `igris doctor` again.";
+    let home = h.home.as_deref().map(PathBuf::from).unwrap_or_default();
+    let outcome = match claude::locate(h.igris_claude.as_deref(), &home, h.path.as_deref()) {
+        Err(AgentError::NotFound(_)) => Outcome::Fail(problem_of(
+            "Claude Code wasn't found.",
+            "IGris runs the program IGRIS_CLAUDE names, else ~/.local/bin/claude, else `claude` \
+             on your PATH.",
+            format!("Install Claude Code, or set IGRIS_CLAUDE to its program, {again}"),
+        )),
+        Err(e) => Outcome::Fail(problem_of(
+            "Claude Code can't run inside the sandbox.",
+            clean(&e.to_string()),
+            format!("Set IGRIS_CLAUDE to Claude Code's own program, {again}"),
+        )),
+        Ok(bin) => match claude_version(h, &bin) {
+            Err(why) => Outcome::Fail(problem_of(
+                format!(
+                    "Claude Code at {} didn't report its version.",
+                    bin.display()
+                ),
+                why,
+                format!("Check that `{} --version` works, {again}", bin.display()),
+            )),
+            Ok(v) => match claude::supported(&v) {
+                Err(why) => Outcome::Fail(problem_of(
+                    format!("{}.", clean(&why)),
+                    format!(
+                        "IGris runs Claude Code {} or newer, the version it was tested with.",
+                        claude::TESTED_VERSION
+                    ),
+                    format!("Update Claude Code, {again}"),
+                )),
+                Ok(()) if v == claude::TESTED_VERSION => {
+                    Outcome::Pass(format!("{v} ({})", bin.display()))
+                }
+                Ok(()) => Outcome::Pass(format!(
+                    "{v} ({}); IGris was tested with {}",
+                    bin.display(),
+                    claude::TESTED_VERSION
+                )),
+            },
+        },
+    };
+    Check { name, outcome }
+}
+
+/// `claude --version` as a launch runs it (updates off, a plain `PATH`, `HOME`), but through
+/// [`run_briefly`], so nothing it starts outlives the doctor: its first word when that is an
+/// `x.y.z` version, or why not.
+fn claude_version(h: &Host, bin: &Path) -> Result<String, String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("DISABLE_UPDATES", "1");
+    if let Some(home) = &h.home {
+        cmd.env("HOME", home);
+    }
+    let printed = match run_briefly(cmd) {
+        Ran::Said(text) => text,
+        Ran::Failed(_) => return Err(format!("`{} --version` failed.", bin.display())),
+        Ran::NotStarted(why) => return Err(format!("It couldn't start ({}).", clean(&why))),
+        Ran::Hung => {
+            return Err(format!(
+                "It didn't answer `--version` within {} s, so it was stopped.",
+                WAIT.as_secs()
+            ));
+        }
+    };
+    let word = printed.split_whitespace().next().unwrap_or("");
+    let numbers = word.split('.').collect::<Vec<_>>();
+    if numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        Ok(word.to_owned())
+    } else {
+        let shown: String = printed.trim().chars().take(80).collect();
+        Err(format!(
+            "`{} --version` printed {:?}, not a version.",
+            bin.display(),
+            clean(&shown)
+        ))
+    }
+}
+
 /// Only whether Claude's login file exists; IGris never opens it.
 fn sign_in(h: &Host) -> Check {
     let outcome = match &h.claude {
@@ -579,23 +688,27 @@ const WAIT: Duration = Duration::from_secs(5);
 enum Ran {
     /// It exited 0 within [`WAIT`], printing this.
     Said(String),
-    /// It exited otherwise, or couldn't start; what it printed to stderr, or why.
+    /// It exited otherwise; what it printed to stderr.
     Failed(String),
+    /// It couldn't start, and why.
+    NotStarted(String),
     /// It was still running after [`WAIT`] and was stopped.
     Hung,
 }
 
 /// Runs `cmd` (stdin closed) for at most [`WAIT`]. Its output is read on threads, so a child
-/// that keeps the pipes open can't hold the doctor either.
+/// that keeps the pipes open can't hold the doctor either. It runs in a process group of its
+/// own, stopped as a whole at the end: nothing it started outlives the doctor.
 fn run_briefly(mut cmd: Command) -> Ran {
     let mut child = match cmd
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => return Ran::Failed(format!("it couldn't start ({e})")),
+        Err(e) => return Ran::NotStarted(e.to_string()),
     };
     /// Each chunk as it arrives, so what came before the program exited is kept even when a
     /// child it left behind holds the pipe open.
@@ -615,12 +728,18 @@ fn run_briefly(mut cmd: Command) -> Ran {
     }
     let out = read(child.stdout.take());
     let err = read(child.stderr.take());
+    // The group keeps its id while any member lives, so this reaches only what it started.
+    let group = Pid::from_raw(i32::try_from(child.id()).unwrap_or(i32::MAX));
+    let stop_group = || {
+        let _ = killpg(group, Signal::SIGKILL);
+    };
     let deadline = Instant::now() + WAIT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
+                stop_group();
                 let _ = child.kill();
                 let _ = child.wait();
                 return Ran::Hung;
@@ -640,11 +759,13 @@ fn run_briefly(mut cmd: Command) -> Ran {
         }
         String::from_utf8_lossy(&all).into_owned()
     };
-    if status.success() {
+    let ran = if status.success() {
         Ran::Said(text(out))
     } else {
         Ran::Failed(text(err))
-    }
+    };
+    stop_group();
+    ran
 }
 
 /// `program --version`, run with only `PATH` and `HOME`: the version and the word it was read
@@ -669,6 +790,7 @@ fn version_of(h: &Host, program: &Path) -> Result<((u32, u32, u32), String), Str
             _ => Err(no_version()),
         },
         Ran::Failed(_) => Err(no_version()),
+        Ran::NotStarted(why) => Err(format!("It couldn't start ({}).", clean(&why))),
         Ran::Hung => Err(format!(
             "It didn't answer `--version` within {} s, so it was stopped.",
             WAIT.as_secs()
@@ -715,6 +837,7 @@ mod tests {
                 runtime: PathBuf::from("/nonexistent/run"),
             },
             claude: None,
+            igris_claude: None,
             proc_sys: proc_sys.to_owned(),
             interactive: false,
         }
