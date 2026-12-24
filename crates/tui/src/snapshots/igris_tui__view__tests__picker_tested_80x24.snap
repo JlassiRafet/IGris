@@ -1,0 +1,29 @@
+---
+source: crates/tui/src/view.rs
+assertion_line: 1232
+expression: s
+---
+" IGris 0.x   Home                                                               "
+"────────────────────────────────────────────────────────────────────────────────"
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                     ██████  ██████  ██████  ██████  ██████                     "
+"                       ██    ██      ██  ██    ██    ██                         "
+"                       ██    ██  ██  ████      ██        ██                     "
+"    ┏ Agent for new tasks ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓    "
+"    ┃Claude Code 2.1.355 · sandboxed (srt)                                 ┃    "
+"    ┃Fake agent (replays a demo recording) · host, no isolation            ┃    "
+"    ┃                                                                      ┃    "
+"    ┃An agent IGris can't run on this machine is dimmed, with why.         ┃    "
+"    ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛    "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+" ▎  Describe a task…                                                            "
+" ▎ Build · claude                     repo: /home/me/code/app · sandboxed (srt) "
+"────────────────────────────────────────────────────────────────────────────────"
+" ↑/↓ move · ↵ pick · esc close                                                  "

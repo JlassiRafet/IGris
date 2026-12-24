@@ -289,7 +289,7 @@ fn verb(k: ToolKind) -> &'static str {
     }
 }
 
-fn permission(m: &Model, r: &PermissionRequest) -> Vec<String> {
+fn permission(m: &Model, task: &str, r: &PermissionRequest) -> Vec<String> {
     let mut v = vec![];
     match &r.command {
         Some(c) => v.push(clean(c)),
@@ -301,11 +301,16 @@ fn permission(m: &Model, r: &PermissionRequest) -> Vec<String> {
     }
     let cwd = crate::view::home_tilde(&r.cwd.display().to_string());
     v.push(format!("in   {}", clean(&cwd)));
-    let place = (m.runs_where)(&crate::app::agent());
-    let mut iso = if place.contains("no isolation") {
-        "runs on the host (no isolation yet)".to_owned()
-    } else {
+    // Where the card's own task runs; a task not listed yet claims no isolation.
+    let isolated = m
+        .tasks
+        .iter()
+        .find(|t| t.s.id == task)
+        .is_some_and(|t| !(m.runs_where)(&t.s.agent).contains("no isolation"));
+    let mut iso = if isolated {
         "runs inside isolation".to_owned()
+    } else {
+        "runs on the host (no isolation yet)".to_owned()
     };
     if !r.network_hosts.is_empty() {
         let hosts: Vec<String> = r.network_hosts.iter().map(|h| clean(h)).collect();
@@ -334,7 +339,7 @@ pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
     match &c.kind {
         CardKind::Permission(r) => (
             format!(" ! {task} · wants to {} ", verb(r.kind)),
-            permission(m, r),
+            permission(m, task, r),
         ),
         CardKind::Land {
             task_branch,
@@ -505,5 +510,28 @@ mod tests {
             all.ends_with("git diff ta49000 m3rge00\n+line 1\n+line 2"),
             "{all}"
         );
+    }
+
+    #[test]
+    fn a_permission_card_says_where_its_own_task_runs() {
+        use crate::app::tests::{summary, with_offers};
+        use igris_contracts::{AgentKind, CoreMsg, TaskState};
+        let isolation = |m: &crate::app::Model| {
+            let (_, lines) = content(m, &visible(m)[0]);
+            lines.into_iter().find(|l| l.starts_with("runs ")).unwrap()
+        };
+        // New tasks get Claude Code; this card's task runs the fake agent, on the host.
+        let mut m = with_offers("2.1.355");
+        m.runs_where = igris_core::runs_where;
+        update(
+            &mut m,
+            Msg::Tasks(vec![summary("t-1", TaskState::NeedsYou, None, 0)]),
+        );
+        update(&mut m, Msg::from(CoreMsg::Card(perm_card("t-1", 1))));
+        assert_eq!(isolation(&m), "runs on the host (no isolation yet)");
+        let mut claude = summary("t-1", TaskState::NeedsYou, None, 0);
+        claude.agent = AgentKind::Claude;
+        update(&mut m, Msg::from(CoreMsg::Task(claude)));
+        assert_eq!(isolation(&m), "runs inside isolation");
     }
 }
