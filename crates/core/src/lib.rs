@@ -156,7 +156,7 @@ fn claude_version(h: &claude::Host) -> Result<String, String> {
             }
             other => other.to_string(),
         })?;
-    igris_agents::claude::version(&bin).map_err(|e| format!("Claude Code's version: {e}"))
+    claude::claude_version(&bin).map_err(|e| format!("Claude Code's version: {e}"))
 }
 
 /// The version of the srt a launch runs: only the pinned one is ever accepted.

@@ -113,7 +113,7 @@ impl Host {
         Ok(Host {
             home: var("HOME").map(PathBuf::from).unwrap_or_default(),
             path: var("PATH"),
-            claude: var("IGRIS_CLAUDE").map(PathBuf::from),
+            claude: explicit_claude(var("IGRIS_CLAUDE")),
             claude_config_dir: var("CLAUDE_CONFIG_DIR"),
             // The core runs as `igris core`: the same binary serves `igris mcp-approve`.
             igris: std::env::current_exe()
@@ -153,7 +153,7 @@ pub(crate) fn prepare(
             }
             other => format!("{other}."),
         })?;
-    let version = claude::version(&program).map_err(|e| e.to_string())?;
+    let version = claude_version(&program)?;
     // The tested version or newer (D144): Claude Code updates itself every few days.
     claude::supported(&version).map_err(|why| format!("{why}."))?;
     let login = claude::login_folder(host.claude_config_dir.as_deref(), &host.home);
@@ -658,6 +658,97 @@ fn node_supported(path_var: Option<&std::ffi::OsStr>) -> Result<(), String> {
     }
 }
 
+/// How long `claude --version` may take before it is stopped.
+const VERSION_WAIT: Duration = Duration::from_secs(10);
+
+/// The version `bin --version` reports (`2.1.355 (Claude Code)` → `2.1.355`), run as
+/// the agents crate's `claude::version` runs it (updates off, a plain `PATH`, `HOME`) but in a
+/// process group of its own, stopped as a whole at the end: nothing it starts outlives it.
+pub(crate) fn claude_version(bin: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut c = Command::new(bin);
+    c.arg("--version")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("DISABLE_UPDATES", "1")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(h) = std::env::var_os("HOME") {
+        c.env("HOME", h);
+    }
+    let mut child = c
+        .spawn()
+        .map_err(|e| format!("{} couldn't start: {e}", bin.display()))?;
+    // The group keeps its id while any member lives, so this reaches only what it started.
+    let group = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap_or(i32::MAX));
+    let stop_group = || {
+        let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = out.read(&mut buf) {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let deadline = std::time::Instant::now() + VERSION_WAIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                stop_group();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} didn't answer `--version` within {} s, so it was stopped",
+                    bin.display(),
+                    VERSION_WAIT.as_secs()
+                ));
+            }
+        }
+    };
+    // What it printed before it exited, even when a child it left behind holds the pipe.
+    let until = std::time::Instant::now() + Duration::from_millis(300);
+    let mut bytes = Vec::new();
+    while bytes.len() < 64 * 1024 {
+        match rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+            Ok(chunk) => bytes.extend(chunk),
+            Err(_) => break,
+        }
+    }
+    stop_group();
+    let text = String::from_utf8_lossy(&bytes);
+    let word = text.split_whitespace().next().unwrap_or("");
+    let numbers: Vec<&str> = word.split('.').collect();
+    let readable = numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if status.success() && readable {
+        Ok(word.to_owned())
+    } else {
+        Err(crate::text::clean(&format!(
+            "Claude Code gave unexpected `--version` output: {text:?}"
+        )))
+    }
+}
+
+/// `IGRIS_CLAUDE`, where an empty value means unset, as the doctor reads it.
+fn explicit_claude(var: Option<OsString>) -> Option<PathBuf> {
+    var.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 /// Claude Code runs on Linux only in this version (D147): its protected config was tested
 /// inside srt there, not on macOS.
 fn os_supported(os: Os) -> Result<(), String> {
@@ -674,6 +765,16 @@ fn os_supported(os: Os) -> Result<(), String> {
 #[cfg(test)]
 mod os_tests {
     use super::*;
+
+    #[test]
+    fn an_empty_igris_claude_is_as_if_unset() {
+        assert_eq!(explicit_claude(Some("".into())), None);
+        assert_eq!(explicit_claude(None), None);
+        assert_eq!(
+            explicit_claude(Some("/opt/claude".into())),
+            Some(PathBuf::from("/opt/claude"))
+        );
+    }
 
     #[test]
     fn srt_runs_only_on_the_node_it_needs() {
@@ -1095,6 +1196,43 @@ echo done"#;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o0)).unwrap();
         remove_task_dir(&s.cfg, "t7-claude").unwrap();
         assert!(!task_dir(&s.cfg, "t7-claude").exists());
+    }
+
+    /// What `claude --version` starts is stopped with it, whether it answers or hangs.
+    #[test]
+    fn nothing_claude_version_starts_outlives_the_launch() {
+        let Some(mut s) = setup("t16-claude") else {
+            return;
+        };
+        for (name, tail) in [
+            ("answers", "echo '2.1.355 (Claude Code)'"),
+            ("hangs", "wait"),
+        ] {
+            let pid = s.root.join(format!("{name}.pid"));
+            let bin = s.root.join(format!("claude-{name}"));
+            fs::write(
+                &bin,
+                format!(
+                    "#!/bin/bash\n/bin/sleep 600 > /dev/null 2>&1 & echo $! > '{}'\n{tail}\n",
+                    pid.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            s.host.claude = Some(bin);
+            let _ = prepare(&s.cfg, &s.host, "t16-claude", &s.wt, None);
+            let pid = fs::read_to_string(&pid).unwrap();
+            let pid = pid.trim();
+            let t = std::time::Instant::now();
+            while Path::new("/proc").join(pid).exists() && t.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let alive = Path::new("/proc").join(pid).exists();
+            if alive {
+                let _ = std::process::Command::new("kill").arg(pid).status();
+            }
+            assert!(!alive, "{name}: process {pid} outlived the launch");
+        }
     }
 
     #[test]
