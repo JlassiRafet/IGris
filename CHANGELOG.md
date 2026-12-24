@@ -68,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Srt gets only absolute PATH folders; the launch check checks the task's policy
 - The picker counts srt only as a launch does
 - Read Claude Code's version in its own process group; empty IGRIS_CLAUDE is unset
+- A runtime folder too deep for srt's sockets is named as such
 
 ## [0.3.0] - 2026-12-19
 
