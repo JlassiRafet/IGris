@@ -15,6 +15,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use igris_contracts::{
     AgentError, AgentEvent, Capabilities, PermissionRequest, ToolKind, TurnOutcome,
@@ -163,6 +164,8 @@ pub fn capabilities() -> Capabilities {
         effort: false,
         resume: false,
         tested_version: Some(TESTED_VERSION.into()),
+        // The id of Claude's tool call: `igris mcp-approve` leaves it out of the request.
+        dropped_from_raw: vec!["tool_use_id".into()],
     }
 }
 
@@ -216,11 +219,18 @@ pub fn request(id: &str, tool_name: &str, input: &Value, cwd: &Path) -> Permissi
     }
 }
 
-/// The host of a URL: after the scheme, before any path, query, port or user name.
+/// The host a URL goes to, read as a browser reads it (WHATWG URL): the authority ends at the
+/// first `/`, `\`, `?` or `#`; the user name ends at its last `@`; an IPv6 address keeps its
+/// brackets; the port goes.
 fn host(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit('@').next()?.split(':').next()?;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    let host = if hostport.starts_with('[') {
+        &hostport[..=hostport.find(']')?]
+    } else {
+        hostport.split(':').next()?
+    };
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
@@ -291,6 +301,24 @@ pub fn login_link_intact(cfg: &Path, login: &Path) -> bool {
     }
 }
 
+/// Settings files the agent added to its config folder (`cfg`): any name that reads as
+/// `settings*.json` in any case, but the two IGris protects. The sandbox can't stop a new name
+/// being made (it guards paths that exist), so IGris looks after each run. An unreadable folder
+/// is an error.
+pub fn stray_settings(cfg: &Path) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for e in fs::read_dir(cfg)? {
+        let name = e?.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        let ours = name == "settings.json" || name == "settings.local.json";
+        if !ours && lower.starts_with("settings") && lower.ends_with(".json") {
+            found.push(name);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// The real Claude Code binary, as an absolute path with every link resolved: `explicit` when
 /// given, else the native installer's `~/.local/bin/claude`, else `claude` on `path_var`.
 pub fn locate(
@@ -348,24 +376,69 @@ fn is_script(path: &Path) -> bool {
         .is_ok_and(|()| &head == b"#!")
 }
 
+/// How long `claude --version` may take before it's stopped.
+const VERSION_WAIT: Duration = Duration::from_secs(10);
+
 /// The version `bin --version` reports (`2.1.355 (Claude Code)` → `2.1.355`), with updates
-/// off and nothing from IGris's environment but `HOME` and a plain `PATH`.
+/// off and nothing from IGris's environment but `HOME` and a plain `PATH`. A program still
+/// running after [`VERSION_WAIT`] is stopped; what it printed before it exited counts even
+/// when a child it left behind holds the pipe.
 pub fn version(bin: &Path) -> Result<String, AgentError> {
+    use std::io::Read;
+    use std::process::Stdio;
     let mut c = Command::new(bin);
     c.arg("--version")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("DISABLE_UPDATES", "1");
+        .env("DISABLE_UPDATES", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     if let Some(h) = std::env::var_os("HOME") {
         c.env("HOME", h);
     }
-    let out = c
-        .output()
+    let mut child = c
+        .spawn()
         .map_err(|e| AgentError::Spawn(format!("{}: {e}", bin.display())))?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = out.read(&mut buf) {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let deadline = Instant::now() + VERSION_WAIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AgentError::Spawn(format!(
+                    "{} didn't answer `--version` within {} s, so it was stopped",
+                    bin.display(),
+                    VERSION_WAIT.as_secs()
+                )));
+            }
+        }
+    };
+    let until = Instant::now() + Duration::from_millis(300);
+    let mut bytes = Vec::new();
+    while bytes.len() < 64 * 1024 {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(chunk) => bytes.extend(chunk),
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
     text.split_whitespace()
         .next()
-        .filter(|v| out.status.success() && is_version(v))
+        .filter(|v| status.success() && is_version(v))
         .map(str::to_owned)
         .ok_or_else(|| AgentError::Protocol(format!("unexpected `--version` output: {text:?}")))
 }

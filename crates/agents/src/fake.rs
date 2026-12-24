@@ -42,6 +42,7 @@ impl Default for Fake {
                 effort: false,
                 resume: false,
                 tested_version: None,
+                dropped_from_raw: Vec::new(),
             },
         }
     }

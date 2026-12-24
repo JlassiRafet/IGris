@@ -238,6 +238,29 @@ mod launch {
     }
 
     #[test]
+    fn the_card_names_the_host_a_url_really_goes_to() {
+        let cwd = Path::new("/w");
+        let host = |url: &str| {
+            claude::request("r", "WebFetch", &json!({"url": url, "prompt": "p"}), cwd).network_hosts
+        };
+        // As a browser (WHATWG URL) reads them.
+        for (url, want) in [
+            ("https://evil.example\\@api.anthropic.com/", "evil.example"),
+            ("https://[::1]:8080/", "[::1]"),
+            ("https://user:pw@Host.Example:443/x", "host.example"),
+            ("https://a.example?x@b.example", "a.example"),
+            ("https://a.example#@b.example", "a.example"),
+            ("https://a.example\\path", "a.example"),
+            ("HTTPS://A.Example./", "a.example."),
+        ] {
+            assert_eq!(host(url), [want], "{url}");
+        }
+        // No host at all names none.
+        assert!(host("https://").is_empty());
+        assert!(host("not a url").is_empty());
+    }
+
+    #[test]
     fn the_config_folder_is_rebuilt_keeping_only_projects() {
         let t = tempfile::tempdir().unwrap();
         let (home, login) = (t.path().join("home"), t.path().join("login"));
@@ -335,10 +358,15 @@ mod launch {
         p
     }
 
-    /// A program, not a script: a copy of `/bin/true` named `name` in `dir`.
+    /// A program, not a script: a copy of `true` (`/bin` on Linux, `/usr/bin` on macOS) named
+    /// `name` in `dir`.
     fn program(dir: &Path, name: &str) -> PathBuf {
         let p = dir.join(name);
-        fs::copy("/bin/true", &p).unwrap();
+        let t = ["/bin/true", "/usr/bin/true"]
+            .into_iter()
+            .find(|t| Path::new(t).is_file())
+            .expect("a `true` program");
+        fs::copy(t, &p).unwrap();
         p
     }
 
@@ -378,6 +406,40 @@ mod launch {
         assert_eq!(claude::version(&reports).unwrap(), "2.1.355");
         let bad = script(t.path(), "bad", "echo nonsense");
         assert!(claude::version(&bad).is_err());
+    }
+
+    #[test]
+    fn the_record_lists_what_is_dropped_from_a_request() {
+        // Claude's approval call carries `tool_use_id`, a request id that names the call, not
+        // what it does; `igris mcp-approve` leaves it out of the request, and the record says so
+        // (D108). Two calls that differ only by it are the same operation.
+        assert_eq!(claude::capabilities().dropped_from_raw, ["tool_use_id"]);
+        let input = json!({"command": "cargo test"});
+        let a = claude::request("r1", "Bash", &input, Path::new("/w"));
+        let b = claude::request("r2", "Bash", &input, Path::new("/w"));
+        assert_eq!(a.raw, b.raw);
+        assert!(a.raw.get("tool_use_id").is_none());
+    }
+
+    #[test]
+    fn a_claude_that_never_answers_its_version_is_stopped() {
+        let t = tempfile::tempdir().unwrap();
+        let hung = script(t.path(), "claude", "exec /bin/sleep 600");
+        let start = std::time::Instant::now();
+        let e = claude::version(&hung).unwrap_err().to_string();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(15),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(e.contains("didn't answer"), "{e}");
+        // Output before it exits counts even when a child it left holds the pipe.
+        let quick = script(
+            t.path(),
+            "quick",
+            "echo '2.1.360 (Claude Code)'; /bin/sleep 8 &",
+        );
+        assert_eq!(claude::version(&quick).unwrap(), "2.1.360");
     }
 
     #[test]

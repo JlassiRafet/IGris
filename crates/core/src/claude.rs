@@ -55,14 +55,26 @@ pub(crate) fn task_dir(cfg: &Config, task: &str) -> PathBuf {
 pub(crate) fn config_intact(cfg: &Config, host: &Host, task: &str) -> Result<(), String> {
     let config = task_dir(cfg, task).join("home").join(claude::CONFIG);
     let login = claude::login_folder(host.claude_config_dir.as_deref(), &host.home);
-    if claude::login_link_intact(&config, &login) {
-        Ok(())
-    } else {
-        Err(format!(
+    if !claude::login_link_intact(&config, &login) {
+        return Err(format!(
             "the agent changed the login link in its config folder ({}), so nothing is \
              committed. Your own login file wasn't changed.",
             config.display()
-        ))
+        ));
+    }
+    match claude::stray_settings(&config) {
+        Ok(names) if names.is_empty() => Ok(()),
+        Ok(names) => Err(format!(
+            "the agent added settings files to its config folder ({}: {}), so nothing is \
+             committed.",
+            config.display(),
+            names.join(", ")
+        )),
+        Err(e) => Err(format!(
+            "the agent's config folder ({}) can't be read after the run ({e}), so nothing is \
+             committed.",
+            config.display()
+        )),
     }
 }
 
@@ -113,6 +125,7 @@ pub(crate) fn prepare(
     wt: &Worktree,
     model: Option<&str>,
 ) -> Result<Launch, String> {
+    os_supported(Os::current())?;
     // The pinned srt with every file as npm installed it, never another copy.
     let srt_dir = cfg.paths.srt();
     let srt = srt::installed(&srt_dir).map_err(|e| {
@@ -363,6 +376,32 @@ async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<A
     }
     let code = status.and_then(|s| s.code());
     let _ = tx.send(AgentEvent::Exited { code }).await;
+}
+
+/// Claude Code runs on Linux only in this version (D147): its protected config was tested
+/// inside srt there, not on macOS.
+fn os_supported(os: Os) -> Result<(), String> {
+    match os {
+        Os::Linux => Ok(()),
+        Os::Macos => Err(
+            "Claude Code runs only on Linux in this version of IGris: its sandbox \
+             setup hasn't been tested on macOS yet. Pick the fake agent with /model."
+                .to_owned(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod os_tests {
+    use super::*;
+
+    #[test]
+    fn claude_launches_only_on_linux_in_this_version() {
+        assert_eq!(os_supported(Os::Linux), Ok(()));
+        let why = os_supported(Os::Macos).unwrap_err();
+        assert!(why.contains("only on Linux"), "{why}");
+        assert!(why.contains("/model"), "{why}");
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -712,6 +751,44 @@ echo done"#;
             "{}",
             launch.record
         );
+    }
+
+    #[test]
+    fn another_settings_file_in_the_config_folder_fails_the_run() {
+        let Some(s) = setup("t6-claude") else { return };
+        prepare(&s.cfg, &s.host, "t6-claude", &s.wt, None).unwrap();
+        let config = task_dir(&s.cfg, "t6-claude")
+            .join("home")
+            .join(claude::CONFIG);
+        assert_eq!(config_intact(&s.cfg, &s.host, "t6-claude"), Ok(()));
+        for name in ["settings.foo.json", "Settings.json", "SETTINGS.LOCAL.JSON"] {
+            fs::write(config.join(name), "{\"hooks\":{}}").unwrap();
+            let why = config_intact(&s.cfg, &s.host, "t6-claude").unwrap_err();
+            assert!(why.contains(name), "{name}: {why}");
+            fs::remove_file(config.join(name)).unwrap();
+        }
+        assert_eq!(config_intact(&s.cfg, &s.host, "t6-claude"), Ok(()));
+    }
+
+    #[test]
+    fn a_task_folder_the_agent_locked_is_still_removed_and_prepared_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(s) = setup("t7-claude") else { return };
+        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None).unwrap();
+        let home = task_dir(&s.cfg, "t7-claude").join("home");
+        // What an agent can do to its own home: lock a folder in it, its config, the home.
+        fs::create_dir_all(home.join("junk/x")).unwrap();
+        for d in [home.join("junk"), home.join(claude::CONFIG), home.clone()] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o0)).unwrap();
+        }
+        // The next launch starts from a fresh home.
+        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None).unwrap();
+        assert!(home.join(claude::CONFIG).join("settings.json").is_file());
+        assert!(!home.join("junk").exists());
+        // And a drop or land removes it all.
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o0)).unwrap();
+        remove_task_dir(&s.cfg, "t7-claude").unwrap();
+        assert!(!task_dir(&s.cfg, "t7-claude").exists());
     }
 
     #[test]
