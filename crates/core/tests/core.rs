@@ -409,6 +409,17 @@ async fn tasks_left_running_are_interrupted_on_start_and_errors_explain_themselv
         };
         s.insert_task(&new).unwrap();
         s.set_state("old-0001", TaskState::Running, "t").unwrap();
+        s.append_event(&new.id, "t", &TaskEvent::State(TaskState::Running))
+            .unwrap();
+        s.open_card(
+            &Card {
+                id: "old-0001:pending".into(),
+                task: new.id,
+                kind: CardKind::Risk,
+            },
+            "t",
+        )
+        .unwrap();
     }
     start_core(&e.cfg).await;
     let mut c = Client::connect(&e.cfg).await;
@@ -426,6 +437,24 @@ async fn tasks_left_running_are_interrupted_on_start_and_errors_explain_themselv
             assert!(problem.what.contains("/nonexistent/repo"));
         }
         m => panic!("{m:?}"),
+    }
+
+    let subscribe = c
+        .send(ClientMsg::Subscribe {
+            task: Some("old-0001".into()),
+            since_seq: 1,
+        })
+        .await;
+    loop {
+        match c.recv().await {
+            Some(CoreMsg::Ok { id }) if id == subscribe => continue,
+            Some(CoreMsg::Event {
+                seq: 2,
+                event: TaskEvent::State(TaskState::Interrupted),
+                ..
+            }) => break,
+            msg => panic!("expected the interruption without a stale card, got {msg:?}"),
+        }
     }
 }
 
