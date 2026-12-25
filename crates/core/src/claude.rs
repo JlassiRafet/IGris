@@ -28,6 +28,7 @@ use crate::mailbox::{Incoming, Mailbox};
 
 /// How long Claude gets to end once stopped before its process group is killed.
 const GRACE: Duration = Duration::from_secs(2);
+const EXIT_WAIT: Duration = Duration::from_secs(10);
 /// How often the mailbox is scanned when file notifications are missed.
 const POLL: Duration = Duration::from_millis(200);
 /// The most of Claude's stderr kept to explain a failure.
@@ -518,26 +519,38 @@ async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<A
         String::from_utf8_lossy(&buf).into_owned()
     });
     let mut lines = stdout.map(|o| BufReader::new(o).lines());
-    let mut ended = false;
+    // Print mode reports a result before exiting. Hold it until the process group has
+    // finished, so the engine cannot mistake a JSON result for a successful run.
+    let mut result = None;
+    let exit_timer = tokio::time::sleep(EXIT_WAIT);
+    tokio::pin!(exit_timer);
     let mut stopped = false;
-    loop {
+    let failure = 'stream: loop {
         tokio::select! {
+            () = &mut exit_timer, if result.is_some() => {
+                break Some("Claude Code did not exit after its result".to_owned());
+            }
             line = async { match lines.as_mut() { Some(l) => l.next_line().await, None => Ok(None) } } => {
-                let Ok(Some(line)) = line else { break };
+                let line = match line {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break None,
+                    Err(e) => break Some(format!("Could not read Claude Code's output: {e}")),
+                };
                 match claude::parse_line(&line) {
                     Ok(evs) => {
                         for ev in evs {
-                            ended |= matches!(ev, AgentEvent::TurnEnded { .. });
-                            if tx.send(ev).await.is_err() {
+                            if let AgentEvent::TurnEnded { outcome } = ev {
+                                if result.replace(outcome).is_some() {
+                                    break 'stream Some("Claude Code sent more than one result".to_owned());
+                                }
+                                exit_timer.as_mut().reset(tokio::time::Instant::now() + EXIT_WAIT);
+                            } else if tx.send(ev).await.is_err() {
                                 stopped = true;
+                                break 'stream None;
                             }
                         }
                     }
-                    Err(e) => {
-                        let _ = tx.send(failed(e.to_string())).await;
-                        ended = true;
-                        break;
-                    }
+                    Err(e) => break Some(e.to_string()),
                 }
             }
             Some(inc) = watch.incoming.recv() => {
@@ -560,25 +573,49 @@ async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<A
                 Some(AgentCommand::Prompt(_)) => {}
                 Some(AgentCommand::Stop) | None => {
                     stopped = true;
-                    break;
+                    break None;
                 }
             },
         }
-        if stopped {
-            break;
-        }
-    }
-    let status = if stopped {
-        g.stop().await.ok()
+    };
+    let status = if stopped || failure.is_some() {
+        g.stop().await.map(Ok)
     } else {
-        g.wait(GRACE * 5).await.ok().and_then(Result::ok)
+        let remaining = if result.is_some() {
+            exit_timer
+                .deadline()
+                .saturating_duration_since(tokio::time::Instant::now())
+        } else {
+            EXIT_WAIT
+        };
+        g.wait(remaining).await
     };
     drop(watch);
+    let status = match status {
+        Ok(status) => status.ok(),
+        Err(e) => {
+            tail.abort();
+            let _ = tx
+                .send(failed(format!(
+                    "Could not confirm the sandbox stopped: {e}"
+                )))
+                .await;
+            return;
+        }
+    };
     let stderr = tail.await.unwrap_or_default();
-    if !ended {
-        let outcome = if stopped {
-            TurnOutcome::Interrupted
-        } else {
+    let outcome = match (failure, stopped, status, result) {
+        (Some(message), ..) => TurnOutcome::Failed { message },
+        (_, true, ..) => TurnOutcome::Interrupted,
+        (_, _, None, _) => TurnOutcome::Failed {
+            message: "Claude Code did not exit in time".into(),
+        },
+        (_, _, _, Some(outcome @ TurnOutcome::Failed { .. })) => outcome,
+        (_, _, Some(s), _) if !s.success() => TurnOutcome::Failed {
+            message: format!("Claude Code ended with {s}"),
+        },
+        (_, _, _, Some(outcome)) => outcome,
+        _ => {
             let last = stderr
                 .lines()
                 .rev()
@@ -587,9 +624,9 @@ async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<A
             TurnOutcome::Failed {
                 message: format!("Claude Code ended without finishing its turn: {last}"),
             }
-        };
-        let _ = tx.send(AgentEvent::TurnEnded { outcome }).await;
-    }
+        }
+    };
+    let _ = tx.send(AgentEvent::TurnEnded { outcome }).await;
     let code = status.and_then(|s| s.code());
     let _ = tx.send(AgentEvent::Exited { code }).await;
 }

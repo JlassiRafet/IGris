@@ -14,12 +14,16 @@ fn fixture(name: &str) -> PathBuf {
 
 /// Starts the fake on `recording` in `<tmp>/wt` and sends the first prompt.
 async fn start(recording: &str) -> (tempfile::TempDir, AgentHandle, Receiver<AgentEvent>) {
+    start_file(&fixture(recording)).await
+}
+
+async fn start_file(recording: &Path) -> (tempfile::TempDir, AgentHandle, Receiver<AgentEvent>) {
     let t = tempfile::tempdir().unwrap();
     let wt = t.path().join("wt");
     std::fs::create_dir(&wt).unwrap();
     let spec = AgentSpec {
         kind: AgentKind::Fake,
-        program: fixture(recording),
+        program: recording.into(),
         args: vec![],
         cwd: wt,
         mode: Mode::Build,
@@ -37,6 +41,31 @@ async fn start(recording: &str) -> (tempfile::TempDir, AgentHandle, Receiver<Age
         .await
         .unwrap();
     (t, h, rx)
+}
+
+#[tokio::test]
+async fn a_recorded_exit_ends_the_replay_before_any_more_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let recording = dir.path().join("exit.jsonl");
+    std::fs::write(
+        &recording,
+        r#"{"event":{"type":"exited","code":17}}
+{"write":{"path":"too-late","content":"late"}}
+"#,
+    )
+    .unwrap();
+    let (t, _agent, mut events) = start_file(&recording).await;
+    assert_eq!(
+        next(&mut events).await,
+        AgentEvent::Exited { code: Some(17) }
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(!t.path().join("wt/too-late").exists());
 }
 
 async fn next(rx: &mut Receiver<AgentEvent>) -> AgentEvent {

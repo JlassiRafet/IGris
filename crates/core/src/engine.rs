@@ -300,7 +300,11 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let mut outcome = None;
-    while let Some(ev) = erx.recv().await {
+    let exit_code = loop {
+        let ev = erx.recv().await.ok_or_else(|| match &outcome {
+            Some(TurnOutcome::Failed { message }) => message.clone(),
+            _ => "the agent event stream closed before shutdown was confirmed".into(),
+        })?;
         let seq = sh.emit(id, TaskEvent::Agent(ev.clone()))?;
         match ev {
             AgentEvent::Started {
@@ -376,10 +380,10 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                 // IGris stops the builder before it commits.
                 let _ = agent.commands.send(AgentCommand::Stop).await;
             }
-            AgentEvent::Exited { .. } => break,
+            AgentEvent::Exited { code } => break code,
             _ => {}
         }
-    }
+    };
     // After every run, failed ones too: nothing the agent left may lead a person's git into
     // its repos. If that can't be done, nothing is committed.
     let path = wt.clone();
@@ -408,6 +412,10 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
         Some(TurnOutcome::Completed | TurnOutcome::Interrupted) if cancelled => {
             sh.set_state(id, TaskState::Stopped)
         }
+        Some(TurnOutcome::Completed) if exit_code != Some(0) => Err(match exit_code {
+            Some(code) => format!("the agent reported completion but exited with code {code}"),
+            None => "the agent reported completion but exited without a success status".into(),
+        }),
         Some(TurnOutcome::Completed) => {
             let path = wt.path.clone();
             let msg = commit_message(&rec.text);
