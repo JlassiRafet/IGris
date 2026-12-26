@@ -803,6 +803,75 @@ async fn startup_closes_a_permission_card_left_on_a_stopped_task() {
     );
 }
 
+/// Once an answer is recorded the agent gets it, even when a later write fails: the card is
+/// closed, so nobody could answer it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_answer_reaches_the_agent_when_a_later_write_fails() {
+    for (reply, trigger) in [
+        (
+            Answer::AllowOnce,
+            "BEFORE INSERT ON events WHEN NEW.kind = 'state'
+             AND json_extract(NEW.body, '$.data') = 'running'",
+        ),
+        (Answer::AllowForTask, "BEFORE INSERT ON allowed"),
+    ] {
+        let e = env(&a("p1"));
+        start_core(&e.cfg).await;
+        let mut c = Client::connect(&e.cfg).await;
+        let mut sub = Client::connect(&e.cfg).await;
+        sub.call(ClientMsg::Subscribe {
+            task: None,
+            since_seq: 0,
+        })
+        .await;
+        c.call(start(&e.repo, "one permission")).await;
+        let card = loop {
+            if let Some(CoreMsg::Card(card)) = sub.recv().await {
+                break card;
+            }
+        };
+        until_state(&mut c, TaskState::NeedsYou).await;
+        rusqlite::Connection::open(e.cfg.paths.db())
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse {trigger}
+                 BEGIN SELECT RAISE(ABORT, 'test write failure'); END;"
+            ))
+            .unwrap();
+        c.try_call(answer(&card.id, reply)).await.unwrap_err();
+        timeout(
+            Duration::from_secs(5),
+            until_state(&mut c, TaskState::Ready),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{reply:?} never reached the agent"));
+    }
+}
+
+/// Closing the cards is bookkeeping; the worktree cleanup protects the user's own git. A
+/// failure of the first must not skip the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_worktree_is_cleaned_even_when_the_cards_cant_be_closed() {
+    let nested = r#"{"write": {"path": "sub/.git/HEAD", "content": "ref: refs/heads/main\n"}}"#;
+    let e = env(&format!("{nested}\n{}", a("p1")));
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "leaves a repo")).await).id;
+    until_state(&mut c, TaskState::NeedsYou).await;
+    let git_dir = e.repo.join(".igris/worktrees").join(&id).join("sub/.git");
+    assert!(git_dir.exists());
+    rusqlite::Connection::open(e.cfg.paths.db())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON cards
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+        )
+        .unwrap();
+    c.call(ClientMsg::Stop { task: id }).await;
+    until_state(&mut c, TaskState::Failed).await;
+    assert!(!git_dir.exists(), "the agent's repo was left behind");
+}
+
 impl Client {
     /// Like `call`, but returns the error's code instead of panicking.
     async fn try_call(&mut self, msg: ClientMsg) -> Result<Vec<CoreMsg>, String> {
