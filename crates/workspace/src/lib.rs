@@ -886,6 +886,70 @@ pub fn tip(repo: &Path, branch: &str) -> Result<String> {
     )
 }
 
+/// Whether a fixed path is a regular file in the commit itself.
+pub fn committed_file(repo: &Path, commit: &str, path: &str) -> Result<bool> {
+    let entry = git(
+        repo,
+        &["--literal-pathspecs", "ls-tree", commit, "--", path],
+    )?;
+    Ok(entry.starts_with("100644 ") || entry.starts_with("100755 "))
+}
+
+/// Materializes one commit in an empty directory under IGris's check root. Its git config,
+/// objects and checkout are independent of the user's repo and the agent's worktree.
+pub fn checkout_for_check(repo: &Path, commit: &str, dir: &Path, git_dir: &Path) -> Result<()> {
+    let format = match commit.len() {
+        40 => "sha1",
+        64 => "sha256",
+        _ => "",
+    };
+    if format.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) || !repo.is_absolute() {
+        return Err(io::Error::other("a check needs an absolute repo and a full commit id").into());
+    }
+    if fs::read_dir(dir)?.next().is_some() {
+        return Err(io::Error::other("the check checkout folder isn't empty").into());
+    }
+    let run = |args: &[&str]| -> Result<()> {
+        let out = base_command(dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .args(args)
+            .output()?;
+        if !out.status.success() {
+            return Err(git_error(args, &out));
+        }
+        Ok(())
+    };
+    let source = repo
+        .to_str()
+        .ok_or_else(|| io::Error::other("the repo path isn't UTF-8"))?;
+    run(&[
+        "init",
+        "-q",
+        "--template=",
+        "--separate-git-dir",
+        git_dir
+            .to_str()
+            .ok_or_else(|| io::Error::other("the check's git path isn't UTF-8"))?,
+        &format!("--object-format={format}"),
+    ])?;
+    run(&[
+        "fetch",
+        "-q",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--",
+        source,
+        commit,
+    ])?;
+    run(&["checkout", "-q", "--detach", commit])
+}
+
 /// Whether commit `a` is an ancestor of (or equal to) commit `b`.
 pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> Result<bool> {
     Ok(git_code(repo, &["merge-base", "--is-ancestor", a, b])?.0 == Some(0))

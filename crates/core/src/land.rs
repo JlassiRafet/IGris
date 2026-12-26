@@ -107,7 +107,8 @@ fn cut(mut diff: String, whole: &str) -> String {
 
 /// The land card's binding, from the repo as it is now. Blocking (git).
 fn binding(t: &TaskRecord) -> Result<CardKind, Refusal> {
-    let (Some(base), Some(task_branch), Some(_)) = (&t.base_commit, &t.branch, &t.final_commit)
+    let (Some(base), Some(task_branch), Some(final_commit)) =
+        (&t.base_commit, &t.branch, &t.final_commit)
     else {
         return Err(refusal(
             "nothing_to_land",
@@ -118,6 +119,14 @@ fn binding(t: &TaskRecord) -> Result<CardKind, Refusal> {
     };
     let repo = t.repo.as_path();
     let task_commit = ws::tip(repo, task_branch).map_err(git_refusal)?;
+    if t.overall.is_some() && &task_commit != final_commit {
+        return Err(refusal(
+            "checks_stale",
+            "The task branch moved after verification.",
+            "The check results apply to the task's recorded final commit.",
+            "Restore the task branch to that commit or start a new task.",
+        ));
+    }
     let Some((target_branch, target_commit)) = ws::current_branch(repo).map_err(git_refusal)?
     else {
         return Err(refusal(
@@ -167,7 +176,7 @@ fn binding(t: &TaskRecord) -> Result<CardKind, Refusal> {
         task_commit,
         target_branch,
         target_commit,
-        overall: Overall::Unverified,
+        overall: t.overall.unwrap_or(Overall::Unverified),
         flags: flags(&changes),
         view,
     })
@@ -417,6 +426,14 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
             "The task's branch, the target branch or its commit changed since the card was shown.",
         ));
     }
+    if t.overall == Some(Overall::Failed) && !anyway {
+        return Err(refusal(
+            "checks_failed",
+            "A required Cargo check failed.",
+            "See the task's check results and logs before integrating the commit.",
+            "Fix the failure or explicitly choose Land anyway.",
+        ));
+    }
     if !flags.is_empty() {
         let (t2, tc) = (t.clone(), task_commit.clone());
         let auto = tokio::task::spawn_blocking(move || automation_card(&t2, &tc))
@@ -455,8 +472,9 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
     let _ = sh.tx.send(CoreMsg::CardClosed {
         card: card.id.clone(),
     });
-    // Before M5 there are no checks, so `anyway` overrides nothing (D115).
-    let anyway = if anyway {
+    let anyway = if anyway && t.overall == Some(Overall::Failed) {
+        " The user chose to land despite a failed required check."
+    } else if anyway {
         " Land anyway was asked; nothing blocked the land."
     } else {
         ""
