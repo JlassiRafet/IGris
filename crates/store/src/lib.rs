@@ -275,6 +275,20 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// Records a denial by IGris for a task's permission cards once its agent is gone.
+    /// Returns their ids.
+    pub fn close_permission_cards(&self, task: &str, at: &str) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "UPDATE cards SET answer = ?1, answered_by = 'igris',
+                    answered_from = 'agent ended', answered_at = ?2
+             WHERE task_id = ?3 AND kind = 'permission' AND answer IS NULL
+             RETURNING id",
+        )?;
+        Ok(st
+            .query_map(params![text(&Answer::Deny)?, at, task], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Unanswered cards of one task, oldest first.
     pub fn open_cards(&self, task: &str) -> Result<Vec<Card>> {
         let mut st = self.conn.prepare(
@@ -369,6 +383,12 @@ impl Store {
                     answered_at = tasks.ended_at FROM tasks
              WHERE cards.task_id = tasks.id AND tasks.state = ?2 AND cards.answer IS NULL",
             params![text(&Answer::Deny)?, interrupted],
+        )?;
+        // No agent survives a restart, so a permission card left on an ended task is closed too.
+        tx.execute(
+            "UPDATE cards SET answer = ?1, answered_by = 'igris', answered_from = 'agent ended',
+                    answered_at = ?2 WHERE kind = 'permission' AND answer IS NULL",
+            params![text(&Answer::Deny)?, at],
         )?;
         let event = TaskEvent::State(TaskState::Interrupted);
         let missing = tx

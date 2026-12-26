@@ -124,6 +124,21 @@ impl Shared {
         Ok(())
     }
 
+    fn close_permission_cards(&self, task: &str) -> Result<(), String> {
+        let mut live = self.live();
+        let store = self.store();
+        let closed = store
+            .close_permission_cards(task, &now())
+            .map_err(|e| e.to_string())?;
+        if let Some(l) = live.get_mut(task) {
+            l.cards.clear();
+        }
+        for card in closed {
+            let _ = self.tx.send(CoreMsg::CardClosed { card });
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_state(&self, task: &str, state: TaskState) -> Result<(), String> {
         let live = self.live();
         self.set_state_with_live(task, state, live.get(task))
@@ -210,6 +225,10 @@ pub fn schedule(sh: &Arc<Shared>) {
 
 async fn drive(sh: Arc<Shared>, rec: TaskRecord) {
     if let Err(why) = run_task(&sh, &rec).await {
+        let why = match sh.close_permission_cards(&rec.id) {
+            Err(error) => format!("{why}; could not close pending permissions: {error}"),
+            Ok(()) => why,
+        };
         let _ = sh.emit(&rec.id, TaskEvent::Note(format!("Failed: {why}")));
         let _ = sh.set_state(&rec.id, TaskState::Failed);
     }
@@ -396,6 +415,7 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
             _ => {}
         }
     };
+    sh.close_permission_cards(id)?;
     // After every run, failed ones too: nothing the agent left may lead a person's git into
     // its repos. If that can't be done, nothing is committed.
     let path = wt.clone();

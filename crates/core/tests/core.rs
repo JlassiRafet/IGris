@@ -713,6 +713,96 @@ async fn an_unanswered_card_stays_open() {
     c.call(ClientMsg::Stop { task: id }).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_task_closes_its_permission_card_before_reported_stop() {
+    let e = env(&a("p1"));
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let id = task_of(&c.call(start(&e.repo, "waits for permission")).await).id;
+    let card = loop {
+        if let Some(CoreMsg::Card(card)) = sub.recv().await {
+            break card;
+        }
+    };
+    c.call(ClientMsg::Stop { task: id.clone() }).await;
+    let mut closed = false;
+    loop {
+        match sub.recv().await.expect("closed") {
+            CoreMsg::CardClosed { card: closed_id } => {
+                assert_eq!(closed_id, card.id);
+                closed = true;
+            }
+            CoreMsg::Event {
+                event: TaskEvent::State(TaskState::Stopped),
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        closed,
+        "the permission card was still visible when the task stopped"
+    );
+
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    assert!(store.open_cards(&id).unwrap().is_empty());
+    assert_eq!(
+        store.answered_cards(&id).unwrap(),
+        vec![(card, Answer::Deny, "igris".into())]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_closes_a_permission_card_left_on_a_stopped_task() {
+    let e = env(NOTHING);
+    e.cfg.paths.ensure().unwrap();
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    let id = "previous-task";
+    let at = "2026-01-01T00:00:00Z";
+    store
+        .insert_task(&igris_store::NewTask {
+            id: id.into(),
+            repo: e.repo.clone(),
+            text: "old task".into(),
+            mode_guessed: None,
+            mode_sent: Mode::Build,
+            agent: AgentKind::Fake,
+            model: None,
+            tier: None,
+            created_at: at.into(),
+        })
+        .unwrap();
+    let card = Card {
+        id: format!("{id}:1"),
+        task: id.into(),
+        kind: CardKind::Permission(PermissionRequest {
+            id: "p1".into(),
+            kind: ToolKind::Execute,
+            command: Some("cargo test".into()),
+            paths: vec![],
+            cwd: e.repo.clone(),
+            network_hosts: vec![],
+            raw: serde_json::Value::Null,
+        }),
+    };
+    store.open_card(&card, at).unwrap();
+    store.set_state(id, TaskState::Stopped, at).unwrap();
+
+    start_core(&e.cfg).await;
+
+    assert!(store.open_cards(id).unwrap().is_empty());
+    assert_eq!(
+        store.answered_cards(id).unwrap(),
+        vec![(card, Answer::Deny, "igris".into())]
+    );
+}
+
 impl Client {
     /// Like `call`, but returns the error's code instead of panicking.
     async fn try_call(&mut self, msg: ClientMsg) -> Result<Vec<CoreMsg>, String> {
