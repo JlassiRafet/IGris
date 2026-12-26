@@ -872,6 +872,90 @@ async fn the_worktree_is_cleaned_even_when_the_cards_cant_be_closed() {
     assert!(!git_dir.exists(), "the agent's repo was left behind");
 }
 
+/// What the fake agent does the next time it runs.
+fn next_run(e: &Env, recording: &str) {
+    std::fs::write(e.cfg.fake_recording.as_ref().unwrap(), recording).unwrap();
+}
+
+fn reply(task: &str, text: &str) -> ClientMsg {
+    ClientMsg::Message {
+        task: task.into(),
+        text: text.into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_continues_a_ready_task_and_lands_the_whole_change() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (mut sub, mut c, id, first) = ready_task(&e, "first part").await;
+    next_run(
+        &e,
+        r#"{"write": {"path": "more.txt", "content": "more\n"}}"#,
+    );
+    c.call(reply(&id, "now the second part")).await;
+    let second = next_card(&mut sub, &id).await;
+    until_state(&mut c, TaskState::Ready).await;
+
+    assert_ne!(first.task_commit, second.task_commit);
+    let cards = cards_in_db(&e.cfg, &id, "land");
+    assert_eq!(cards.len(), 2);
+    assert_eq!(
+        cards[0].2.as_deref(),
+        Some("igris"),
+        "the old card is closed"
+    );
+    assert_eq!(cards[1].1, None, "the new card is open");
+    assert_eq!(
+        c.try_call(land(&id, &first.commit)).await.unwrap_err(),
+        "stale"
+    );
+    c.call(land(&id, &second.commit)).await;
+    for f in ["out.txt", "more.txt"] {
+        assert!(e.repo.join(f).exists(), "{f} didn't land");
+    }
+    let log = git(&e.repo, &["log", "--format=%s", &second.task_commit]);
+    assert_eq!(
+        log.lines().take(2).collect::<Vec<_>>(),
+        ["igris: now the second part", "igris: first part"]
+    );
+}
+
+/// A reply can fail or be stopped; the commit that was ready before it must stay landable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_fails_or_is_stopped_leaves_the_task_ready() {
+    for (recording, stop) in [("not a recording", false), (&*a("p1"), true)] {
+        let e = env(SLOW);
+        start_core(&e.cfg).await;
+        let (mut sub, mut c, id, card) = ready_task(&e, "good work").await;
+        next_run(&e, recording);
+        c.call(reply(&id, "and more")).await;
+        if stop {
+            until_state(&mut c, TaskState::NeedsYou).await;
+            assert_eq!(
+                c.try_call(land(&id, &card.commit)).await.unwrap_err(),
+                "not_ready",
+                "nothing lands while the agent works"
+            );
+            c.call(ClientMsg::Stop { task: id.clone() }).await;
+        }
+        loop {
+            if let CoreMsg::Event {
+                event: TaskEvent::State(s),
+                ..
+            } = sub.recv().await.expect("closed")
+            {
+                assert!(!igris_store::is_end_state(s), "{s:?} ended the task");
+                if s == TaskState::Ready {
+                    break;
+                }
+            }
+        }
+        c.call(land(&id, &card.commit)).await;
+        assert!(e.repo.join("out.txt").exists());
+    }
+}
+
 impl Client {
     /// Like `call`, but returns the error's code instead of panicking.
     async fn try_call(&mut self, msg: ClientMsg) -> Result<Vec<CoreMsg>, String> {
@@ -1636,6 +1720,7 @@ async fn refusals_never_send_the_user_to_open_igris() {
     let mut c = Client::connect(&e.cfg).await;
     let id = task_of(&c.call(start(&e.repo, "ends")).await).id;
     until_state(&mut c, TaskState::Ready).await;
+    c.call(ClientMsg::Drop { task: id.clone() }).await;
     for msg in [
         ClientMsg::Message {
             task: id.clone(),

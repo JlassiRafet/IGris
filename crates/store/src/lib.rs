@@ -351,11 +351,34 @@ impl Store {
     }
 
     /// At core start: every task not in an end state becomes `Interrupted`, except Ready,
-    /// which runs nothing and keeps its land card. Returns their ids.
+    /// which runs nothing and keeps its land card, and a task with a commit, which goes back to
+    /// Ready. Returns the interrupted ids.
     pub fn recover(&self, at: &str) -> Result<Vec<TaskId>> {
         let tx = self.conn.unchecked_transaction()?;
         let interrupted = text(&TaskState::Interrupted)?;
         let ends = END_STATES.iter().map(text).collect::<Result<Vec<_>>>()?;
+        // A task that was working on a reply still has the commit it was Ready with.
+        let ready = tx
+            .prepare(
+                "UPDATE tasks SET state = ?1, updated_at = ?2 WHERE final_commit IS NOT NULL
+                 AND state NOT IN (?1, ?3, ?4, ?5, ?6, ?7) RETURNING id",
+            )?
+            .query_map(
+                params![
+                    text(&TaskState::Ready)?,
+                    at,
+                    ends[0],
+                    ends[1],
+                    ends[2],
+                    ends[3],
+                    ends[4]
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<TaskId>>>()?;
+        for task in ready {
+            self.append_event(&task, at, &TaskEvent::State(TaskState::Ready))?;
+        }
         let ids = tx
             .prepare(
                 "UPDATE tasks SET state = ?1, updated_at = ?2, ended_at = ?2

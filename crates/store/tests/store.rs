@@ -164,6 +164,32 @@ fn recover_interrupts_only_unfinished_tasks() {
 }
 
 #[test]
+fn recovery_returns_a_task_with_a_commit_to_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&db(&dir)).unwrap();
+    // The core stopped while the agent worked on a reply to a Ready task.
+    s.insert_task(&new_task("replied", AgentKind::Claude))
+        .unwrap();
+    s.set_final_commit("replied", "abc", T0).unwrap();
+    s.set_state("replied", TaskState::Running, T0).unwrap();
+    let card = Card {
+        id: "replied:1".into(),
+        task: "replied".into(),
+        kind: CardKind::Risk,
+    };
+    s.open_card(&card, T0).unwrap();
+
+    assert!(s.recover(T1).unwrap().is_empty());
+    let t = s.task("replied").unwrap();
+    assert_eq!((t.state, t.ended_at), (TaskState::Ready, None));
+    assert_eq!(s.open_cards("replied").unwrap(), [card]);
+    assert_eq!(
+        s.events_since("replied", 0).unwrap().last().unwrap().event,
+        TaskEvent::State(TaskState::Ready)
+    );
+}
+
+#[test]
 fn recovery_closes_pending_cards_and_records_the_interruption_once() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(&db(&dir)).unwrap();

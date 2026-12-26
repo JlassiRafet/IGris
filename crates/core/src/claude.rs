@@ -133,6 +133,7 @@ pub(crate) fn prepare(
     task: &str,
     wt: &Worktree,
     model: Option<&str>,
+    resume: Option<&str>,
 ) -> Result<Launch, String> {
     os_supported(Os::current())?;
     cfg.paths.srt_sockets_fit(task.len()).map_err(|len| {
@@ -172,10 +173,23 @@ pub(crate) fn prepare(
     fn io(what: &'static str) -> impl Fn(io::Error) -> String {
         move |e| format!("{what}: {e}")
     }
-    // A fresh folder each launch: nothing the agent left in an earlier home survives.
+    // A fresh folder each launch: nothing the agent left in an earlier home survives, except
+    // the conversation a reply continues (`rebuild_config` keeps only that of `.claude`).
     let data = Root::open(&cfg.paths.data).map_err(io("the data folder"))?;
     let rel = Path::new("tasks").join(task);
-    match data.remove_dir_all(&rel) {
+    let clear = |dir: &Path, keep: &str| -> io::Result<()> {
+        for name in data.entries(dir)? {
+            if name != keep {
+                data.remove_dir_all(&dir.join(name))?;
+            }
+        }
+        Ok(())
+    };
+    let cleared = match resume {
+        Some(_) => clear(&rel, "home").and_then(|()| clear(&rel.join("home"), claude::CONFIG)),
+        None => data.remove_dir_all(&rel),
+    };
+    match cleared {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io("the old task folder")(e)),
         _ => {}
     }
@@ -216,7 +230,8 @@ pub(crate) fn prepare(
         "args": ["mcp-approve", "--mailbox", mailbox.dir()],
     }}})
     .to_string();
-    let args = claude::args(model, igris_contracts::DEFAULT_MAX_TURNS, &mcp)
+    let args = claude::args(model, igris_contracts::DEFAULT_MAX_TURNS, &mcp, resume)
+        .map_err(|e| e.to_string())?
         .into_iter()
         .map(OsString::from)
         .collect();
@@ -1042,7 +1057,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
     /// Runs one turn, answering the request with `answer`; returns the agent's text and how
     /// the turn ended.
     async fn turn(s: &Setup, task: &str, answer: Answer) -> (String, Vec<AgentEvent>) {
-        let mut launch = prepare(&s.cfg, &s.host, task, &s.wt, None).unwrap();
+        let mut launch = prepare(&s.cfg, &s.host, task, &s.wt, None, None).unwrap();
         launch
             .env
             .push(("OUTSIDE_TARGET".into(), s.root.join("repo/README").into()));
@@ -1143,7 +1158,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
         let Some(s) = setup("t3-claude") else { return };
         let login = PathBuf::from(s.host.claude_config_dir.clone().unwrap());
         fs::write(login.join("CLAUDE.md"), "# memory\n").unwrap();
-        let launch = prepare(&s.cfg, &s.host, "t3-claude", &s.wt, None).unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t3-claude", &s.wt, None, None).unwrap();
         let cfg = launch.policy.home.join(claude::CONFIG);
         let before = |n: &str| {
             fs::symlink_metadata(cfg.join(n))
@@ -1227,7 +1242,7 @@ echo done"#;
         let Some(mut s) = setup("t4-claude") else {
             return;
         };
-        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None).unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None, None).unwrap();
         assert!(
             launch
                 .record
@@ -1241,7 +1256,7 @@ echo done"#;
         fs::write(&newer, "#!/bin/bash\necho '2.1.400 (Claude Code)'\n").unwrap();
         fs::set_permissions(&newer, fs::Permissions::from_mode(0o755)).unwrap();
         s.host.claude = Some(newer);
-        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None).unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None, None).unwrap();
         assert!(
             launch
                 .record
@@ -1261,7 +1276,7 @@ echo done"#;
     #[test]
     fn another_settings_file_in_the_config_folder_fails_the_run() {
         let Some(s) = setup("t6-claude") else { return };
-        prepare(&s.cfg, &s.host, "t6-claude", &s.wt, None).unwrap();
+        prepare(&s.cfg, &s.host, "t6-claude", &s.wt, None, None).unwrap();
         let config = task_dir(&s.cfg, "t6-claude")
             .join("home")
             .join(claude::CONFIG);
@@ -1279,7 +1294,7 @@ echo done"#;
     fn a_task_folder_the_agent_locked_is_still_removed_and_prepared_again() {
         use std::os::unix::fs::PermissionsExt;
         let Some(s) = setup("t7-claude") else { return };
-        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None).unwrap();
+        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None, None).unwrap();
         let home = task_dir(&s.cfg, "t7-claude").join("home");
         // What an agent can do to its own home: lock a folder in it, its config, the home.
         fs::create_dir_all(home.join("junk/x")).unwrap();
@@ -1287,7 +1302,7 @@ echo done"#;
             fs::set_permissions(&d, fs::Permissions::from_mode(0o0)).unwrap();
         }
         // The next launch starts from a fresh home.
-        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None).unwrap();
+        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None, None).unwrap();
         assert!(home.join(claude::CONFIG).join("settings.json").is_file());
         assert!(!home.join("junk").exists());
         // And a drop or land removes it all.
@@ -1318,7 +1333,7 @@ echo done"#;
             .unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
             s.host.claude = Some(bin);
-            let _ = prepare(&s.cfg, &s.host, "t16-claude", &s.wt, None);
+            let _ = prepare(&s.cfg, &s.host, "t16-claude", &s.wt, None, None);
             let pid = fs::read_to_string(&pid).unwrap();
             let pid = pid.trim();
             let t = std::time::Instant::now();
@@ -1347,7 +1362,7 @@ echo done"#;
             fs::write(&older, format!("#!/bin/bash\necho '{v} (Claude Code)'\n")).unwrap();
             fs::set_permissions(&older, fs::Permissions::from_mode(0o755)).unwrap();
             s.host.claude = Some(older);
-            let Err(e) = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None) else {
+            let Err(e) = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None, None) else {
                 panic!("launched Claude Code {v}");
             };
             assert!(e.contains(why), "{v}: {e}");
@@ -1399,7 +1414,7 @@ echo done"#;
     /// A prepared launch whose `igris` is this test binary, so the policy lets it run inside.
     fn launch_for_check(s: &mut Setup, task: &str) -> Launch {
         s.host.igris = probe().0;
-        prepare(&s.cfg, &s.host, task, &s.wt, None).unwrap()
+        prepare(&s.cfg, &s.host, task, &s.wt, None, None).unwrap()
     }
 
     /// The check's canaries, as files that may be left on the host.
@@ -1647,13 +1662,13 @@ echo done"#;
             .join("node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js");
         let text = fs::read_to_string(&cli).unwrap();
         fs::write(&cli, format!("{text}\n// changed\n")).unwrap();
-        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None) else {
+        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None, None) else {
             panic!("launched a changed srt");
         };
         assert!(why.contains("igris doctor"), "{why}");
 
         fs::remove_dir_all(s.cfg.paths.srt()).unwrap();
-        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None) else {
+        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None, None) else {
             panic!("launched without srt");
         };
         assert!(why.contains("igris doctor"), "{why}");

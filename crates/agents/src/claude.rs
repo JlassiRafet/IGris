@@ -171,9 +171,15 @@ pub fn capabilities() -> Capabilities {
 
 /// Claude Code's arguments: print mode with `stream-json`, the user's own settings only, hooks
 /// off, IGris's approval tool as the only MCP server (`mcp_config`, inline JSON) and the only
-/// way to ask for a permission, nothing saved for a later resume. The prompt is not among
+/// way to ask for a permission. The conversation is saved in the task's private home, and
+/// `resume` continues it; its id came from the agent, so only a plain one is taken. The prompt is not among
 /// them: it goes in on stdin, so no prompt can turn into a flag.
-pub fn args(model: Option<&str>, max_turns: u32, mcp_config: &str) -> Vec<String> {
+pub fn args(
+    model: Option<&str>,
+    max_turns: u32,
+    mcp_config: &str,
+    resume: Option<&str>,
+) -> Result<Vec<String>, AgentError> {
     let mut a: Vec<String> = [
         "-p",
         "--output-format",
@@ -190,7 +196,6 @@ pub fn args(model: Option<&str>, max_turns: u32, mcp_config: &str) -> Vec<String
         mcp_config,
         "--permission-prompt-tool",
         "mcp__igris__approve",
-        "--no-session-persistence",
     ]
     .map(String::from)
     .to_vec();
@@ -198,7 +203,15 @@ pub fn args(model: Option<&str>, max_turns: u32, mcp_config: &str) -> Vec<String
         a.extend(["--model".into(), m.into()]);
     }
     a.extend(["--max-turns".into(), max_turns.to_string()]);
-    a
+    if let Some(id) = resume {
+        if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            return Err(AgentError::Protocol(format!(
+                "{id:?} isn't a Claude Code conversation id"
+            )));
+        }
+        a.extend(["--resume".into(), id.into()]);
+    }
+    Ok(a)
 }
 
 /// A request `igris mcp-approve` carried from Claude Code: the tool and its input exactly as

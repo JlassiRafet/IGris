@@ -105,7 +105,7 @@ fn shown<'a>(m: &'a Model, here: impl Fn(&str) -> bool) -> Vec<Shown<'a>> {
     let mut v: Vec<Shown> = m
         .cards
         .iter()
-        .filter(|c| here(&c.task) && !buttons_of(m, c).is_empty())
+        .filter(|c| here(&c.task) && !buttons_of(m, c).is_empty() && !waits(m, c))
         .map(Shown::Core)
         .collect();
     v.extend(
@@ -123,6 +123,15 @@ fn automation_open<'a>(m: &'a Model, task: &str) -> Option<&'a Card> {
     m.cards
         .iter()
         .find(|c| c.task == task && matches!(c.kind, CardKind::Automation { .. }))
+}
+
+/// A land card and its automation card wait, unseen, while the agent works on a reply: the
+/// task lands only when it is Ready again.
+fn waits(m: &Model, c: &Card) -> bool {
+    matches!(c.kind, CardKind::Land { .. } | CardKind::Automation { .. })
+        && m.tasks
+            .iter()
+            .any(|t| t.s.id == c.task && t.s.state != TaskState::Ready)
 }
 
 /// Only answers that can work: a land card with automation changes not yet approved offers
