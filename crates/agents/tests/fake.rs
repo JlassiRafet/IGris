@@ -14,10 +14,13 @@ fn fixture(name: &str) -> PathBuf {
 
 /// Starts the fake on `recording` in `<tmp>/wt` and sends the first prompt.
 async fn start(recording: &str) -> (tempfile::TempDir, AgentHandle, Receiver<AgentEvent>) {
-    start_file(&fixture(recording)).await
+    start_in_mode(&fixture(recording), Mode::Build).await
 }
 
-async fn start_file(recording: &Path) -> (tempfile::TempDir, AgentHandle, Receiver<AgentEvent>) {
+async fn start_in_mode(
+    recording: &Path,
+    mode: Mode,
+) -> (tempfile::TempDir, AgentHandle, Receiver<AgentEvent>) {
     let t = tempfile::tempdir().unwrap();
     let wt = t.path().join("wt");
     std::fs::create_dir(&wt).unwrap();
@@ -26,7 +29,7 @@ async fn start_file(recording: &Path) -> (tempfile::TempDir, AgentHandle, Receiv
         program: recording.into(),
         args: vec![],
         cwd: wt,
-        mode: Mode::Build,
+        mode,
         role: Role::Builder,
         model: None,
         effort: None,
@@ -54,7 +57,7 @@ async fn a_prompt_after_a_recorded_result_survives_the_rest_of_replay() {
 "#,
     )
     .unwrap();
-    let (_dir, agent, mut events) = start_file(&path).await;
+    let (_dir, agent, mut events) = start_in_mode(&path, Mode::Build).await;
     let completed = AgentEvent::TurnEnded {
         outcome: TurnOutcome::Completed,
     };
@@ -83,7 +86,7 @@ async fn a_recorded_exit_ends_the_replay_before_any_more_writes() {
 "#,
     )
     .unwrap();
-    let (t, _agent, mut events) = start_file(&recording).await;
+    let (t, _agent, mut events) = start_in_mode(&recording, Mode::Build).await;
     assert_eq!(
         next(&mut events).await,
         AgentEvent::Exited { code: Some(17) }
@@ -154,6 +157,31 @@ async fn events_arrive_in_order_and_edits_land_in_the_worktree() {
     );
     h.commands.send(AgentCommand::Stop).await.unwrap();
     assert_eq!(next(&mut rx).await, AgentEvent::Exited { code: Some(0) });
+}
+
+#[tokio::test]
+async fn read_only_modes_skip_recorded_writes() {
+    for mode in [Mode::Plan, Mode::Ask, Mode::Review] {
+        let (t, h, mut rx) = start_in_mode(&fixture("edit.jsonl"), mode).await;
+        let events = turn(&mut rx).await;
+        assert!(
+            !t.path().join("wt/src/hello.txt").exists(),
+            "{mode:?} wrote a file"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::FileChange { .. }))
+        );
+        assert_eq!(
+            events.last(),
+            Some(&AgentEvent::TurnEnded {
+                outcome: TurnOutcome::Completed
+            })
+        );
+        h.commands.send(AgentCommand::Stop).await.unwrap();
+        assert_eq!(next(&mut rx).await, AgentEvent::Exited { code: Some(0) });
+    }
 }
 
 #[tokio::test]

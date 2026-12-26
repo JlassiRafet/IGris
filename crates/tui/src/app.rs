@@ -205,6 +205,13 @@ impl Model {
         }
     }
 
+    fn select_agent(&mut self, agent: AgentKind) {
+        self.agent = agent;
+        if !igris_core::read_only_modes(&self.agent).contains(&self.mode) {
+            self.mode = Mode::Build;
+        }
+    }
+
     /// Lines the diff view shows: the screen less the hint line and the view's border.
     pub fn overlay_rows(&self) -> usize {
         usize::from(self.size.1.saturating_sub(3)).max(1)
@@ -321,10 +328,11 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
         Msg::Tick(now) => m.now = now,
         Msg::Offers(list) => {
             // The core lists Claude Code first: it is the default wherever it can run.
-            m.agent = list
+            let agent = list
                 .iter()
                 .find(|o| o.why_not.is_none())
                 .map_or(AgentKind::Fake, |o| o.agent.clone());
+            m.select_agent(agent);
             m.offers = list;
             if m.picker.is_some() {
                 m.picker = Some(Picker { at: picker_at(m) });
@@ -488,12 +496,11 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
             }
         }
         KeyCode::BackTab => {
-            m.mode = match m.mode {
-                Mode::Build => Mode::Plan,
-                Mode::Plan => Mode::Ask,
-                Mode::Ask => Mode::Review,
-                Mode::Review => Mode::Build,
-            }
+            m.mode = std::iter::once(Mode::Build)
+                .chain(igris_core::read_only_modes(&m.agent).iter().copied())
+                .skip_while(|&mode| mode != m.mode)
+                .nth(1)
+                .unwrap_or(Mode::Build);
         }
         // Tab and Shift+Tab belong to the mode; Tab alone does nothing.
         KeyCode::Tab => {}
@@ -612,7 +619,7 @@ fn picker_key(m: &mut Model, k: KeyEvent) {
         KeyCode::Down => (at + 1..m.offers.len()).find(can),
         KeyCode::Enter => {
             if let Some(o) = m.offers.get(at).filter(|o| o.why_not.is_none()) {
-                m.agent = o.agent.clone();
+                m.select_agent(o.agent.clone());
             }
             m.picker = None;
             None
@@ -1708,6 +1715,34 @@ pub mod tests {
         key(&mut m, KeyCode::Up);
         key(&mut m, KeyCode::Enter);
         assert_eq!(start(&mut m), AgentKind::Claude);
+    }
+
+    #[test]
+    fn claude_uses_build_after_defaulting_or_switching_from_a_read_only_mode() {
+        let mut m = model();
+        m.mode = Mode::Plan;
+        update(&mut m, Msg::Offers(offers("0.0.83", "2.1.355")));
+        assert_eq!((m.agent.clone(), m.mode), (AgentKind::Claude, Mode::Build));
+
+        slash_model(&mut m);
+        key(&mut m, KeyCode::Down);
+        key(&mut m, KeyCode::Enter);
+        press(&mut m, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!((m.agent.clone(), m.mode), (AgentKind::Fake, Mode::Plan));
+
+        slash_model(&mut m);
+        key(&mut m, KeyCode::Up);
+        key(&mut m, KeyCode::Enter);
+        press(&mut m, KeyCode::BackTab, KeyModifiers::SHIFT);
+        typed(&mut m, "inspect this repo");
+        assert!(matches!(
+            key(&mut m, KeyCode::Enter),
+            Some(Cmd::Send(ClientMsg::StartTask {
+                agent: AgentKind::Claude,
+                mode: Mode::Build,
+                ..
+            }))
+        ));
     }
 
     #[test]

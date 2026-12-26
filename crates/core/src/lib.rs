@@ -18,7 +18,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use igris_contracts::{AgentError, AgentKind};
+use igris_contracts::{AgentError, AgentKind, Mode};
 use igris_sandbox::paths::Root;
 use igris_sandbox::srt;
 use nix::errno::Errno;
@@ -41,6 +41,14 @@ pub fn runs_where(agent: &igris_contracts::AgentKind) -> &'static str {
     match agent {
         igris_contracts::AgentKind::Claude => "sandboxed (srt)",
         _ => "host, no isolation",
+    }
+}
+
+/// The read-only modes IGris can enforce for a new task with this agent.
+pub fn read_only_modes(agent: &AgentKind) -> &'static [Mode] {
+    match agent {
+        AgentKind::Fake => igris_agents::fake::READ_ONLY_MODES,
+        _ => &[],
     }
 }
 

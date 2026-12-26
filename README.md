@@ -116,6 +116,8 @@ Anywhere else, `/model` says why Claude Code isn't offered, and new tasks run th
 
 Inside the sandbox Claude Code can write only to its task's worktree and its own private home, and reach only api.anthropic.com, claude.ai and platform.claude.com. When it asks for permission, for example to run a command, the request comes to you as a card. Before each launch IGris checks the task's sandbox with its own probe: if the sandbox can't be set up or the check fails, Claude Code doesn't start and the task says why. A Claude Code task uses your own Claude plan or account.
 
+Claude Code currently runs in Build mode. The fake agent also offers Plan, Ask, and Review for read-only demos.
+
 On Ubuntu 24.04 and later, AppArmor's limit on user namespaces stops the sandbox: `igris doctor` explains it, and IGris won't launch agents there. IGris changes nothing on your system.
 
 ## Contributing
