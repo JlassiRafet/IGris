@@ -262,29 +262,36 @@ pub(crate) async fn reopen_cards(sh: Arc<Shared>) {
     let Ok(tasks) = sh.store().tasks() else {
         return;
     };
-    for t in tasks {
+    for id in tasks.into_iter().map(|t| t.id) {
+        // Read under the guard: a Ready task stays Ready while it is held.
         let _guard = sh.landing.lock().await;
-        if t.state == TaskState::Ready
-            && t.final_commit.is_none()
-            && let (Some(base), Some(branch)) = (t.base_commit.clone(), t.branch.clone())
-        {
-            let repo = t.repo.clone();
-            let tip = tokio::task::spawn_blocking(move || ws::tip(&repo, &branch)).await;
-            if let Ok(Ok(tip)) = tip
-                && tip != base
-                && let Err(e) = sh.store().set_final_commit(&t.id, &tip, &now())
-            {
-                eprintln!("IGris could not record the commit of task {}: {e}", t.id);
+        let task = sh.store().task(&id);
+        let Ok(t) = task else { continue };
+        if t.state != TaskState::Ready || !matches!(land_card(&sh, &id), Ok(None)) {
+            continue;
+        }
+        if t.final_commit.is_none() {
+            let (Some(base), Some(branch)) = (t.base_commit, t.branch) else {
+                continue;
+            };
+            let tip = tokio::task::spawn_blocking(move || ws::tip(&t.repo, &branch)).await;
+            let Ok(Ok(tip)) = tip else { continue };
+            if tip == base {
+                continue;
+            }
+            let recorded = sh.store().set_final_commit(&id, &tip, &now());
+            if let Err(e) = recorded {
+                eprintln!("IGris could not record the commit of task {id}: {e}");
+                continue;
+            }
+            // Clients already connected must learn there is something to land.
+            if let Ok(s) = sh.summary(&id) {
+                let _ = sh.tx.send(CoreMsg::Task(s));
             }
         }
-        let missing = sh
-            .store()
-            .task(&t.id)
-            .is_ok_and(|t| t.state == TaskState::Ready && t.final_commit.is_some())
-            && matches!(land_card(&sh, &t.id), Ok(None));
-        if missing && close_card(&sh, &t.id, "igris", "replaced at core start").is_ok() {
+        if close_card(&sh, &id, "igris", "replaced at core start").is_ok() {
             // A repo that still can't take it isn't news: the task's log already says why.
-            let _ = open_card(&sh, &t.id).await;
+            let _ = open_card(&sh, &id).await;
         }
     }
 }

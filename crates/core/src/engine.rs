@@ -943,14 +943,20 @@ fn take_back(sh: &Shared, task: &str, ended: TaskState) -> Result<Option<TaskSta
     if live.contains_key(task) || state != TaskState::Queued {
         return Ok(None);
     }
-    let to = if sh.replies().contains_key(task) {
+    // Taken before Ready is recorded, since a new reply may come right after; put back if
+    // that fails, since the task is then still queued.
+    let reply = sh.replies().remove(task);
+    let to = if reply.is_some() {
         TaskState::Ready
     } else {
         ended
     };
-    // Only once it's recorded: a task still queued must keep its reply.
-    sh.set_state_with_live(task, to, None)?;
-    sh.replies().remove(task);
+    if let Err(e) = sh.set_state_with_live(task, to, None) {
+        if let Some(text) = reply {
+            sh.replies().insert(task.to_owned(), text);
+        }
+        return Err(e);
+    }
     Ok(Some(to))
 }
 
