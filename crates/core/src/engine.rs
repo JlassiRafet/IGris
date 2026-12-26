@@ -943,13 +943,14 @@ fn take_back(sh: &Shared, task: &str, ended: TaskState) -> Result<Option<TaskSta
     if live.contains_key(task) || state != TaskState::Queued {
         return Ok(None);
     }
-    let reply = sh.replies().remove(task);
-    let to = if reply.is_some() {
+    let to = if sh.replies().contains_key(task) {
         TaskState::Ready
     } else {
         ended
     };
+    // Only once it's recorded: a task still queued must keep its reply.
     sh.set_state_with_live(task, to, None)?;
+    sh.replies().remove(task);
     Ok(Some(to))
 }
 
@@ -961,12 +962,13 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
     {
         return Ok(vec![]);
     }
-    let agent = sh.live().get(task).map(|l| l.agent.clone());
+    // Marked and read under one lock, so both are the same run's.
+    let agent = sh.live().get_mut(task).map(|l| {
+        l.cancelled |= l.agent.is_some();
+        l.agent.clone()
+    });
     match agent {
         Some(Some(a)) => {
-            if let Some(l) = sh.live().get_mut(task) {
-                l.cancelled = true;
-            }
             let _ = a.send(AgentCommand::Stop).await;
             Ok(vec![])
         }

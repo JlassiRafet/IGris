@@ -257,13 +257,26 @@ pub(crate) async fn open_card(sh: &Arc<Shared>, task: &str) -> Result<Card, Refu
 }
 
 /// At core start: a Ready task whose land card is missing gets one. The last core may have
-/// died while replacing it, or the repo wasn't landable then.
+/// died while replacing it or before it recorded the commit, or the repo wasn't landable then.
 pub(crate) async fn reopen_cards(sh: Arc<Shared>) {
     let Ok(tasks) = sh.store().tasks() else {
         return;
     };
     for t in tasks {
         let _guard = sh.landing.lock().await;
+        if t.state == TaskState::Ready
+            && t.final_commit.is_none()
+            && let (Some(base), Some(branch)) = (t.base_commit.clone(), t.branch.clone())
+        {
+            let repo = t.repo.clone();
+            let tip = tokio::task::spawn_blocking(move || ws::tip(&repo, &branch)).await;
+            if let Ok(Ok(tip)) = tip
+                && tip != base
+                && let Err(e) = sh.store().set_final_commit(&t.id, &tip, &now())
+            {
+                eprintln!("IGris could not record the commit of task {}: {e}", t.id);
+            }
+        }
         let missing = sh
             .store()
             .task(&t.id)
