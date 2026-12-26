@@ -73,6 +73,12 @@ impl Log {
                     clean(phase),
                     clean(&result.check.command)
                 ));
+                if result.state != CheckState::Passed {
+                    self.detail(format!(
+                        "Log · {}",
+                        clean(&result.log_path.to_string_lossy())
+                    ));
+                }
             }
             TaskEvent::Report(r) => {
                 self.igris(format!("── report ── {}", overall_words(r.overall)));

@@ -181,6 +181,14 @@ impl Store {
         )
     }
 
+    pub fn set_overall(&self, id: &str, overall: Overall, at: &str) -> Result<()> {
+        self.update(
+            id,
+            "UPDATE tasks SET overall = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, text(&overall)?, at],
+        )
+    }
+
     pub fn set_agent_session(&self, id: &str, session: &str, at: &str) -> Result<()> {
         self.update(
             id,

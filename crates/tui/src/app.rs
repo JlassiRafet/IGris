@@ -1277,6 +1277,33 @@ pub mod tests {
     }
 
     #[test]
+    fn a_failed_check_requires_selecting_and_confirming_land_anyway() {
+        let mut card = land_card("t-1", &[], 3);
+        let CardKind::Land {
+            commit, overall, ..
+        } = &mut card.kind
+        else {
+            unreachable!()
+        };
+        *overall = igris_contracts::Overall::Failed;
+        let commit = commit.clone();
+        let mut m = with_cards(vec![card]);
+        ctrl(&mut m, 'n');
+        assert_eq!(key(&mut m, KeyCode::Enter), None);
+        assert_eq!(key(&mut m, KeyCode::Char('l')), None);
+        assert_eq!(m.pick, Some(Button::LandAnyway));
+        assert_eq!(
+            key(&mut m, KeyCode::Enter),
+            Some(Cmd::Send(ClientMsg::Land {
+                task: "t-1".into(),
+                commit,
+                anyway: true,
+            }))
+        );
+        assert_eq!(key(&mut m, KeyCode::Enter), None);
+    }
+
+    #[test]
     fn arrows_pick_and_cancel_answers_deny_and_cancel() {
         let mut m = with_cards(vec![perm_card("t-1", 1)]);
         ctrl(&mut m, 'n');

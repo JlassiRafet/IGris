@@ -1,11 +1,9 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 1000
 expression: "text(&m, 80, 24)"
 ---
 " IGris 0.x   Home                                                               "
 "────────────────────────────────────────────────────────────────────────────────"
-"                                                                                "
 "                                                                                "
 "                                                                                "
 "                                                                                "
@@ -18,6 +16,7 @@ expression: "text(&m, 80, 24)"
 "┃Target commit, branch main (current): ta49000 earlier work                    ┃"
 "┃Size: 2 files, +40 −3                                                         ┃"
 "┃Flag: automation changed: .github/workflows/ci.yml                            ┃"
+"┃Checks: Unverified                                                            ┃"
 "┃See exactly what lands: git diff ta49000 m3rge00                              ┃"
 "┃                                                                              ┃"
 "┃[r] Review automation changes  [d] Drop  [v] View diff                        ┃"

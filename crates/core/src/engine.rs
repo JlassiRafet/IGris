@@ -15,7 +15,7 @@ use igris_contracts::{
 };
 use igris_store::{NewTask, Store, TaskRecord};
 use serde_json::json;
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::Config;
 use crate::util::{now, task_id};
@@ -45,6 +45,7 @@ struct Live {
     /// The user stopped or cancelled the task. It ends Stopped even if the agent finishes
     /// its turn before it reads the stop.
     cancelled: bool,
+    check_stop: Option<watch::Sender<bool>>,
 }
 
 #[derive(Clone)]
@@ -250,6 +251,7 @@ pub fn schedule(sh: &Arc<Shared>) {
                 cards: HashMap::new(),
                 remembered: HashMap::new(),
                 cancelled: false,
+                check_stop: None,
             },
         );
         tokio::spawn(drive(sh.clone(), rec));
@@ -516,6 +518,25 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                     id,
                     TaskEvent::Note(format!("Committed {c} on {}.", wt.branch)),
                 )?;
+                let (stop, cancel) = watch::channel(false);
+                {
+                    let mut live = sh.live();
+                    let l = live.get_mut(id).expect("task holds a slot until it ends");
+                    if l.cancelled {
+                        drop(live);
+                        return sh.set_state(id, TaskState::Stopped);
+                    }
+                    l.check_stop = Some(stop);
+                }
+                if let Err(why) = crate::checks::verify(sh, rec, &wt.base, &c, cancel).await {
+                    sh.emit(
+                        id,
+                        TaskEvent::Note(format!("Verification could not finish: {why}")),
+                    )?;
+                }
+                if sh.live().get(id).is_some_and(|l| l.cancelled) {
+                    return sh.set_state(id, TaskState::Stopped);
+                }
                 // Opened before Ready, so a client that sees Ready finds the card.
                 if let Err((_, p)) = crate::land::open_card(sh, id).await {
                     sh.emit(
@@ -866,6 +887,9 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
         Some(Some(a)) => {
             if let Some(l) = sh.live().get_mut(task) {
                 l.cancelled = true;
+                if let Some(stop) = &l.check_stop {
+                    stop.send_replace(true);
+                }
             }
             let _ = a.send(AgentCommand::Stop).await;
             Ok(vec![])
