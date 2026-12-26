@@ -66,7 +66,7 @@ fn run_claude_task_with_path(
     srt: &Path,
     path: std::ffi::OsString,
 ) -> Vec<String> {
-    run_claude_task_in(env, srt, path, &env.dir.path().join("run"))
+    run_claude_task_in(env, srt, path, &env.dir.path().join("run"), STAND_IN)
 }
 
 /// [`run_claude_task`] with the core's `PATH` and `XDG_RUNTIME_DIR`.
@@ -75,6 +75,7 @@ fn run_claude_task_in(
     srt: &Path,
     path: std::ffi::OsString,
     runtime: &Path,
+    program: &str,
 ) -> Vec<String> {
     let dir = env.dir.path();
     let data = dir.join("data/igris");
@@ -91,7 +92,7 @@ fn run_claude_task_in(
     fs::create_dir(&login).unwrap();
     fs::write(login.join(".credentials.json"), "{}").unwrap();
     let claude = dir.join("claude");
-    fs::write(&claude, STAND_IN).unwrap();
+    fs::write(&claude, program).unwrap();
     fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut core = env
@@ -171,6 +172,9 @@ fn run_claude_task_in(
             }
             TaskEvent::Agent(AgentEvent::Exited { .. }) => {
                 seen.push("exited".into());
+            }
+            TaskEvent::State(TaskState::Ready) => {
+                seen.push("ready".into());
                 break;
             }
             _ => {}
@@ -195,6 +199,42 @@ fn the_core_checks_the_sandbox_before_claude_code_starts() {
     let checked = at(&seen, "note: Before launch, IGris's sandbox check passed");
     assert!(checked < at(&seen, "started"), "{seen:#?}");
     at(&seen, "text: stand-in ran");
+    at(&seen, "ready");
+}
+
+fn assert_failed_after_result(last_command: &str, reason: &str) {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let program = format!("{STAND_IN}\necho partial > unfinished.txt\n{last_command}\n");
+    let seen = run_claude_task_in(
+        &env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        &program,
+    );
+    at(&seen, "text: stand-in ran");
+    at(&seen, reason);
+    assert_eq!(seen.last().map(String::as_str), Some("failed"), "{seen:#?}");
+    let task_head = common::git(
+        &env.repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/heads/igris/",
+        ],
+    );
+    assert_eq!(task_head, env.base, "the task branch must stay at its base");
+}
+
+#[test]
+fn a_success_result_followed_by_a_failed_exit_never_commits() {
+    assert_failed_after_result("exit 17", "exit status: 17");
+}
+
+#[test]
+fn a_success_result_without_a_timely_exit_never_commits() {
+    assert_failed_after_result("sleep 60", "did not exit");
 }
 
 /// A refused launch reaches the client as a `Problem` (an `error` with no request id), and
@@ -291,7 +331,7 @@ fn a_runtime_folder_too_deep_for_srts_sockets_refuses_the_launch() {
     fs::create_dir(&deep).unwrap();
     fs::set_permissions(&deep, fs::Permissions::from_mode(0o700)).unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let seen = run_claude_task_in(&env, srt, path, &deep);
+    let seen = run_claude_task_in(&env, srt, path, &deep, STAND_IN);
     at(&seen, "error launch_refused: Claude Code wasn't started.");
     at(&seen, "XDG_RUNTIME_DIR");
     assert!(!seen.iter().any(|l| l == "started"), "{seen:#?}");
