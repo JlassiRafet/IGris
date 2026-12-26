@@ -106,8 +106,14 @@ pub fn view(m: &Model, f: &mut Frame) {
         None if has_cards => {
             " ↵ send · ctrl+n go to card · ctrl+←/→ tabs · ctrl+c twice to quit".into()
         }
-        None => " ↵ send · alt+↵ new line · shift+tab mode · ctrl+←/→ tabs · ctrl+c twice to quit"
-            .into(),
+        None => {
+            let mode_hint = if igris_core::read_only_modes(&m.agent).is_empty() {
+                ""
+            } else {
+                " · shift+tab mode"
+            };
+            format!(" ↵ send · alt+↵ new line{mode_hint} · ctrl+←/→ tabs · ctrl+c twice to quit")
+        }
         Some(Hint::StopAgain) => " Press Esc again to stop this task (Stop task).".into(),
         Some(Hint::QuitAgain) => " Press Ctrl+C again to quit.".into(),
         Some(Hint::NoSuspend) => {
@@ -492,7 +498,7 @@ fn task_rows(m: &Model, f: &mut Frame, list: Rect, tasks: &[&Task]) {
 }
 
 fn status_line(m: &Model, f: &mut Frame, area: Rect) {
-    let read_only = matches!(m.mode, Mode::Plan | Mode::Ask);
+    let read_only = igris_core::read_only_modes(&m.agent).contains(&m.mode);
     let left = format!(
         " ▎ {}{} · {}",
         mode(m.mode),
@@ -1217,6 +1223,14 @@ mod tests {
         let x = line.trim_start_matches('"').find(needle).unwrap();
         let x = line.trim_start_matches('"')[..x].chars().count() as u16;
         buf[(x, y as u16)].modifier.contains(style)
+    }
+
+    #[test]
+    fn claude_home_shows_build_without_offering_a_mode_switch() {
+        let m = crate::app::tests::with_offers("2.1.355");
+        let s = text(&m, 120, 40);
+        assert!(!s.contains("shift+tab mode"), "{s}");
+        assert!(s.contains("Build · claude"), "{s}");
     }
 
     #[test]
