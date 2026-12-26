@@ -953,7 +953,7 @@ fn take_back(sh: &Shared, task: &str, ended: TaskState) -> Result<Option<TaskSta
     };
     if let Err(e) = sh.set_state_with_live(task, to, None) {
         if let Some(text) = reply {
-            sh.replies().insert(task.to_owned(), text);
+            sh.replies().entry(task.to_owned()).or_insert(text);
         }
         return Err(e);
     }
