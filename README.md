@@ -115,7 +115,7 @@ Inside the sandbox Claude Code can write only to its task's worktree and its own
 On Ubuntu 24.04 and later, AppArmor's limit on user namespaces stops the sandbox: `igris doctor` explains it, and IGris won't launch agents there. IGris changes nothing on your system.
 
 ## Contributing
-Bug reports and ideas are welcome as issues; pull requests aren't accepted yet. See [CONTRIBUTING.md](CONTRIBUTING.md). [AGENTS.md](AGENTS.md) describes how the project is built and the rules for anyone (human or agent) working on it.
+Bug reports and ideas are welcome as issues; pull requests aren't accepted yet. See [CONTRIBUTING.md](CONTRIBUTING.md). [PROJECT.md](PROJECT.md) describes where IGris is headed. [AGENTS.md](AGENTS.md) describes how the project is built and the rules for anyone (human or agent) working on it.
 
 ## License
 Licensed under either of
