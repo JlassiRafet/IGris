@@ -742,7 +742,7 @@ async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -
             ),
         )
     };
-    {
+    let recorded = {
         let mut live = sh.live();
         let l = live.get_mut(&task).ok_or_else(|| not_running(&task))?;
         let pending = l.cards.get(card).cloned().ok_or_else(answered)?;
@@ -758,9 +758,14 @@ async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -
         {
             return Err(answered());
         }
+        // The card can't be answered again, so from here the agent gets the answer whatever
+        // else fails, and the failure is reported after.
+        let mut recorded = Ok(());
         if answer == Answer::AllowForTask {
-            sh.store().allow(&task, &pending.key).map_err(store_err)?;
-            l.remembered.insert(pending.key, card.to_owned());
+            recorded = sh.store().allow(&task, &pending.key).map_err(store_err);
+            if recorded.is_ok() {
+                l.remembered.insert(pending.key, card.to_owned());
+            }
         }
         l.cards.remove(card);
         l.cancelled = answer == Answer::DenyAndCancel;
@@ -768,18 +773,19 @@ async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -
             card: card.to_owned(),
         });
         if !l.cancelled && l.cards.is_empty() {
-            sh.set_state_with_live(&task, TaskState::Running, Some(l))
-                .map_err(store_err)?;
+            let running = sh.set_state_with_live(&task, TaskState::Running, Some(l));
+            recorded = recorded.and(running.map_err(store_err));
         }
         permit.send(AgentCommand::Answer {
             request_id: pending.request,
             answer,
         });
-    }
+        recorded
+    };
     if answer == Answer::DenyAndCancel {
         let _ = agent.send(AgentCommand::Stop).await;
     }
-    Ok(vec![])
+    recorded.map(|()| vec![])
 }
 
 async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
