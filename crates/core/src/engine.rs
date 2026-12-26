@@ -415,7 +415,6 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
             _ => {}
         }
     };
-    sh.close_permission_cards(id)?;
     // After every run, failed ones too: nothing the agent left may lead a person's git into
     // its repos. If that can't be done, nothing is committed.
     let path = wt.clone();
@@ -431,6 +430,7 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
             )),
         )?;
     }
+    sh.close_permission_cards(id)?;
     if rec.agent == AgentKind::Claude {
         let (cfg, task) = (sh.cfg.clone(), rec.id.clone());
         blocking(move || {
