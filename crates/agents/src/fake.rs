@@ -139,22 +139,25 @@ async fn replay(
     rx: &mut Receiver<AgentCommand>,
     tx: &Sender<AgentEvent>,
 ) -> Result<(), Halt> {
+    let mut pending = 0;
     let send = |e: AgentEvent| async { tx.send(e).await.map_err(|_| Halt::Gone) };
     let mut ended = false;
     let mut skip_next = false;
     for step in steps {
-        if matches!(rx.try_recv(), Ok(AgentCommand::Stop)) {
-            return Err(Halt::Stopped);
+        if let Ok(cmd) = rx.try_recv() {
+            during_replay(Some(cmd), &mut pending)?;
         }
         if std::mem::take(&mut skip_next) {
             continue;
         }
         match step {
             Step::SleepMs(ms) => {
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_millis(*ms)) => {}
-                    cmd = rx.recv() => if matches!(cmd, Some(AgentCommand::Stop) | None) {
-                        return Err(Halt::Stopped);
+                let sleep = tokio::time::sleep(Duration::from_millis(*ms));
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        () = &mut sleep => break,
+                        cmd = rx.recv() => during_replay(cmd, &mut pending)?,
                     }
                 }
             }
@@ -169,7 +172,7 @@ async fn replay(
             }
             Step::Event(AgentEvent::Permission(req)) => {
                 send(AgentEvent::Permission(req.clone())).await?;
-                match wait_answer(rx, &req.id).await? {
+                match wait_answer(rx, &req.id, &mut pending).await? {
                     Answer::AllowOnce | Answer::AllowForTask => {}
                     Answer::Deny | Answer::DenyAndCancel => {
                         send(AgentEvent::Text {
@@ -193,17 +196,37 @@ async fn replay(
         })
         .await?;
     }
+    // A recorded result can precede the last step. Prompts accepted in that interval
+    // get the same immediate demo turn as prompts received while idle.
+    for _ in 0..pending {
+        send(AgentEvent::TurnEnded {
+            outcome: TurnOutcome::Completed,
+        })
+        .await?;
+    }
     Ok(())
 }
 
-async fn wait_answer(rx: &mut Receiver<AgentCommand>, id: &str) -> Result<Answer, Halt> {
+fn during_replay(cmd: Option<AgentCommand>, pending: &mut usize) -> Result<(), Halt> {
+    match cmd {
+        Some(AgentCommand::Stop) | None => return Err(Halt::Stopped),
+        Some(AgentCommand::Prompt(_)) => *pending += 1,
+        Some(AgentCommand::Answer { .. }) => {}
+    }
+    Ok(())
+}
+
+async fn wait_answer(
+    rx: &mut Receiver<AgentCommand>,
+    id: &str,
+    pending: &mut usize,
+) -> Result<Answer, Halt> {
     loop {
         match rx.recv().await {
             Some(AgentCommand::Answer { request_id, answer }) if request_id == id => {
                 return Ok(answer);
             }
-            Some(AgentCommand::Stop) | None => return Err(Halt::Stopped),
-            Some(_) => {}
+            cmd => during_replay(cmd, pending)?,
         }
     }
 }

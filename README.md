@@ -53,6 +53,8 @@ $ igris
 
 `igris` opens a full-screen terminal interface and starts IGris's background core if it isn't running. Type what the agent should do in the input line and press Enter. The task runs Claude Code once it is set up (see [Running Claude Code](#running-claude-code)); otherwise it runs the built-in fake agent, which spends no tokens. Home lists every task with its state; each task also gets a tab with its live log (Ctrl+←/→ or Alt+1…9 switch tabs).
 
+In a running task's tab, type a follow-up and press Enter. The core queues up to 16 messages in order. Each starts a new turn in the same session after the previous turn succeeds. The task log records when a message is queued and when its turn starts. Stopping the task discards any waiting messages.
+
 The agent works in its own git worktree under `.igris/worktrees/` (which IGris adds to `.git/info/exclude`), and IGris commits its change to a new branch. Your checkout is left as it was until you land.
 
 **Don't run git inside a task's worktree.** Its files are the agent's, and an agent can leave a repo there whose settings run commands when you run git in that folder. IGris's own git never reads them, and after each run IGris removes the repos it finds, but that is best effort. Look at a task's changes through IGris (or `git log -p igris/<task>` in your own checkout), and consider `git config --global safe.bareRepository explicit`.

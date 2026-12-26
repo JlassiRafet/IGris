@@ -24,7 +24,7 @@ use igris_contracts::{
 
 const STAND_IN: &str = r#"#!/bin/bash
 if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
-cat > /dev/null
+IFS= read -r frame || exit 3
 printf '{"type":"system","subtype":"init","session_id":"s1","claude_code_version":"2.1.355","model":"stand-in","permissionMode":"default","apiKeySource":"none"}\n'
 printf '{"type":"assistant","message":{"content":[{"type":"text","text":"stand-in ran"}]}}\n'
 printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1}}\n'
@@ -33,7 +33,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
 const TWO_PERMISSIONS: &str = r#"#!/bin/bash
 set -e
 if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
-cat > /dev/null
+IFS= read -r frame || exit 3
 prev=""; mb=""
 for a in "$@"; do
   if [ "$prev" = "--mcp-config" ]; then
@@ -238,6 +238,116 @@ fn the_core_checks_the_sandbox_before_claude_code_starts() {
     assert!(checked < at(&seen, "started"), "{seen:#?}");
     at(&seen, "text: stand-in ran");
     at(&seen, "ready");
+}
+
+const FOLLOW_UPS: [&str; 2] = ["also check the parser", "second line\nwith a \"quote\""];
+
+#[test]
+fn queued_messages_reach_the_same_agent_in_order_before_commit() {
+    let Some(srt) = srt_here() else { return };
+    // Every turn starts with an init, as Claude Code's do. A message that arrives before the
+    // turn ahead of it has its result ends the run.
+    let (env, seen, task) = run_with_follow_ups(
+        srt,
+        r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+while IFS= read -r frame || [ -n "$frame" ]; do
+    printf '%s\n' "$frame" >> received.jsonl
+    echo '{"type":"system","subtype":"init","session_id":"same","model":"stand-in"}'
+    for i in {1..200}; do [ -e continue ] && break; sleep 0.025; done
+    [ -e continue ] || exit 3
+    read -t 0 && exit 4
+    echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
+done
+"#,
+    );
+    at(&seen, "ready");
+    let frames = common::git(
+        &env.repo,
+        &["show", &format!("igris/{task}:received.jsonl")],
+    );
+    assert_eq!(
+        frames.lines().count(),
+        3,
+        "expected the objective and both follow-ups"
+    );
+    let received: Vec<serde_json::Value> = frames
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+
+    for (frame, text) in received.iter().zip(["hello", FOLLOW_UPS[0], FOLLOW_UPS[1]]) {
+        assert_eq!(frame["type"], "user");
+        assert_eq!(frame["message"]["role"], "user");
+        assert_eq!(frame["message"]["content"], text);
+    }
+}
+
+#[test]
+fn a_repeated_result_never_counts_as_the_next_turns() {
+    let Some(srt) = srt_here() else { return };
+    // It reads to the end of its input, so the core never writes to a closed pipe.
+    let (env, seen, task) = run_with_follow_ups(
+        srt,
+        r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+IFS= read -r frame
+echo half > unfinished.txt
+echo '{"type":"system","subtype":"init","session_id":"same","model":"stand-in"}'
+for i in {1..200}; do [ -e continue ] && break; sleep 0.025; done
+for i in 1 2 3; do echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'; done
+while IFS= read -r frame; do :; done
+"#,
+    );
+    at(&seen, "result for a turn it never started");
+    assert_eq!(seen.last().map(String::as_str), Some("failed"), "{seen:#?}");
+    let head = common::git(&env.repo, &["rev-parse", &format!("igris/{task}")]);
+    assert_eq!(head, env.base, "the task branch must stay at its base");
+}
+
+/// Runs `script` as Claude Code and queues both follow-ups during its first turn. The file
+/// `continue` appears in the worktree once the core has accepted them.
+fn run_with_follow_ups(srt: &Path, script: &str) -> (common::Env, Vec<String>, String) {
+    let env = common::env("");
+    let mut task = None;
+    let seen = observe_claude_task(
+        &env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        script,
+        |msg, stream| match msg {
+            CoreMsg::Event {
+                task: id,
+                event: TaskEvent::Agent(AgentEvent::Started { .. }),
+                ..
+            } if task.is_none() => {
+                task = Some(id.clone());
+                for (request, text) in [4, 5].into_iter().zip(FOLLOW_UPS) {
+                    send(
+                        stream,
+                        request,
+                        ClientMsg::Message {
+                            task: id.clone(),
+                            text: text.into(),
+                        },
+                    );
+                }
+            }
+            CoreMsg::Ok { id: 5 } => {
+                fs::write(
+                    env.repo
+                        .join(".igris/worktrees")
+                        .join(task.as_ref().unwrap())
+                        .join("continue"),
+                    "",
+                )
+                .unwrap();
+            }
+            _ => {}
+        },
+    );
+    (env, seen, task.expect("the agent started"))
 }
 
 fn assert_failed_after_result(last_command: &str, reason: &str) {

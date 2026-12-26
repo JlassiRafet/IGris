@@ -179,6 +179,8 @@ pub fn args(model: Option<&str>, max_turns: u32, mcp_config: &str) -> Vec<String
         "--output-format",
         "stream-json",
         "--verbose",
+        "--input-format",
+        "stream-json",
         "--setting-sources",
         "user",
         "--settings",
