@@ -327,10 +327,14 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
         Msg::Term(_) => {}
         Msg::Tick(now) => m.now = now,
         Msg::Offers(list) => {
-            // The core lists Claude Code first: it is the default wherever it can run.
+            // The core lists Claude Code first: it is the default wherever it can run. A
+            // read-only mode the user already chose keeps an agent that has it.
+            let suits = |a: &AgentKind| {
+                m.mode == Mode::Build || igris_core::read_only_modes(a).contains(&m.mode)
+            };
             let agent = list
                 .iter()
-                .find(|o| o.why_not.is_none())
+                .find(|o| o.why_not.is_none() && suits(&o.agent))
                 .map_or(AgentKind::Fake, |o| o.agent.clone());
             m.select_agent(agent);
             m.offers = list;
@@ -1718,16 +1722,11 @@ pub mod tests {
     }
 
     #[test]
-    fn claude_uses_build_after_defaulting_or_switching_from_a_read_only_mode() {
+    fn a_read_only_mode_becomes_build_only_when_the_user_picks_claude() {
+        // The offers arrive in the background, maybe while the user types a Plan prompt.
         let mut m = model();
-        m.mode = Mode::Plan;
-        update(&mut m, Msg::Offers(offers("0.0.83", "2.1.355")));
-        assert_eq!((m.agent.clone(), m.mode), (AgentKind::Claude, Mode::Build));
-
-        slash_model(&mut m);
-        key(&mut m, KeyCode::Down);
-        key(&mut m, KeyCode::Enter);
         press(&mut m, KeyCode::BackTab, KeyModifiers::SHIFT);
+        update(&mut m, Msg::Offers(offers("0.0.83", "2.1.355")));
         assert_eq!((m.agent.clone(), m.mode), (AgentKind::Fake, Mode::Plan));
 
         slash_model(&mut m);
