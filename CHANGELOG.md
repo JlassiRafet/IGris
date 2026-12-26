@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.0] - 2026-12-24
+## [0.4.0] - 2026-12-26
 
 ### Added
 
@@ -69,6 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The picker counts srt only as a launch does
 - Read Claude Code's version in its own process group; empty IGRIS_CLAUDE is unset
 - A runtime folder too deep for srt's sockets is named as such
+- Require confirmed agent shutdown before committing work
 
 ## [0.3.0] - 2026-12-19
 
