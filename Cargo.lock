@@ -708,7 +708,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
 name = "igris"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "igris-agents",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "igris-agents"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "igris-contracts",
  "igris-sandbox",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "igris-contracts"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "igris-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "igris-agents",
  "igris-contracts",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "igris-sandbox"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "igris-contracts",
  "nix 0.32.0",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "igris-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "igris-contracts",
  "rusqlite",
@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "igris-tui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crossterm",
  "igris-contracts",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "igris-workspace"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "igris-contracts",
  "igris-sandbox",
