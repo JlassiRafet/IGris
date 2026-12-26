@@ -409,6 +409,17 @@ async fn tasks_left_running_are_interrupted_on_start_and_errors_explain_themselv
         };
         s.insert_task(&new).unwrap();
         s.set_state("old-0001", TaskState::Running, "t").unwrap();
+        s.append_event(&new.id, "t", &TaskEvent::State(TaskState::Running))
+            .unwrap();
+        s.open_card(
+            &Card {
+                id: "old-0001:pending".into(),
+                task: new.id,
+                kind: CardKind::Risk,
+            },
+            "t",
+        )
+        .unwrap();
     }
     start_core(&e.cfg).await;
     let mut c = Client::connect(&e.cfg).await;
@@ -426,6 +437,24 @@ async fn tasks_left_running_are_interrupted_on_start_and_errors_explain_themselv
             assert!(problem.what.contains("/nonexistent/repo"));
         }
         m => panic!("{m:?}"),
+    }
+
+    let subscribe = c
+        .send(ClientMsg::Subscribe {
+            task: Some("old-0001".into()),
+            since_seq: 1,
+        })
+        .await;
+    loop {
+        match c.recv().await {
+            Some(CoreMsg::Ok { id }) if id == subscribe => continue,
+            Some(CoreMsg::Event {
+                seq: 2,
+                event: TaskEvent::State(TaskState::Interrupted),
+                ..
+            }) => break,
+            msg => panic!("expected the interruption without a stale card, got {msg:?}"),
+        }
     }
 }
 
@@ -682,6 +711,96 @@ async fn an_unanswered_card_stays_open() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1, None, "the card was answered without anyone");
     c.call(ClientMsg::Stop { task: id }).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_task_closes_its_permission_card_before_reported_stop() {
+    let e = env(&a("p1"));
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let id = task_of(&c.call(start(&e.repo, "waits for permission")).await).id;
+    let card = loop {
+        if let Some(CoreMsg::Card(card)) = sub.recv().await {
+            break card;
+        }
+    };
+    c.call(ClientMsg::Stop { task: id.clone() }).await;
+    let mut closed = false;
+    loop {
+        match sub.recv().await.expect("closed") {
+            CoreMsg::CardClosed { card: closed_id } => {
+                assert_eq!(closed_id, card.id);
+                closed = true;
+            }
+            CoreMsg::Event {
+                event: TaskEvent::State(TaskState::Stopped),
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        closed,
+        "the permission card was still visible when the task stopped"
+    );
+
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    assert!(store.open_cards(&id).unwrap().is_empty());
+    assert_eq!(
+        store.answered_cards(&id).unwrap(),
+        vec![(card, Answer::Deny, "igris".into())]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_closes_a_permission_card_left_on_a_stopped_task() {
+    let e = env(NOTHING);
+    e.cfg.paths.ensure().unwrap();
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    let id = "previous-task";
+    let at = "2026-01-01T00:00:00Z";
+    store
+        .insert_task(&igris_store::NewTask {
+            id: id.into(),
+            repo: e.repo.clone(),
+            text: "old task".into(),
+            mode_guessed: None,
+            mode_sent: Mode::Build,
+            agent: AgentKind::Fake,
+            model: None,
+            tier: None,
+            created_at: at.into(),
+        })
+        .unwrap();
+    let card = Card {
+        id: format!("{id}:1"),
+        task: id.into(),
+        kind: CardKind::Permission(PermissionRequest {
+            id: "p1".into(),
+            kind: ToolKind::Execute,
+            command: Some("cargo test".into()),
+            paths: vec![],
+            cwd: e.repo.clone(),
+            network_hosts: vec![],
+            raw: serde_json::Value::Null,
+        }),
+    };
+    store.open_card(&card, at).unwrap();
+    store.set_state(id, TaskState::Stopped, at).unwrap();
+
+    start_core(&e.cfg).await;
+
+    assert!(store.open_cards(id).unwrap().is_empty());
+    assert_eq!(
+        store.answered_cards(id).unwrap(),
+        vec![(card, Answer::Deny, "igris".into())]
+    );
 }
 
 impl Client {

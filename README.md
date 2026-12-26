@@ -57,7 +57,7 @@ The agent works in its own git worktree under `.igris/worktrees/` (which IGris a
 
 **Don't run git inside a task's worktree.** Its files are the agent's, and an agent can leave a repo there whose settings run commands when you run git in that folder. IGris's own git never reads them, and after each run IGris removes the repos it finds, but that is best effort. Look at a task's changes through IGris (or `git log -p igris/<task>` in your own checkout), and consider `git config --global safe.bareRepository explicit`.
 
-**Cards.** When IGris needs your answer, a card appears above the input. Nothing is ever answered for you:
+**Cards.** When IGris needs your answer, a card appears above the input. Nothing is ever approved for you:
 
 1. press Ctrl+N, or click the card, to give it focus (↑/↓ move between cards);
 2. pick a button with ←/→ or its letter. A letter only picks, and nothing is picked at first;
@@ -69,6 +69,8 @@ The agent works in its own git worktree under `.igris/worktrees/` (which IGris a
 - **Allow this command for this task** allows this exact request for the rest of the task;
 - **Deny** refuses it;
 - **Cancel task** refuses it and stops the task.
+
+An unanswered permission card stays open while the agent is waiting. When the agent's run ends, IGris closes any that are left as denied.
 
 **Landing.** When the task is ready, IGris prepares the merge of the task's branch into the branch you have checked out, without touching your checkout, and shows a land card for it. The card names each commit by git's short id and its subject:
 
