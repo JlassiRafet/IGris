@@ -286,6 +286,7 @@ done
 #[test]
 fn a_repeated_result_never_counts_as_the_next_turns() {
     let Some(srt) = srt_here() else { return };
+    // It reads to the end of its input, so the core never writes to a closed pipe.
     let (env, seen, task) = run_with_follow_ups(
         srt,
         r#"#!/bin/bash
@@ -295,6 +296,7 @@ echo half > unfinished.txt
 echo '{"type":"system","subtype":"init","session_id":"same","model":"stand-in"}'
 for i in {1..200}; do [ -e continue ] && break; sleep 0.025; done
 for i in 1 2 3; do echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'; done
+while IFS= read -r frame; do :; done
 "#,
     );
     at(&seen, "result for a turn it never started");
