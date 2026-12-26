@@ -249,6 +249,7 @@ impl Core {
     /// Serves clients until a `shutdown` request, then removes the socket.
     pub async fn run(self) -> io::Result<()> {
         engine::schedule(&self.shared);
+        tokio::spawn(land::reopen_cards(self.shared.clone()));
         loop {
             tokio::select! {
                 conn = self.listener.accept() => {

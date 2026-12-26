@@ -181,7 +181,7 @@ mod launch {
 
     #[test]
     fn the_guard_flags_are_there_and_the_prompt_is_never_an_argument() {
-        let args = claude::args(Some("haiku"), 7, r#"{"mcpServers":{}}"#);
+        let args = claude::args(Some("haiku"), 7, r#"{"mcpServers":{}}"#, None).unwrap();
         let joined = args.join(" ");
         for want in [
             "-p --output-format stream-json --verbose",
@@ -189,7 +189,6 @@ mod launch {
             r#"--settings {"disableAllHooks":true}"#,
             r#"--strict-mcp-config --mcp-config {"mcpServers":{}}"#,
             "--permission-prompt-tool mcp__igris__approve",
-            "--no-session-persistence",
             "--model haiku",
             "--max-turns 7",
         ] {
@@ -197,7 +196,16 @@ mod launch {
         }
         // The prompt goes in on stdin: a prompt starting with `--` can't become a flag.
         assert!(!args.iter().any(|a| a.contains("dangerously")));
-        assert!(!claude::args(None, 7, "{}").contains(&"--model".to_owned()));
+        assert!(!joined.contains("--resume"));
+        let plain = claude::args(None, 7, "{}", None).unwrap();
+        assert!(!plain.contains(&"--model".to_owned()));
+        let id = "ee940bc9-25bd-4d9f-ad3d-7d767e417ca6";
+        let resumed = claude::args(None, 7, "{}", Some(id)).unwrap().join(" ");
+        assert!(resumed.ends_with(&format!("--resume {id}")), "{resumed}");
+        // The id is the agent's own words, so it can't bring a flag or a path along.
+        for bad in ["", "--dangerously-skip-permissions", "../../etc/passwd"] {
+            assert!(claude::args(None, 7, "{}", Some(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

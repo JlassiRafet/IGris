@@ -11,7 +11,7 @@ use igris_agents::fake::Fake;
 use igris_contracts::{
     Adapter, AgentCommand, AgentEvent, AgentKind, AgentSpec, Answer, ApprovalKey, BaseChoice, Card,
     CardKind, ClientMsg, CoreMsg, DEFAULT_MAX_TURNS, Mode, PermissionRequest, Problem, Role,
-    Secrets, TaskEvent, TaskId, TaskState, TaskSummary, TurnOutcome,
+    Secrets, TaskEvent, TaskId, TaskState, TaskSummary, TurnOutcome, Worktree,
 };
 use igris_store::{NewTask, Store, TaskRecord};
 use serde_json::json;
@@ -25,6 +25,9 @@ pub struct Shared {
     store: Mutex<Store>,
     pub tx: broadcast::Sender<CoreMsg>,
     live: Mutex<HashMap<TaskId, Live>>,
+    /// Replies to Ready tasks, each waiting for its task's next run. Never locked first and
+    /// then held while taking another lock.
+    replies: Mutex<HashMap<TaskId, String>>,
     pub shutdown: Notify,
     /// Held for the whole of one `Land`, so two lands never interleave their checks.
     pub landing: tokio::sync::Mutex<()>,
@@ -89,6 +92,7 @@ impl Shared {
             store: Mutex::new(store),
             tx: broadcast::channel(4096).0,
             live: Mutex::new(HashMap::new()),
+            replies: Mutex::new(HashMap::new()),
             shutdown: Notify::new(),
             landing: tokio::sync::Mutex::new(()),
         }))
@@ -100,6 +104,10 @@ impl Shared {
 
     fn live(&self) -> MutexGuard<'_, HashMap<TaskId, Live>> {
         self.live.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn replies(&self) -> MutexGuard<'_, HashMap<TaskId, String>> {
+        self.replies.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn next_message(&self, task: &str, completed: bool) -> Result<Option<String>, String> {
@@ -225,6 +233,9 @@ fn summary(r: &TaskRecord, elapsed_ms: u64) -> TaskSummary {
 
 /// Starts queued tasks, oldest first, while their agent type has a free slot.
 pub fn schedule(sh: &Arc<Shared>) {
+    // Held from reading the queue to claiming from it, so a task `take_back` took off the
+    // queue is never started.
+    let mut live = sh.live();
     // shortcut: scans every task; a state index in the store when task counts grow.
     let all = sh.store().tasks();
     let queued: Vec<TaskRecord> = match all {
@@ -234,7 +245,6 @@ pub fn schedule(sh: &Arc<Shared>) {
             .collect(),
         Err(_) => return,
     };
-    let mut live = sh.live();
     for rec in queued {
         let busy = live.values().filter(|l| l.kind == rec.agent).count();
         if busy >= sh.cfg.per_agent_limit || live.contains_key(&rec.id) {
@@ -252,12 +262,13 @@ pub fn schedule(sh: &Arc<Shared>) {
                 cancelled: false,
             },
         );
-        tokio::spawn(drive(sh.clone(), rec));
+        let reply = sh.replies().remove(&rec.id);
+        tokio::spawn(drive(sh.clone(), rec, reply));
     }
 }
 
-async fn drive(sh: Arc<Shared>, rec: TaskRecord) {
-    if let Err(why) = run_task(&sh, &rec).await {
+async fn drive(sh: Arc<Shared>, rec: TaskRecord, reply: Option<String>) {
+    if let Err(why) = run_task(&sh, &rec, reply.as_deref()).await {
         let why = match sh.close_permission_cards(&rec.id) {
             Err(error) => format!("{why}; could not close pending permissions: {error}"),
             Ok(()) => why,
@@ -266,8 +277,12 @@ async fn drive(sh: Arc<Shared>, rec: TaskRecord) {
             Err(error) => format!("{why}; could not record pending follow-ups: {error}"),
             Ok(_) => why,
         };
-        let _ = sh.emit(&rec.id, TaskEvent::Note(format!("Failed: {why}")));
-        let _ = sh.set_state(&rec.id, TaskState::Failed);
+        let (note, state) = match reply {
+            Some(_) => (format!("The reply failed: {why}. {KEPT}"), TaskState::Ready),
+            None => (format!("Failed: {why}"), TaskState::Failed),
+        };
+        let _ = sh.emit(&rec.id, TaskEvent::Note(note));
+        let _ = sh.set_state(&rec.id, state);
     }
     sh.live().remove(&rec.id);
     schedule(&sh);
@@ -288,17 +303,35 @@ fn refused(sh: &Shared, p: Problem) -> String {
 /// The `error` code of a refused launch, sent without a request id.
 pub(crate) const LAUNCH_REFUSED: &str = "launch_refused";
 
-/// Worktree, agent turn, stop the agent, commit, Ready.
-async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
+/// Said when a reply ends early: the task is Ready again with what it had.
+const KEPT: &str = "The task is Ready as it was before the reply. Changes the agent hadn't \
+    finished stay in its worktree for your next reply, and don't land.";
+
+/// Worktree, agent turn, stop the agent, commit, Ready. A `reply` continues a Ready task: the
+/// same worktree and conversation, and the task is Ready again however the run ends.
+async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Result<(), String> {
     let id = rec.id.as_str();
     sh.set_state(id, TaskState::Preparing)?;
-    let repo = rec.repo.clone();
-    let task = rec.id.clone();
-    let wt =
-        blocking(move || igris_workspace::create(&repo, &task, BaseChoice::LastCommit)).await?;
-    sh.store()
-        .set_worktree(id, &wt, &now())
-        .map_err(|e| e.to_string())?;
+    let prompt = reply.unwrap_or(&rec.text);
+    let wt = if reply.is_some() {
+        let (Some(path), Some(branch), Some(base)) = (
+            rec.worktree.clone(),
+            rec.branch.clone(),
+            rec.base_commit.clone(),
+        ) else {
+            return Err("the task has no worktree to continue in".into());
+        };
+        Worktree { path, branch, base }
+    } else {
+        let repo = rec.repo.clone();
+        let task = rec.id.clone();
+        let wt =
+            blocking(move || igris_workspace::create(&repo, &task, BaseChoice::LastCommit)).await?;
+        sh.store()
+            .set_worktree(id, &wt, &now())
+            .map_err(|e| e.to_string())?;
+        wt
+    };
     sh.set_state(id, TaskState::Running)?;
 
     let (etx, mut erx) = mpsc::channel(256);
@@ -326,15 +359,24 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                 .map_err(|e| e.to_string())?
         }
         AgentKind::Claude => {
-            let (cfg, task, w, model) = (
-                sh.cfg.clone(),
-                rec.id.clone(),
-                wt.clone(),
-                rec.model.clone(),
-            );
+            // The agent's own git starts from what IGris committed, so a reply's agent doesn't
+            // see its earlier work as unsaved, or undo it with a restore.
+            let start = Worktree {
+                base: rec.final_commit.clone().unwrap_or_else(|| wt.base.clone()),
+                ..wt.clone()
+            };
+            let (cfg, task, w, model) = (sh.cfg.clone(), rec.id.clone(), start, rec.model.clone());
+            let resume = match reply {
+                Some(_) => Some(
+                    rec.agent_session
+                        .clone()
+                        .ok_or("Claude Code never named its conversation")?,
+                ),
+                None => None,
+            };
             let launch = blocking(move || {
                 let host = crate::claude::Host::from_env()?;
-                crate::claude::prepare(&cfg, &host, &task, &w, model.as_deref())
+                crate::claude::prepare(&cfg, &host, &task, &w, model.as_deref(), resume.as_deref())
             })
             .await
             .map_err(|why| {
@@ -367,7 +409,7 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
     }
     agent
         .commands
-        .send(AgentCommand::Prompt(rec.text.clone()))
+        .send(AgentCommand::Prompt(prompt.to_owned()))
         .await
         .map_err(|e| e.to_string())?;
 
@@ -493,17 +535,25 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
         .await?;
     }
     let cancelled = sh.live().get(id).is_some_and(|l| l.cancelled);
-    match outcome {
-        Some(TurnOutcome::Completed | TurnOutcome::Interrupted) if cancelled => {
-            sh.set_state(id, TaskState::Stopped)
+    let stopped = || {
+        if reply.is_none() {
+            return sh.set_state(id, TaskState::Stopped);
         }
+        sh.emit(
+            id,
+            TaskEvent::Note(format!("The reply was stopped. {KEPT}")),
+        )?;
+        sh.set_state(id, TaskState::Ready)
+    };
+    match outcome {
+        Some(TurnOutcome::Completed | TurnOutcome::Interrupted) if cancelled => stopped(),
         Some(TurnOutcome::Completed) if exit_code != Some(0) => Err(match exit_code {
             Some(code) => format!("the agent reported completion but exited with code {code}"),
             None => "the agent reported completion but exited without a success status".into(),
         }),
         Some(TurnOutcome::Completed) => {
             let path = wt.path.clone();
-            let msg = commit_message(&rec.text);
+            let msg = commit_message(prompt);
             if let Some(c) = blocking(move || igris_workspace::commit(&path, &msg)).await? {
                 sh.store()
                     .set_final_commit(id, &c, &now())
@@ -516,6 +566,9 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                     id,
                     TaskEvent::Note(format!("Committed {c} on {}.", wt.branch)),
                 )?;
+                // After a reply, the old card is for the commit before it.
+                crate::land::close_card(sh, id, "igris", "replaced: the reply changed the task")
+                    .map_err(|(_, p)| format!("{} {}", p.what, p.why))?;
                 // Opened before Ready, so a client that sees Ready finds the card.
                 if let Err((_, p)) = crate::land::open_card(sh, id).await {
                     sh.emit(
@@ -531,7 +584,7 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
             }
             sh.set_state(id, TaskState::Ready)
         }
-        Some(TurnOutcome::Interrupted) => sh.set_state(id, TaskState::Stopped),
+        Some(TurnOutcome::Interrupted) => stopped(),
         Some(TurnOutcome::Failed { message }) => Err(message),
         None => Err("the agent exited before finishing its turn".into()),
     }
@@ -610,32 +663,7 @@ pub async fn handle(sh: &Arc<Shared>, msg: ClientMsg) -> Reply {
                 .collect())
         }
         ClientMsg::Export { task } => export(sh, &task),
-        ClientMsg::Message { task, text } => {
-            let mut live = sh.live();
-            let queue = live
-                .get_mut(&task)
-                .filter(|l| !l.cancelled)
-                .and_then(|l| l.messages.as_mut())
-                .ok_or_else(|| not_running(&task))?;
-            if queue.len() >= 16 {
-                return Err((
-                    "queue_full".into(),
-                    problem(
-                        "This task's follow-up queue is full.",
-                        "It already has 16 messages waiting for a turn.",
-                        "Wait for a queued turn to start, then send the message again.",
-                    ),
-                ));
-            }
-            let seq = sh
-                .emit(
-                    &task,
-                    TaskEvent::Note("Queued a follow-up for the next turn.".into()),
-                )
-                .map_err(store_err)?;
-            queue.push_back((seq, text));
-            Ok(vec![])
-        }
+        ClientMsg::Message { task, text } => message(sh, &task, text).await,
         ClientMsg::Answer { card, answer, from } => answer_card(sh, &card, answer, &from).await,
         ClientMsg::Stop { task } => stop(sh, &task).await,
         ClientMsg::Drop { task } => drop_task(sh, &task).await,
@@ -683,7 +711,7 @@ fn not_running(task: &str) -> (String, Problem) {
         "not_running".into(),
         problem(
             format!("Task {task} isn't running."),
-            "Only a running task takes messages and answers.",
+            "Only a running or Ready task takes messages, and only a running one answers.",
             "The Home task list shows its state.",
         ),
     )
@@ -865,14 +893,88 @@ async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -
     recorded.map(|()| vec![])
 }
 
+/// To a running task, a follow-up for its next turn; to a Ready one, a reply that continues it.
+async fn message(sh: &Arc<Shared>, task: &str, text: String) -> Reply {
+    let state = |sh: &Shared| sh.store().task(task).map(|t| t.state);
+    if state(sh).is_ok_and(|s| s == TaskState::Ready) {
+        // Never in the middle of a land or drop of the same task.
+        let _guard = sh.landing.lock().await;
+        if state(sh).map_err(store_err)? == TaskState::Ready {
+            sh.replies().insert(task.to_owned(), text);
+            if let Err(e) = sh.set_state(task, TaskState::Queued) {
+                sh.replies().remove(task);
+                return Err(store_err(e));
+            }
+            schedule(sh);
+            return Ok(vec![]);
+        }
+    }
+    let mut live = sh.live();
+    let queue = live
+        .get_mut(task)
+        .filter(|l| !l.cancelled)
+        .and_then(|l| l.messages.as_mut())
+        .ok_or_else(|| not_running(task))?;
+    if queue.len() >= 16 {
+        return Err((
+            "queue_full".into(),
+            problem(
+                "This task's follow-up queue is full.",
+                "It already has 16 messages waiting for a turn.",
+                "Wait for a queued turn to start, then send the message again.",
+            ),
+        ));
+    }
+    let seq = sh
+        .emit(
+            task,
+            TaskEvent::Note("Queued a follow-up for the next turn.".into()),
+        )
+        .map_err(store_err)?;
+    queue.push_back((seq, text));
+    Ok(vec![])
+}
+
+/// Takes a waiting task off the queue: Ready again if it waited with a reply, else `ended`.
+/// Returns its new state, or `None` if it isn't waiting.
+fn take_back(sh: &Shared, task: &str, ended: TaskState) -> Result<Option<TaskState>, String> {
+    let live = sh.live();
+    let state = sh.store().task(task).map_err(|e| e.to_string())?.state;
+    if live.contains_key(task) || state != TaskState::Queued {
+        return Ok(None);
+    }
+    // Taken before Ready is recorded, since a new reply may come right after; put back if
+    // that fails, since the task is then still queued.
+    let reply = sh.replies().remove(task);
+    let to = if reply.is_some() {
+        TaskState::Ready
+    } else {
+        ended
+    };
+    if let Err(e) = sh.set_state_with_live(task, to, None) {
+        if let Some(text) = reply {
+            sh.replies().entry(task.to_owned()).or_insert(text);
+        }
+        return Err(e);
+    }
+    Ok(Some(to))
+}
+
 async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
-    let state = sh.store().task(task).map_err(|_| not_found(task))?.state;
-    let agent = sh.live().get(task).map(|l| l.agent.clone());
+    sh.store().task(task).map_err(|_| not_found(task))?;
+    if take_back(sh, task, TaskState::Stopped)
+        .map_err(store_err)?
+        .is_some()
+    {
+        return Ok(vec![]);
+    }
+    // Marked and read under one lock, so both are the same run's.
+    let agent = sh.live().get_mut(task).map(|l| {
+        l.cancelled |= l.agent.is_some();
+        l.agent.clone()
+    });
     match agent {
         Some(Some(a)) => {
-            if let Some(l) = sh.live().get_mut(task) {
-                l.cancelled = true;
-            }
             let _ = a.send(AgentCommand::Stop).await;
             Ok(vec![])
         }
@@ -885,10 +987,6 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
                 "Try again in a moment.",
             ),
         )),
-        None if state == TaskState::Queued => sh
-            .set_state(task, TaskState::Stopped)
-            .map(|()| vec![])
-            .map_err(store_err),
         // Already ended: there is nothing to stop, and stopping never fails for it.
         None => Ok(vec![]),
     }
@@ -897,6 +995,11 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
 async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
     // Never in the middle of a land of the same task.
     let _guard = sh.landing.lock().await;
+    sh.store().task(task).map_err(|_| not_found(task))?;
+    // One that never ran has nothing to clean up. A reply can't come back: it needs the guard.
+    if take_back(sh, task, TaskState::Dropped).map_err(store_err)? == Some(TaskState::Dropped) {
+        return Ok(vec![]);
+    }
     let rec = sh.store().task(task).map_err(|_| not_found(task))?;
     if sh.live().contains_key(task) {
         return Err((

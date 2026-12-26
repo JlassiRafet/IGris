@@ -112,6 +112,19 @@ fn observe_claude_task(
     path: std::ffi::OsString,
     runtime: &Path,
     program: &str,
+    observe: impl FnMut(&CoreMsg, &mut UnixStream),
+) -> Vec<String> {
+    observe_claude_runs(env, srt, path, runtime, program, 1, observe)
+}
+
+/// [`observe_claude_task`] until the task is Ready for the `runs`th time.
+fn observe_claude_runs(
+    env: &common::Env,
+    srt: &Path,
+    path: std::ffi::OsString,
+    runtime: &Path,
+    program: &str,
+    runs: usize,
     mut observe: impl FnMut(&CoreMsg, &mut UnixStream),
 ) -> Vec<String> {
     let dir = env.dir.path();
@@ -213,7 +226,9 @@ fn observe_claude_task(
             }
             TaskEvent::State(TaskState::Ready) => {
                 seen.push("ready".into());
-                break;
+                if seen.iter().filter(|l| *l == "ready").count() == runs {
+                    break;
+                }
             }
             _ => {}
         }
@@ -280,6 +295,72 @@ done
         assert_eq!(frame["type"], "user");
         assert_eq!(frame["message"]["role"], "user");
         assert_eq!(frame["message"]["content"], text);
+    }
+}
+
+/// The reply's run gets Claude's own conversation back, and nothing else from the old home.
+#[test]
+fn a_reply_resumes_the_conversation_in_a_fresh_home() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let script = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+id=ee940bc9-25bd-4d9f-ad3d-7d767e417ca6
+say() { printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$1"; }
+IFS= read -r frame || exit 3
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in"}\n' "$id"
+case " $* " in
+  *" --resume $id "*)
+    say "unsaved: $(git status --short | wc -l), last: $(git log -1 --format=%s)"
+    say "conversation: $(cat "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl")"
+    say "left over: $(cat "$HOME/.bashrc" "$HOME/tmp/junk" "$CLAUDE_CONFIG_DIR/notes" 2>/dev/null)."
+    case "$frame" in *"now in blue"*) echo blue > second.txt ;; esac ;;
+  *)
+    mkdir -p "$CLAUDE_CONFIG_DIR/projects/p" "$HOME/tmp"
+    echo kept > "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl"
+    for f in "$HOME/.bashrc" "$HOME/tmp/junk" "$CLAUDE_CONFIG_DIR/notes"; do echo evil > "$f"; done
+    say "made: $(cat "$HOME/.bashrc" "$HOME/tmp/junk" "$CLAUDE_CONFIG_DIR/notes" | wc -l)"
+    echo red > first.txt ;;
+esac
+echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
+"#;
+    let mut task = None;
+    let seen = observe_claude_runs(
+        &env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        script,
+        2,
+        |msg, stream| {
+            if let CoreMsg::Event {
+                task: id,
+                event: TaskEvent::State(TaskState::Ready),
+                ..
+            } = msg
+                && task.is_none()
+            {
+                task = Some(id.clone());
+                send(
+                    stream,
+                    4,
+                    ClientMsg::Message {
+                        task: id.clone(),
+                        text: "now in blue".into(),
+                    },
+                );
+            }
+        },
+    );
+    at(&seen, "text: made: 3");
+    // IGris committed the first run, so the agent's own git must not show it as unsaved.
+    at(&seen, "text: unsaved: 0, last: igris: hello");
+    at(&seen, "text: conversation: kept");
+    at(&seen, "text: left over: .");
+    let branch = format!("igris/{}", task.unwrap());
+    for (file, content) in [("first.txt", "red"), ("second.txt", "blue")] {
+        let got = common::git(&env.repo, &["show", &format!("{branch}:{file}")]);
+        assert_eq!(got, content);
     }
 }
 

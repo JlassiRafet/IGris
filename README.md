@@ -55,6 +55,8 @@ $ igris
 
 In a running task's tab, type a follow-up and press Enter. The core queues up to 16 messages in order. Each starts a new turn in the same session after the previous turn succeeds. The task log records when a message is queued and when its turn starts. Stopping the task discards any waiting messages.
 
+When the task is Ready, type a reply in its tab to continue it: answer the agent's question, or ask for a change after reading the diff. Claude Code picks up the same conversation in the same worktree, and a new land card shows the whole change. If the reply fails or you stop it, the task is Ready again with the commit it had.
+
 The agent works in its own git worktree under `.igris/worktrees/` (which IGris adds to `.git/info/exclude`), and IGris commits its change to a new branch. Your checkout is left as it was until you land.
 
 **Don't run git inside a task's worktree.** Its files are the agent's, and an agent can leave a repo there whose settings run commands when you run git in that folder. IGris's own git never reads them, and after each run IGris removes the repos it finds, but that is best effort. Look at a task's changes through IGris (or `git log -p igris/<task>` in your own checkout), and consider `git config --global safe.bareRepository explicit`.

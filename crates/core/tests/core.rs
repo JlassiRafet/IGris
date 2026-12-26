@@ -872,6 +872,247 @@ async fn the_worktree_is_cleaned_even_when_the_cards_cant_be_closed() {
     assert!(!git_dir.exists(), "the agent's repo was left behind");
 }
 
+/// Stops the core `c` talks to and starts another on the same data.
+async fn restart(e: &Env, c: &mut Client) {
+    c.call(ClientMsg::Shutdown { keep_tasks: false }).await;
+    // The old core releases its lock and socket as it stops.
+    let mut core = None;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(k) = Core::bind(e.cfg.clone()).await {
+            core = Some(k);
+            break;
+        }
+    }
+    tokio::spawn(core.expect("the core didn't restart").run());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_waiting_for_a_slot_can_be_taken_back_or_dropped() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (_, mut c, keep, card) = ready_task(&e, "keep").await;
+    let (_, _, gone, _) = ready_task(&e, "gone").await;
+    next_run(&e, &a("p1"));
+    let mut busy = vec![];
+    for t in ["one", "two"] {
+        busy.push(task_of(&c.call(start(&e.repo, t)).await).id);
+    }
+    for id in [&keep, &gone] {
+        c.call(reply(id, "more")).await;
+    }
+    c.call(ClientMsg::Stop { task: keep.clone() }).await;
+    c.call(ClientMsg::Drop { task: gone.clone() }).await;
+    // The slots come free: neither task may run again.
+    for id in &busy {
+        while c
+            .try_call(ClientMsg::Stop { task: id.clone() })
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    assert_eq!(store.task(&keep).unwrap().state, TaskState::Ready);
+    assert_eq!(store.task(&gone).unwrap().state, TaskState::Dropped);
+    c.call(land(&keep, &card.commit)).await;
+}
+
+/// A core that died between closing the old land card and opening the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ready_task_without_its_land_card_gets_one_at_start() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (_, mut c, id, _) = ready_task(&e, "lost its card").await;
+    rusqlite::Connection::open(e.cfg.paths.db())
+        .unwrap()
+        .execute(
+            "UPDATE cards SET answer = 'deny', answered_by = 'igris'",
+            [],
+        )
+        .unwrap();
+    restart(&e, &mut c).await;
+    let card = card_after_start(&e, &id).await;
+    let mut c = Client::connect(&e.cfg).await;
+    c.call(land(&id, &card.commit)).await;
+}
+
+/// The task's land card as a client that connects now gets it: in the backlog or just after.
+async fn card_after_start(e: &Env, id: &str) -> LandCard {
+    let mut sub = Client::connect(&e.cfg).await;
+    let backlog = sub
+        .call(ClientMsg::Subscribe {
+            task: None,
+            since_seq: 0,
+        })
+        .await;
+    match backlog.iter().find_map(|m| land_card(m, id)) {
+        Some(card) => card,
+        None => timeout(Duration::from_secs(5), next_card(&mut sub, id))
+            .await
+            .expect("no land card"),
+    }
+}
+
+/// A core that died after committing a task's first change, before it recorded the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_the_last_core_didnt_record_can_land_after_a_restart() {
+    let e = env(NOTHING);
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "only asked")).await).id;
+    until_state(&mut c, TaskState::Ready).await;
+    let wt = e.repo.join(".igris/worktrees").join(&id);
+    std::fs::write(wt.join("late.txt"), "late\n").unwrap();
+    git(&wt, &["add", "late.txt"]);
+    git(&wt, &["commit", "-q", "-m", "late"]);
+    restart(&e, &mut c).await;
+    let card = card_after_start(&e, &id).await;
+    let mut c = Client::connect(&e.cfg).await;
+    c.call(land(&id, &card.commit)).await;
+    assert!(e.repo.join("late.txt").exists());
+}
+
+/// A reply stays with its waiting task when taking it back fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_survives_a_stop_that_couldnt_be_recorded() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (_, mut c, id, first) = ready_task(&e, "first").await;
+    next_run(&e, &a("p1"));
+    let mut busy = vec![];
+    for t in ["one", "two"] {
+        busy.push(task_of(&c.call(start(&e.repo, t)).await).id);
+    }
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    for b in &busy {
+        while store.task(b).unwrap().state != TaskState::NeedsYou {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    next_run(
+        &e,
+        r#"{"write": {"path": "more.txt", "content": "more\n"}}"#,
+    );
+    c.call(reply(&id, "more")).await;
+    let db = rusqlite::Connection::open(e.cfg.paths.db()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF state ON tasks
+         BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+    )
+    .unwrap();
+    c.try_call(ClientMsg::Stop { task: id.clone() })
+        .await
+        .unwrap_err();
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    c.call(ClientMsg::Stop {
+        task: busy[0].clone(),
+    })
+    .await;
+    timeout(Duration::from_secs(10), async {
+        while store.task(&id).unwrap().state != TaskState::Ready {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the reply never ran");
+    let log = git(
+        &e.repo,
+        &["log", "-2", "--format=%s", &format!("igris/{id}")],
+    );
+    assert_eq!(log, "igris: more\nigris: first");
+    assert_ne!(
+        first.task_commit,
+        store.task(&id).unwrap().final_commit.unwrap()
+    );
+}
+
+/// What the fake agent does the next time it runs.
+fn next_run(e: &Env, recording: &str) {
+    std::fs::write(e.cfg.fake_recording.as_ref().unwrap(), recording).unwrap();
+}
+
+fn reply(task: &str, text: &str) -> ClientMsg {
+    ClientMsg::Message {
+        task: task.into(),
+        text: text.into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_continues_a_ready_task_and_lands_the_whole_change() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (mut sub, mut c, id, first) = ready_task(&e, "first part").await;
+    next_run(
+        &e,
+        r#"{"write": {"path": "more.txt", "content": "more\n"}}"#,
+    );
+    c.call(reply(&id, "now the second part")).await;
+    let second = next_card(&mut sub, &id).await;
+    until_state(&mut c, TaskState::Ready).await;
+
+    assert_ne!(first.task_commit, second.task_commit);
+    let cards = cards_in_db(&e.cfg, &id, "land");
+    assert_eq!(cards.len(), 2);
+    assert_eq!(
+        cards[0].2.as_deref(),
+        Some("igris"),
+        "the old card is closed"
+    );
+    assert_eq!(cards[1].1, None, "the new card is open");
+    assert_eq!(
+        c.try_call(land(&id, &first.commit)).await.unwrap_err(),
+        "stale"
+    );
+    c.call(land(&id, &second.commit)).await;
+    for f in ["out.txt", "more.txt"] {
+        assert!(e.repo.join(f).exists(), "{f} didn't land");
+    }
+    let log = git(&e.repo, &["log", "--format=%s", &second.task_commit]);
+    assert_eq!(
+        log.lines().take(2).collect::<Vec<_>>(),
+        ["igris: now the second part", "igris: first part"]
+    );
+}
+
+/// A reply can fail or be stopped; the commit that was ready before it must stay landable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_fails_or_is_stopped_leaves_the_task_ready() {
+    for (recording, stop) in [("not a recording", false), (&*a("p1"), true)] {
+        let e = env(SLOW);
+        start_core(&e.cfg).await;
+        let (mut sub, mut c, id, card) = ready_task(&e, "good work").await;
+        next_run(&e, recording);
+        c.call(reply(&id, "and more")).await;
+        if stop {
+            until_state(&mut c, TaskState::NeedsYou).await;
+            assert_eq!(
+                c.try_call(land(&id, &card.commit)).await.unwrap_err(),
+                "not_ready",
+                "nothing lands while the agent works"
+            );
+            c.call(ClientMsg::Stop { task: id.clone() }).await;
+        }
+        loop {
+            if let CoreMsg::Event {
+                event: TaskEvent::State(s),
+                ..
+            } = sub.recv().await.expect("closed")
+            {
+                assert!(!igris_store::is_end_state(s), "{s:?} ended the task");
+                if s == TaskState::Ready {
+                    break;
+                }
+            }
+        }
+        c.call(land(&id, &card.commit)).await;
+        assert!(e.repo.join("out.txt").exists());
+    }
+}
+
 impl Client {
     /// Like `call`, but returns the error's code instead of panicking.
     async fn try_call(&mut self, msg: ClientMsg) -> Result<Vec<CoreMsg>, String> {
@@ -1390,17 +1631,7 @@ async fn a_ready_task_and_its_card_survive_a_restart_then_land() {
     let e = env(SLOW);
     start_core(&e.cfg).await;
     let (_sub, mut c, id, card) = ready_task(&e, "survives").await;
-    c.call(ClientMsg::Shutdown { keep_tasks: false }).await;
-    // The old core releases its lock and socket as it stops.
-    let mut core = None;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Ok(k) = Core::bind(e.cfg.clone()).await {
-            core = Some(k);
-            break;
-        }
-    }
-    tokio::spawn(core.expect("the core didn't restart").run());
+    restart(&e, &mut c).await;
 
     let mut old = Client::raw(&e.cfg).await;
     old.send(ClientMsg::Hello {
@@ -1636,6 +1867,7 @@ async fn refusals_never_send_the_user_to_open_igris() {
     let mut c = Client::connect(&e.cfg).await;
     let id = task_of(&c.call(start(&e.repo, "ends")).await).id;
     until_state(&mut c, TaskState::Ready).await;
+    c.call(ClientMsg::Drop { task: id.clone() }).await;
     for msg in [
         ClientMsg::Message {
             task: id.clone(),

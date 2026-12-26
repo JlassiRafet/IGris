@@ -164,6 +164,35 @@ fn recover_interrupts_only_unfinished_tasks() {
 }
 
 #[test]
+fn recovery_returns_a_task_that_was_ready_before_to_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&db(&dir)).unwrap();
+    // The core stopped while the agent worked on a reply to a Ready task.
+    s.insert_task(&new_task("replied", AgentKind::Claude))
+        .unwrap();
+    s.append_event("replied", T0, &TaskEvent::State(TaskState::Ready))
+        .unwrap();
+    s.set_state("replied", TaskState::Running, T0).unwrap();
+    let card = Card {
+        id: "replied:1".into(),
+        task: "replied".into(),
+        kind: CardKind::Risk,
+    };
+    s.open_card(&card, T0).unwrap();
+
+    assert!(s.recover(T1).unwrap().is_empty());
+    let t = s.task("replied").unwrap();
+    assert_eq!((t.state, t.ended_at), (TaskState::Ready, None));
+    assert_eq!(s.open_cards("replied").unwrap(), [card]);
+    let events = s.events_since("replied", 1).unwrap();
+    assert!(
+        matches!(&events[0].event, TaskEvent::Note(n) if n.contains("Send it again")),
+        "{events:?}"
+    );
+    assert_eq!(events[1].event, TaskEvent::State(TaskState::Ready));
+}
+
+#[test]
 fn recovery_closes_pending_cards_and_records_the_interruption_once() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(&db(&dir)).unwrap();

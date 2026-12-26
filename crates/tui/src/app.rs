@@ -199,6 +199,9 @@ impl Model {
 
     fn placeholder(&self) -> &'static str {
         match self.active {
+            Some(_) if self.active_state() == Some(TaskState::Ready) => {
+                "Reply to continue this task…"
+            }
             Some(_) if self.can_message() => "Message this task…",
             Some(_) => "This task isn't running.",
             None => HOME_PLACEHOLDER,
@@ -242,11 +245,11 @@ impl Model {
         self.active_state().is_some_and(going)
     }
 
-    /// Enter can message the shown task: only its running agent takes messages.
+    /// Enter can message the shown task: a running agent, or a Ready task it continues.
     pub fn can_message(&self) -> bool {
         matches!(
             self.active_state(),
-            Some(TaskState::Running | TaskState::NeedsYou)
+            Some(TaskState::Running | TaskState::NeedsYou | TaskState::Ready)
         )
     }
 
@@ -1623,6 +1626,33 @@ pub mod tests {
         assert!(m.can_stop(), "a running task can stop");
         esc(&mut m);
         assert!(esc(&mut m).is_some());
+    }
+
+    #[test]
+    fn a_ready_task_takes_a_reply_and_its_land_card_waits_for_the_answer() {
+        let id = "fix-login-9f3c";
+        let state = |m: &mut Model, s| {
+            update(m, Msg::from(CoreMsg::Task(summary(id, s, None, 0))));
+        };
+        let mut m = on_task_tab();
+        state(&mut m, TaskState::Ready);
+        update(&mut m, Msg::from(CoreMsg::Card(land_card(id, &[], 3))));
+        assert_eq!(crate::cards::visible(&m).len(), 1);
+        assert_eq!(m.input.placeholder_text(), "Reply to continue this task…");
+        typed(&mut m, "also rename it");
+        assert_eq!(
+            press(&mut m, KeyCode::Enter, KeyModifiers::NONE),
+            Some(Cmd::Send(ClientMsg::Message {
+                task: id.into(),
+                text: "also rename it".into(),
+            }))
+        );
+        for working in [TaskState::Queued, TaskState::Running] {
+            state(&mut m, working);
+            assert!(crate::cards::visible(&m).is_empty(), "{working:?}");
+        }
+        state(&mut m, TaskState::Ready);
+        assert_eq!(crate::cards::visible(&m).len(), 1);
     }
 
     #[test]
