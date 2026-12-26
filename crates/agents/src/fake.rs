@@ -88,6 +88,7 @@ impl Adapter for Fake {
 /// Why the replay ended early.
 enum Halt {
     Stopped,
+    Exited(Option<i32>),
     /// The core went away (both channels closed).
     Gone,
     Failed(String),
@@ -115,6 +116,7 @@ async fn run(steps: Vec<Step>, root: Root, mut rx: Receiver<AgentCommand>, tx: S
                 Some(1)
             }
             Err(Halt::Gone) => return,
+            Err(Halt::Exited(code)) => code,
         },
     };
     let _ = tx.send(AgentEvent::Exited { code: exit }).await;
@@ -178,6 +180,7 @@ async fn replay(
                     }
                 }
             }
+            Step::Event(AgentEvent::Exited { code }) => return Err(Halt::Exited(*code)),
             Step::Event(e) => {
                 ended |= matches!(e, AgentEvent::TurnEnded { .. });
                 send(e.clone()).await?;
