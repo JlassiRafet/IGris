@@ -125,27 +125,38 @@ impl Shared {
     }
 
     pub(crate) fn set_state(&self, task: &str, state: TaskState) -> Result<(), String> {
+        let live = self.live();
+        self.set_state_with_live(task, state, live.get(task))
+    }
+
+    // Callers hold the live lock so permission decisions and other state changes stay ordered.
+    fn set_state_with_live(
+        &self,
+        task: &str,
+        state: TaskState,
+        live: Option<&Live>,
+    ) -> Result<(), String> {
         self.store()
             .set_state(task, state, &now())
             .map_err(|e| e.to_string())?;
         self.emit(task, TaskEvent::State(state))?;
-        if let Ok(s) = self.summary(task) {
-            let _ = self.tx.send(CoreMsg::Task(s));
+        let record = self.store().task(task);
+        if let Ok(r) = record {
+            let _ = self.tx.send(CoreMsg::Task(summary(&r, elapsed_ms(live))));
         }
         Ok(())
     }
 
     pub fn summary(&self, task: &str) -> Result<TaskSummary, String> {
         let r = self.store().task(task).map_err(|e| e.to_string())?;
-        let elapsed = self
-            .live()
-            .get(task)
-            .map(|l| l.started.elapsed().as_millis());
-        Ok(summary(
-            &r,
-            elapsed.map_or(0, |ms| u64::try_from(ms).unwrap_or(u64::MAX)),
-        ))
+        Ok(summary(&r, elapsed_ms(self.live().get(task))))
     }
+}
+
+fn elapsed_ms(live: Option<&Live>) -> u64 {
+    live.map_or(0, |l| {
+        u64::try_from(l.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    })
 }
 
 fn summary(r: &TaskRecord, elapsed_ms: u64) -> TaskSummary {
@@ -363,17 +374,18 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                         .map_err(|e| e.to_string())?;
                     continue;
                 }
-                if let Some(l) = sh.live().get_mut(id) {
-                    l.cards.insert(
-                        card.id.clone(),
-                        Pending {
-                            request: req.id,
-                            key,
-                        },
-                    );
-                }
+                let mut live = sh.live();
+                let l = live.get_mut(id).ok_or("the task is no longer running")?;
+                let card_id = card.id.clone();
                 sh.open_card(card)?;
-                sh.set_state(id, TaskState::NeedsYou)?;
+                l.cards.insert(
+                    card_id,
+                    Pending {
+                        request: req.id,
+                        key,
+                    },
+                );
+                sh.set_state_with_live(id, TaskState::NeedsYou, Some(l))?;
             }
             AgentEvent::TurnEnded { outcome: o } => {
                 outcome = Some(o);
@@ -681,14 +693,11 @@ async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -
     if let Some(c) = auto {
         return crate::land::approve(sh, &c, answer, from);
     }
-    let (task, pending, agent) = {
+    let (task, agent) = {
         let live = sh.live();
         live.iter()
-            .find_map(|(t, l)| {
-                l.cards
-                    .get(card)
-                    .map(|r| (t.clone(), r.clone(), l.agent.clone()))
-            })
+            .find(|(_, l)| l.cards.contains_key(card))
+            .map(|(t, l)| (t.clone(), l.agent.clone()))
             .ok_or_else(|| {
                 (
                     "no_card".into(),
@@ -700,47 +709,55 @@ async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -
                 )
             })?
     };
-    // shortcut: "who" is the local user until remote clients exist.
-    if !sh
-        .store()
-        .answer_card(card, answer, "user", from, &now())
-        .map_err(store_err)?
-    {
-        return Err((
+    let agent = agent.ok_or_else(|| not_running(&task))?;
+    // Reserve capacity before taking the lock. Record the decision before the agent can act on it.
+    let permit = agent.reserve().await.map_err(|_| not_running(&task))?;
+    let answered = || {
+        (
             "answered".into(),
             problem(
                 "That card was already answered.",
                 "Each card takes one answer.",
                 "Nothing to do.",
             ),
-        ));
-    }
-    if answer == Answer::AllowForTask {
-        // Stored before the agent hears the answer, so its next identical request finds it.
-        sh.store().allow(&task, &pending.key).map_err(store_err)?;
-    }
-    if let Some(l) = sh.live().get_mut(&task) {
-        l.cards.remove(card);
-        l.cancelled |= answer == Answer::DenyAndCancel;
-        if answer == Answer::AllowForTask {
-            l.remembered.insert(pending.key.clone(), card.to_owned());
+        )
+    };
+    {
+        let mut live = sh.live();
+        let l = live.get_mut(&task).ok_or_else(|| not_running(&task))?;
+        let pending = l.cards.get(card).cloned().ok_or_else(answered)?;
+        let state = sh.store().task(&task).map_err(store_err)?.state;
+        if l.cancelled || state != TaskState::NeedsYou {
+            return Err(not_running(&task));
         }
-    }
-    let _ = sh.tx.send(CoreMsg::CardClosed {
-        card: card.to_owned(),
-    });
-    let agent = agent.ok_or_else(|| not_running(&task))?;
-    agent
-        .send(AgentCommand::Answer {
+        // shortcut: "who" is the local user until remote clients exist.
+        if !sh
+            .store()
+            .answer_card(card, answer, "user", from, &now())
+            .map_err(store_err)?
+        {
+            return Err(answered());
+        }
+        if answer == Answer::AllowForTask {
+            sh.store().allow(&task, &pending.key).map_err(store_err)?;
+            l.remembered.insert(pending.key, card.to_owned());
+        }
+        l.cards.remove(card);
+        l.cancelled = answer == Answer::DenyAndCancel;
+        let _ = sh.tx.send(CoreMsg::CardClosed {
+            card: card.to_owned(),
+        });
+        if !l.cancelled && l.cards.is_empty() {
+            sh.set_state_with_live(&task, TaskState::Running, Some(l))
+                .map_err(store_err)?;
+        }
+        permit.send(AgentCommand::Answer {
             request_id: pending.request,
             answer,
-        })
-        .await
-        .map_err(|_| not_running(&task))?;
+        });
+    }
     if answer == Answer::DenyAndCancel {
         let _ = agent.send(AgentCommand::Stop).await;
-    } else {
-        sh.set_state(&task, TaskState::Running).map_err(store_err)?;
     }
     Ok(vec![])
 }
