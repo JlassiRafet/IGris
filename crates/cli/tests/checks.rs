@@ -162,6 +162,7 @@ fn a_test_that_exits_with_its_own_code_blocks_landing() {
         return;
     };
     let mut result = None;
+    let mut card = None;
     let mut land_error = None;
     for line in BufReader::new(socket.try_clone().unwrap()).lines() {
         match serde_json::from_str::<CoreMsg>(&line.unwrap()).unwrap() {
@@ -169,20 +170,28 @@ fn a_test_that_exits_with_its_own_code_blocks_landing() {
                 event: TaskEvent::Check { phase, result: r },
                 ..
             } if phase == "final" => result = Some((r.state, r.exit_code)),
-            CoreMsg::Card(card) => {
-                if let CardKind::Land { commit, .. } = card.kind {
-                    common::git(&env.repo, &["restore", "src/lib.rs"]);
-                    let (task, anyway) = (card.task, false);
-                    send(
-                        &mut socket,
-                        4,
-                        ClientMsg::Land {
-                            task,
-                            commit,
-                            anyway,
-                        },
-                    );
-                }
+            CoreMsg::Card(value) if matches!(value.kind, CardKind::Land { .. }) => {
+                card = Some(value)
+            }
+            // The card is sent before Ready, and a land before Ready is refused as such.
+            CoreMsg::Event {
+                event: TaskEvent::State(TaskState::Ready),
+                ..
+            } => {
+                let card = card.take().expect("land card before Ready");
+                let CardKind::Land { commit, .. } = card.kind else {
+                    unreachable!()
+                };
+                common::git(&env.repo, &["restore", "src/lib.rs"]);
+                send(
+                    &mut socket,
+                    4,
+                    ClientMsg::Land {
+                        task: card.task,
+                        commit,
+                        anyway: false,
+                    },
+                );
             }
             CoreMsg::Error {
                 id: Some(4), code, ..
