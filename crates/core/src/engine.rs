@@ -2,7 +2,7 @@
 //! Every event goes to the database first, then to subscribers, under one lock, so a
 //! subscriber sees events in `seq` order and exactly what was stored.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -35,6 +35,9 @@ struct Live {
     kind: AgentKind,
     started: Instant,
     agent: Option<mpsc::Sender<AgentCommand>>,
+    /// Accepted next-turn prompts, paired with the event that recorded each submission.
+    /// Closing admission and choosing the next turn both happen under the live-task lock.
+    messages: Option<VecDeque<(u64, String)>>,
     /// Open permission cards by card id.
     cards: HashMap<String, Pending>,
     /// "Allow for this task" answers: key → the card that gave it.
@@ -97,6 +100,35 @@ impl Shared {
 
     fn live(&self) -> MutexGuard<'_, HashMap<TaskId, Live>> {
         self.live.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn next_message(&self, task: &str, completed: bool) -> Result<Option<String>, String> {
+        let mut live = self.live();
+        let Some(l) = live.get_mut(task) else {
+            return Ok(None);
+        };
+        let Some(queue) = l.messages.as_mut() else {
+            return Ok(None);
+        };
+        if completed
+            && !l.cancelled
+            && let Some((seq, text)) = queue.pop_front()
+        {
+            self.emit(
+                task,
+                TaskEvent::Note(format!("Starting the follow-up from event {seq}.")),
+            )?;
+            return Ok(Some(text));
+        }
+        let remaining = queue.len();
+        l.messages = None;
+        if remaining != 0 {
+            self.emit(
+                task,
+                TaskEvent::Note(format!("{remaining} queued follow-up(s) were left unsent.")),
+            )?;
+        }
+        Ok(None)
     }
 
     /// Stores the event and sends it to subscribers. Returns its seq.
@@ -214,6 +246,7 @@ pub fn schedule(sh: &Arc<Shared>) {
                 kind: rec.agent.clone(),
                 started: Instant::now(),
                 agent: None,
+                messages: None,
                 cards: HashMap::new(),
                 remembered: HashMap::new(),
                 cancelled: false,
@@ -228,6 +261,10 @@ async fn drive(sh: Arc<Shared>, rec: TaskRecord) {
         let why = match sh.close_permission_cards(&rec.id) {
             Err(error) => format!("{why}; could not close pending permissions: {error}"),
             Ok(()) => why,
+        };
+        let why = match sh.next_message(&rec.id, false) {
+            Err(error) => format!("{why}; could not record pending follow-ups: {error}"),
+            Ok(_) => why,
         };
         let _ = sh.emit(&rec.id, TaskEvent::Note(format!("Failed: {why}")));
         let _ = sh.set_state(&rec.id, TaskState::Failed);
@@ -316,12 +353,17 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                 .await
                 .map_err(|p| refused(sh, p))?;
             sh.emit(id, TaskEvent::Note(checked))?;
-            crate::claude::spawn(launch, etx)
+            let shared = sh.clone();
+            let task = rec.id.clone();
+            crate::claude::spawn(launch, etx, move |completed| {
+                shared.next_message(&task, completed)
+            })
         }
         ref other => return Err(format!("the {other:?} agent arrives in a later version")),
     };
     if let Some(l) = sh.live().get_mut(id) {
         l.agent = Some(agent.commands.clone());
+        l.messages = Some(VecDeque::new());
     }
     agent
         .commands
@@ -407,6 +449,16 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
                 sh.set_state_with_live(id, TaskState::NeedsYou, Some(l))?;
             }
             AgentEvent::TurnEnded { outcome: o } => {
+                if rec.agent == AgentKind::Fake
+                    && let Some(text) = sh.next_message(id, o == TurnOutcome::Completed)?
+                {
+                    agent
+                        .commands
+                        .send(AgentCommand::Prompt(text))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                }
                 outcome = Some(o);
                 // IGris stops the builder before it commits.
                 let _ = agent.commands.send(AgentCommand::Stop).await;
@@ -416,6 +468,7 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord) -> Result<(), String> {
         }
     };
     sh.close_permission_cards(id)?;
+    sh.next_message(id, false)?;
     // After every run, failed ones too: nothing the agent left may lead a person's git into
     // its repos. If that can't be done, nothing is committed.
     let path = wt.clone();
@@ -558,15 +611,29 @@ pub async fn handle(sh: &Arc<Shared>, msg: ClientMsg) -> Reply {
         }
         ClientMsg::Export { task } => export(sh, &task),
         ClientMsg::Message { task, text } => {
-            let agent = sh
-                .live()
-                .get(&task)
-                .and_then(|l| l.agent.clone())
+            let mut live = sh.live();
+            let queue = live
+                .get_mut(&task)
+                .filter(|l| !l.cancelled)
+                .and_then(|l| l.messages.as_mut())
                 .ok_or_else(|| not_running(&task))?;
-            agent
-                .send(AgentCommand::Prompt(text))
-                .await
-                .map_err(|_| not_running(&task))?;
+            if queue.len() >= 16 {
+                return Err((
+                    "queue_full".into(),
+                    problem(
+                        "This task's follow-up queue is full.",
+                        "It already has 16 messages waiting for a turn.",
+                        "Wait for a queued turn to start, then send the message again.",
+                    ),
+                ));
+            }
+            let seq = sh
+                .emit(
+                    &task,
+                    TaskEvent::Note("Queued a follow-up for the next turn.".into()),
+                )
+                .map_err(store_err)?;
+            queue.push_back((seq, text));
             Ok(vec![])
         }
         ClientMsg::Answer { card, answer, from } => answer_card(sh, &card, answer, &from).await,

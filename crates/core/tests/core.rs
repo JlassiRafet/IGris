@@ -1493,6 +1493,34 @@ async fn refusal(c: &mut Client, msg: ClientMsg) -> Problem {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_task_discards_its_bounded_queue_of_follow_ups() {
+    let e = env(&a("p1"));
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "waiting for permission")).await).id;
+    until_state(&mut c, TaskState::NeedsYou).await;
+    let message = || ClientMsg::Message {
+        task: id.clone(),
+        text: "one more change".into(),
+    };
+    for _ in 0..16 {
+        c.call(message()).await;
+    }
+    assert_eq!(c.try_call(message()).await.unwrap_err(), "queue_full");
+    c.call(ClientMsg::Stop { task: id.clone() }).await;
+    until_state(&mut c, TaskState::Stopped).await;
+    assert_eq!(c.try_call(message()).await.unwrap_err(), "not_running");
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    let history = store.events_since(&id, 0).unwrap();
+    assert!(history.iter().any(|e| matches!(&e.event,
+        TaskEvent::Note(n) if n.contains("16 queued") && n.contains("unsent")
+    )));
+    assert!(!history.iter().any(|e| matches!(&e.event,
+        TaskEvent::Note(n) if n.starts_with("Starting the follow-up")
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stopping_a_task_that_already_ended_is_not_an_error() {
     let e = env(NOTHING);
     start_core(&e.cfg).await;
