@@ -448,13 +448,41 @@ fn problems(r: &Report) -> String {
 }
 
 /// Starts the agent's side: Claude launches on the first `Prompt`.
-pub(crate) fn spawn(launch: Launch, events: mpsc::Sender<AgentEvent>) -> AgentHandle {
+pub(crate) fn spawn(
+    launch: Launch,
+    events: mpsc::Sender<AgentEvent>,
+    next_message: impl Fn(bool) -> Result<Option<String>, String> + Send + 'static,
+) -> AgentHandle {
     let (commands, rx) = mpsc::channel(16);
-    tokio::spawn(run(launch, rx, events));
+    tokio::spawn(run(launch, rx, events, next_message));
     AgentHandle { commands }
 }
 
-async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<AgentEvent>) {
+async fn write_prompt(
+    stdin: &mut Option<tokio::process::ChildStdin>,
+    text: &str,
+) -> Result<(), String> {
+    let input = stdin.as_mut().ok_or("Claude Code's input is closed")?;
+    let mut line = json!({
+        "type": "user",
+        "message": { "role": "user", "content": text },
+        "session_id": "default",
+        "parent_tool_use_id": null,
+    })
+    .to_string();
+    line.push('\n');
+    tokio::time::timeout(EXIT_WAIT, input.write_all(line.as_bytes()))
+        .await
+        .map_err(|_| "timed out writing the prompt to Claude Code".to_owned())?
+        .map_err(|e| format!("could not write the prompt to Claude Code: {e}"))
+}
+
+async fn run(
+    l: Launch,
+    mut rx: mpsc::Receiver<AgentCommand>,
+    tx: mpsc::Sender<AgentEvent>,
+    next_message: impl Fn(bool) -> Result<Option<String>, String>,
+) {
     let prompt = loop {
         match rx.recv().await {
             Some(AgentCommand::Prompt(p)) => break p,
@@ -498,9 +526,7 @@ async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<A
         }
     };
     // The prompt goes in on stdin, never as an argument.
-    if let Some(mut stdin) = g.child().stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes()).await;
-    }
+    let mut stdin = g.child().stdin.take();
     let stdout = g.child().stdout.take();
     let stderr = g.child().stderr.take();
     let tail = tokio::spawn(async move {
@@ -525,7 +551,11 @@ async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<A
     let exit_timer = tokio::time::sleep(EXIT_WAIT);
     tokio::pin!(exit_timer);
     let mut stopped = false;
+    let input_error = write_prompt(&mut stdin, &prompt).await.err();
     let failure = 'stream: loop {
+        if input_error.is_some() {
+            break input_error;
+        }
         tokio::select! {
             () = &mut exit_timer, if result.is_some() => {
                 break Some("Claude Code did not exit after its result".to_owned());
@@ -540,9 +570,21 @@ async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<A
                     Ok(evs) => {
                         for ev in evs {
                             if let AgentEvent::TurnEnded { outcome } = ev {
-                                if result.replace(outcome).is_some() {
+                                if result.is_some() {
                                     break 'stream Some("Claude Code sent more than one result".to_owned());
                                 }
+                                match next_message(outcome == TurnOutcome::Completed) {
+                                    Ok(Some(text)) => {
+                                        if let Err(error) = write_prompt(&mut stdin, &text).await {
+                                            break 'stream Some(error);
+                                        }
+                                        continue;
+                                    }
+                                    Err(why) => break 'stream Some(why),
+                                    Ok(None) => {}
+                                }
+                                drop(stdin.take());
+                                result = Some(outcome);
                                 exit_timer.as_mut().reset(tokio::time::Instant::now() + EXIT_WAIT);
                             } else if tx.send(ev).await.is_err() {
                                 stopped = true;
@@ -570,7 +612,7 @@ async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<A
                     };
                     let _ = watch.answer(&request_id, allow, message);
                 }
-                Some(AgentCommand::Prompt(_)) => {}
+                Some(AgentCommand::Prompt(_)) => break Some("unexpected prompt outside the task queue".into()),
                 Some(AgentCommand::Stop) | None => {
                     stopped = true;
                     break None;
@@ -578,6 +620,7 @@ async fn run(l: Launch, mut rx: mpsc::Receiver<AgentCommand>, tx: mpsc::Sender<A
             },
         }
     };
+    drop(stdin);
     let status = if stopped || failure.is_some() {
         g.stop().await.map(Ok)
     } else {
@@ -872,7 +915,8 @@ mod tests {
 
     const STAND_IN: &str = r#"#!/bin/bash
 if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
-prompt=$(cat)
+IFS= read -r frame || exit 3
+prompt=$(printf '%s' "$frame" | sed -n 's/.*"content":"\([^"]*\)".*/\1/p')
 prev=""; mb=""
 for a in "$@"; do
   [ "$prev" = "--mcp-config" ] && mb=$(printf '%s' "$a" | sed -n 's/.*"--mailbox","\([^"]*\)".*/\1/p')
@@ -995,7 +1039,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
             .env
             .push(("OUTSIDE_TARGET".into(), s.root.join("repo/README").into()));
         let (tx, mut rx) = mpsc::channel(64);
-        let agent = spawn(launch, tx);
+        let agent = spawn(launch, tx, |_| Ok(None));
         agent
             .commands
             .send(AgentCommand::Prompt(

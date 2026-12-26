@@ -44,6 +44,35 @@ async fn start_file(recording: &Path) -> (tempfile::TempDir, AgentHandle, Receiv
 }
 
 #[tokio::test]
+async fn a_prompt_after_a_recorded_result_survives_the_rest_of_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("result.jsonl");
+    std::fs::write(
+        &path,
+        r#"{"event":{"type":"turn_ended","outcome":{"type":"completed"}}}
+{"sleep_ms":100}
+"#,
+    )
+    .unwrap();
+    let (_dir, agent, mut events) = start_file(&path).await;
+    let completed = AgentEvent::TurnEnded {
+        outcome: TurnOutcome::Completed,
+    };
+    assert_eq!(next(&mut events).await, completed);
+    agent
+        .commands
+        .send(AgentCommand::Prompt("one more".into()))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut events).await, completed);
+    agent.commands.send(AgentCommand::Stop).await.unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        AgentEvent::Exited { code: Some(0) }
+    );
+}
+
+#[tokio::test]
 async fn a_recorded_exit_ends_the_replay_before_any_more_writes() {
     let dir = tempfile::tempdir().unwrap();
     let recording = dir.path().join("exit.jsonl");
