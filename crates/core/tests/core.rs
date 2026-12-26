@@ -684,6 +684,51 @@ async fn an_unanswered_card_stays_open() {
     c.call(ClientMsg::Stop { task: id }).await;
 }
 
+/// Once an answer is recorded the agent gets it, even when a later write fails: the card is
+/// closed, so nobody could answer it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_answer_reaches_the_agent_when_a_later_write_fails() {
+    for (reply, trigger) in [
+        (
+            Answer::AllowOnce,
+            "BEFORE INSERT ON events WHEN NEW.kind = 'state'
+             AND json_extract(NEW.body, '$.data') = 'running'",
+        ),
+        (Answer::AllowForTask, "BEFORE INSERT ON allowed"),
+    ] {
+        let e = env(&a("p1"));
+        start_core(&e.cfg).await;
+        let mut c = Client::connect(&e.cfg).await;
+        let mut sub = Client::connect(&e.cfg).await;
+        sub.call(ClientMsg::Subscribe {
+            task: None,
+            since_seq: 0,
+        })
+        .await;
+        c.call(start(&e.repo, "one permission")).await;
+        let card = loop {
+            if let Some(CoreMsg::Card(card)) = sub.recv().await {
+                break card;
+            }
+        };
+        until_state(&mut c, TaskState::NeedsYou).await;
+        rusqlite::Connection::open(e.cfg.paths.db())
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse {trigger}
+                 BEGIN SELECT RAISE(ABORT, 'test write failure'); END;"
+            ))
+            .unwrap();
+        c.try_call(answer(&card.id, reply)).await.unwrap_err();
+        timeout(
+            Duration::from_secs(5),
+            until_state(&mut c, TaskState::Ready),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{reply:?} never reached the agent"));
+    }
+}
+
 impl Client {
     /// Like `call`, but returns the error's code instead of panicking.
     async fn try_call(&mut self, msg: ClientMsg) -> Result<Vec<CoreMsg>, String> {

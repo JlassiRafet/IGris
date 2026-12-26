@@ -18,7 +18,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use igris_contracts::{
-    AgentEvent, AgentKind, ClientMsg, CoreMsg, Mode, PROTO, Request, TaskEvent, TaskState,
+    AgentEvent, AgentKind, Answer, CardKind, ClientMsg, CoreMsg, Mode, PROTO, Request, TaskEvent,
+    TaskState,
 };
 
 const STAND_IN: &str = r#"#!/bin/bash
@@ -27,6 +28,31 @@ cat > /dev/null
 printf '{"type":"system","subtype":"init","session_id":"s1","claude_code_version":"2.1.355","model":"stand-in","permissionMode":"default","apiKeySource":"none"}\n'
 printf '{"type":"assistant","message":{"content":[{"type":"text","text":"stand-in ran"}]}}\n'
 printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1}}\n'
+"#;
+
+const TWO_PERMISSIONS: &str = r#"#!/bin/bash
+set -e
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+cat > /dev/null
+prev=""; mb=""
+for a in "$@"; do
+  if [ "$prev" = "--mcp-config" ]; then
+    mb=$(printf '%s' "$a" | sed -n 's/.*"--mailbox","\([^"]*\)".*/\1/p')
+  fi
+  prev="$a"
+done
+test -n "$mb"
+printf '{"type":"system","subtype":"init","session_id":"s1","claude_code_version":"2.1.355","model":"stand-in","permissionMode":"default","apiKeySource":"none"}\n'
+for id in r1 r2; do
+  printf '{"id":"%s","tool_name":"Write","input":{"file_path":"%s/%s.txt","content":"hi"},"created_at":"now"}' "$id" "$PWD" "$id" > "$mb/req/$id.json.tmp"
+  mv "$mb/req/$id.json.tmp" "$mb/req/$id.json"
+done
+for id in r1 r2; do
+  for _ in $(seq 200); do [ -f "$mb/ans/$id.json" ] && break; sleep 0.05; done
+  grep -q '"allow":false' "$mb/ans/$id.json"
+done
+printf '{"type":"assistant","message":{"content":[{"type":"text","text":"both decisions received"}]}}\n'
+printf '{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":1,"output_tokens":1}}\n'
 "#;
 
 fn srt_here() -> Option<&'static Path> {
@@ -76,6 +102,17 @@ fn run_claude_task_in(
     path: std::ffi::OsString,
     runtime: &Path,
     program: &str,
+) -> Vec<String> {
+    observe_claude_task(env, srt, path, runtime, program, |_, _| {})
+}
+
+fn observe_claude_task(
+    env: &common::Env,
+    srt: &Path,
+    path: std::ffi::OsString,
+    runtime: &Path,
+    program: &str,
+    mut observe: impl FnMut(&CoreMsg, &mut UnixStream),
 ) -> Vec<String> {
     let dir = env.dir.path();
     let data = dir.join("data/igris");
@@ -145,11 +182,12 @@ fn run_claude_task_in(
     );
     s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
     let mut seen: Vec<String> = Vec::new();
-    for line in BufReader::new(s).lines() {
+    for line in BufReader::new(s.try_clone().unwrap()).lines() {
         let line = line.expect("the core went quiet");
         let Ok(msg) = serde_json::from_str::<CoreMsg>(&line) else {
             continue;
         };
+        observe(&msg, &mut s);
         let event = match msg {
             CoreMsg::Event { event, .. } => event,
             CoreMsg::Error {
@@ -235,6 +273,53 @@ fn a_success_result_followed_by_a_failed_exit_never_commits() {
 #[test]
 fn a_success_result_without_a_timely_exit_never_commits() {
     assert_failed_after_result("sleep 60", "did not exit");
+}
+
+#[test]
+fn a_claude_task_waits_until_all_permission_cards_are_answered() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let mut cards = Vec::new();
+    let mut after_first_answer = None;
+    let mut resumed = false;
+    let answer = |socket: &mut UnixStream, id, card: &String| {
+        send(
+            socket,
+            id,
+            ClientMsg::Answer {
+                card: card.clone(),
+                answer: Answer::Deny,
+                from: "test".into(),
+            },
+        );
+    };
+    let seen = observe_claude_task(
+        &env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        TWO_PERMISSIONS,
+        |msg, socket| match msg {
+            CoreMsg::Card(card) if matches!(card.kind, CardKind::Permission(_)) => {
+                cards.push(card.id.clone());
+                if cards.len() == 2 {
+                    answer(socket, 4, &cards[0]);
+                }
+            }
+            CoreMsg::Ok { id: 4 } => {
+                after_first_answer = env.tasks().pop().map(|(_, state)| state);
+                answer(socket, 5, &cards[1]);
+            }
+            CoreMsg::Event {
+                event: TaskEvent::State(TaskState::Running),
+                ..
+            } if after_first_answer.is_some() => resumed = true,
+            _ => {}
+        },
+    );
+    at(&seen, "text: both decisions received");
+    assert_eq!(after_first_answer.as_deref(), Some("needs_you"));
+    assert!(resumed, "answering the last card should resume the task");
 }
 
 /// A refused launch reaches the client as a `Problem` (an `error` with no request id), and
