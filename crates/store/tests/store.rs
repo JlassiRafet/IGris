@@ -164,6 +164,85 @@ fn recover_interrupts_only_unfinished_tasks() {
 }
 
 #[test]
+fn recovery_closes_pending_cards_and_records_the_interruption_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&db(&dir)).unwrap();
+    for (task, state) in [
+        ("new", TaskState::NeedsYou),
+        ("legacy", TaskState::Interrupted),
+    ] {
+        s.insert_task(&new_task(task, AgentKind::Fake)).unwrap();
+        s.set_state(task, state, T0).unwrap();
+        s.append_event(task, T0, &TaskEvent::State(TaskState::NeedsYou))
+            .unwrap();
+        for suffix in ["answered", "pending"] {
+            s.open_card(
+                &Card {
+                    id: format!("{task}:{suffix}"),
+                    task: task.into(),
+                    kind: CardKind::Risk,
+                },
+                T0,
+            )
+            .unwrap();
+        }
+        s.answer_card(
+            &format!("{task}:answered"),
+            Answer::AllowOnce,
+            "user",
+            "tui",
+            T0,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(s.recover(T1).unwrap(), ["new"]);
+    assert!(s.recover(T1).unwrap().is_empty());
+    for (task, ended) in [("new", T1), ("legacy", T0)] {
+        assert!(
+            s.open_cards(task).unwrap().is_empty(),
+            "{task} has an open card"
+        );
+        let answers = s.answered_cards(task).unwrap();
+        assert_eq!(answers.len(), 2);
+        assert_eq!(
+            (answers[0].1, answers[0].2.as_str()),
+            (Answer::AllowOnce, "user")
+        );
+        assert_eq!(
+            (answers[1].1, answers[1].2.as_str()),
+            (Answer::Deny, "igris")
+        );
+        assert_eq!(
+            s.events_since(task, 1).unwrap(),
+            [StoredEvent {
+                seq: 2,
+                at: ended.into(),
+                event: TaskEvent::State(TaskState::Interrupted),
+            }]
+        );
+    }
+}
+
+#[test]
+fn a_failed_recovery_can_be_retried_without_losing_the_transition() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&db(&dir)).unwrap();
+    s.insert_task(&new_task("task", AgentKind::Fake)).unwrap();
+    let observer = rusqlite::Connection::open(db(&dir)).unwrap();
+    observer
+        .execute_batch(
+            "CREATE TRIGGER refuse_event BEFORE INSERT ON events
+        BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+        )
+        .unwrap();
+    assert!(s.recover(T1).is_err());
+    assert_eq!(s.task("task").unwrap().state, TaskState::Queued);
+    observer.execute_batch("DROP TRIGGER refuse_event").unwrap();
+    assert_eq!(s.recover(T1).unwrap(), ["task"]);
+}
+
+#[test]
 fn unknown_user_version_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     drop(Store::open(&db(&dir)).unwrap());

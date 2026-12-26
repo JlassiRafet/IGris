@@ -275,6 +275,20 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// Records a denial by IGris for a task's permission cards once its agent is gone.
+    /// Returns their ids.
+    pub fn close_permission_cards(&self, task: &str, at: &str) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "UPDATE cards SET answer = ?1, answered_by = 'igris',
+                    answered_from = 'agent ended', answered_at = ?2
+             WHERE task_id = ?3 AND kind = 'permission' AND answer IS NULL
+             RETURNING id",
+        )?;
+        Ok(st
+            .query_map(params![text(&Answer::Deny)?, at, task], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Unanswered cards of one task, oldest first.
     pub fn open_cards(&self, task: &str) -> Result<Vec<Card>> {
         let mut st = self.conn.prepare(
@@ -339,25 +353,59 @@ impl Store {
     /// At core start: every task not in an end state becomes `Interrupted`, except Ready,
     /// which runs nothing and keeps its land card. Returns their ids.
     pub fn recover(&self, at: &str) -> Result<Vec<TaskId>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let interrupted = text(&TaskState::Interrupted)?;
         let ends = END_STATES.iter().map(text).collect::<Result<Vec<_>>>()?;
-        let mut st = self.conn.prepare(
-            "UPDATE tasks SET state = ?1, updated_at = ?2, ended_at = ?2
+        let ids = tx
+            .prepare(
+                "UPDATE tasks SET state = ?1, updated_at = ?2, ended_at = ?2
              WHERE state NOT IN (?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
+            )?
+            .query_map(
+                params![
+                    interrupted,
+                    at,
+                    ends[0],
+                    ends[1],
+                    ends[2],
+                    ends[3],
+                    ends[4],
+                    text(&TaskState::Ready)?
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<TaskId>>>()?;
+
+        // Older cores recorded only the task row. Close any orphaned requests and use the
+        // original interruption time when restoring the missing event.
+        tx.execute(
+            "UPDATE cards SET answer = ?1, answered_by = 'igris', answered_from = 'interrupted',
+                    answered_at = tasks.ended_at FROM tasks
+             WHERE cards.task_id = tasks.id AND tasks.state = ?2 AND cards.answer IS NULL",
+            params![text(&Answer::Deny)?, interrupted],
         )?;
-        let ids = st.query_map(
-            params![
-                text(&TaskState::Interrupted)?,
-                at,
-                ends[0],
-                ends[1],
-                ends[2],
-                ends[3],
-                ends[4],
-                text(&TaskState::Ready)?
-            ],
-            |r| r.get(0),
+        // No agent survives a restart, so a permission card left on an ended task is closed too.
+        tx.execute(
+            "UPDATE cards SET answer = ?1, answered_by = 'igris', answered_from = 'agent ended',
+                    answered_at = ?2 WHERE kind = 'permission' AND answer IS NULL",
+            params![text(&Answer::Deny)?, at],
         )?;
-        Ok(ids.collect::<rusqlite::Result<_>>()?)
+        let event = TaskEvent::State(TaskState::Interrupted);
+        let missing = tx
+            .prepare(
+                "SELECT id, ended_at FROM tasks WHERE state = ?1 AND
+             (SELECT json_extract(body, '$.data') FROM events WHERE task_id = tasks.id
+              AND kind = 'state' ORDER BY seq DESC LIMIT 1) IS NOT ?1",
+            )?
+            .query_map([&interrupted], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (task, ended_at) in missing {
+            self.append_event(&task, &ended_at, &event)?;
+        }
+        tx.commit()?;
+        Ok(ids)
     }
 }
 
