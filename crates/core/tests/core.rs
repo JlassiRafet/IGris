@@ -820,6 +820,29 @@ impl Client {
     }
 }
 
+#[tokio::test]
+async fn claude_read_only_modes_are_rejected_before_creating_a_task() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    for mode in [Mode::Plan, Mode::Ask, Mode::Review] {
+        let response = c
+            .try_call(ClientMsg::StartTask {
+                repo: e.repo.clone(),
+                text: "inspect this repo".into(),
+                mode,
+                agent: AgentKind::Claude,
+                model: None,
+            })
+            .await;
+        assert!(
+            matches!(response, Err(code) if code == "mode_unavailable"),
+            "{mode:?} must be rejected"
+        );
+    }
+    assert!(c.call(ClientMsg::ListTasks).await.is_empty());
+}
+
 /// The parts of a land card the tests check.
 #[derive(Clone, Debug)]
 struct LandCard {

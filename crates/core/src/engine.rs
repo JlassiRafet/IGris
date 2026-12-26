@@ -697,6 +697,16 @@ fn start_task(
     agent: AgentKind,
     model: Option<String>,
 ) -> Reply {
+    if mode != Mode::Build && !crate::read_only_modes(&agent).contains(&mode) {
+        return Err((
+            "mode_unavailable".into(),
+            problem(
+                format!("{mode:?} is unavailable for this agent."),
+                "IGris can't enforce this mode for the selected agent.",
+                "Choose Build or an agent that supports this mode.",
+            ),
+        ));
+    }
     if !Path::new(&repo).is_dir() {
         return Err((
             "no_repo".into(),

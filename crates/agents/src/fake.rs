@@ -33,11 +33,13 @@ pub struct Fake {
     caps: Capabilities,
 }
 
+pub const READ_ONLY_MODES: &[Mode] = &[Mode::Plan, Mode::Ask, Mode::Review];
+
 impl Default for Fake {
     fn default() -> Self {
         Fake {
             caps: Capabilities {
-                read_only_modes: vec![Mode::Plan, Mode::Ask, Mode::Review],
+                read_only_modes: READ_ONLY_MODES.to_vec(),
                 approvals: true,
                 effort: false,
                 resume: false,
@@ -80,7 +82,8 @@ impl Adapter for Fake {
         let steps = load(&spec.program)?;
         let root = Root::open(&spec.cwd).map_err(|e| AgentError::Spawn(e.to_string()))?;
         let (commands, rx) = mpsc::channel(16);
-        tokio::spawn(run(steps, root, rx, events));
+        let read_only = self.caps.read_only_modes.contains(&spec.mode);
+        tokio::spawn(run(steps, root, read_only, rx, events));
         Ok(AgentHandle { commands })
     }
 }
@@ -94,10 +97,16 @@ enum Halt {
     Failed(String),
 }
 
-async fn run(steps: Vec<Step>, root: Root, mut rx: Receiver<AgentCommand>, tx: Sender<AgentEvent>) {
+async fn run(
+    steps: Vec<Step>,
+    root: Root,
+    read_only: bool,
+    mut rx: Receiver<AgentCommand>,
+    tx: Sender<AgentEvent>,
+) {
     let exit = match wait_prompt(&mut rx).await {
         None => None,
-        Some(()) => match replay(&steps, &root, &mut rx, &tx).await {
+        Some(()) => match replay(&steps, &root, read_only, &mut rx, &tx).await {
             Ok(()) => idle(&mut rx, &tx).await,
             Err(Halt::Stopped) => {
                 let _ = tx
@@ -136,6 +145,7 @@ async fn wait_prompt(rx: &mut Receiver<AgentCommand>) -> Option<()> {
 async fn replay(
     steps: &[Step],
     root: &Root,
+    read_only: bool,
     rx: &mut Receiver<AgentCommand>,
     tx: &Sender<AgentEvent>,
 ) -> Result<(), Halt> {
@@ -161,6 +171,7 @@ async fn replay(
                     }
                 }
             }
+            Step::Write { .. } if read_only => {}
             Step::Write { path, content } => {
                 let (added, removed) = write(root, path, content).map_err(Halt::Failed)?;
                 send(AgentEvent::FileChange {
