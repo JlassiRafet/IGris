@@ -548,6 +548,9 @@ async fn run(
     // Print mode reports a result before exiting. Hold it until the process group has
     // finished, so the engine cannot mistake a JSON result for a successful run.
     let mut result = None;
+    // Claude starts every turn with an init. A success without one belongs to an earlier turn,
+    // and must not pass for the end of the prompt just sent.
+    let mut in_turn = false;
     let exit_timer = tokio::time::sleep(EXIT_WAIT);
     tokio::pin!(exit_timer);
     let mut stopped = false;
@@ -569,15 +572,20 @@ async fn run(
                 match claude::parse_line(&line) {
                     Ok(evs) => {
                         for ev in evs {
+                            in_turn |= matches!(ev, AgentEvent::Started { .. });
                             if let AgentEvent::TurnEnded { outcome } = ev {
                                 if result.is_some() {
                                     break 'stream Some("Claude Code sent more than one result".to_owned());
+                                }
+                                if !in_turn && outcome == TurnOutcome::Completed {
+                                    break 'stream Some("Claude Code sent a result for a turn it never started".to_owned());
                                 }
                                 match next_message(outcome == TurnOutcome::Completed) {
                                     Ok(Some(text)) => {
                                         if let Err(error) = write_prompt(&mut stdin, &text).await {
                                             break 'stream Some(error);
                                         }
+                                        in_turn = false;
                                         continue;
                                     }
                                     Err(why) => break 'stream Some(why),
