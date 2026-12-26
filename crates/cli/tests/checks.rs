@@ -154,6 +154,53 @@ fn a_new_cargo_test_failure_is_reported_and_blocks_landing() {
     assert_eq!(common::git(&env.repo, &["rev-parse", "HEAD"]), commit);
 }
 
+/// A test process can end with any code, and cargo passes it on: only 0 is a pass.
+#[test]
+fn a_test_that_exits_with_its_own_code_blocks_landing() {
+    let recording = RECORDING.replace("assert_eq!(1, 2);", "std::process::exit(7);");
+    let Some((env, mut core, mut socket, base)) = start(&recording) else {
+        return;
+    };
+    let mut result = None;
+    let mut land_error = None;
+    for line in BufReader::new(socket.try_clone().unwrap()).lines() {
+        match serde_json::from_str::<CoreMsg>(&line.unwrap()).unwrap() {
+            CoreMsg::Event {
+                event: TaskEvent::Check { phase, result: r },
+                ..
+            } if phase == "final" => result = Some((r.state, r.exit_code)),
+            CoreMsg::Card(card) => {
+                if let CardKind::Land { commit, .. } = card.kind {
+                    common::git(&env.repo, &["restore", "src/lib.rs"]);
+                    let (task, anyway) = (card.task, false);
+                    send(
+                        &mut socket,
+                        4,
+                        ClientMsg::Land {
+                            task,
+                            commit,
+                            anyway,
+                        },
+                    );
+                }
+            }
+            CoreMsg::Error {
+                id: Some(4), code, ..
+            } => {
+                land_error = Some(code);
+                break;
+            }
+            CoreMsg::Ok { id: 4 } => break,
+            _ => {}
+        }
+    }
+    env.shutdown();
+    assert!(core.wait().unwrap().success());
+    assert_eq!(result, Some((CheckState::Failed, Some(7))));
+    assert_eq!(land_error.as_deref(), Some("checks_failed"));
+    assert_eq!(common::git(&env.repo, &["rev-parse", "HEAD"]), base);
+}
+
 #[test]
 fn stopping_during_cargo_checks_never_opens_a_land_card() {
     let recording = RECORDING.replace(

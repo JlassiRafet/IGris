@@ -1,6 +1,5 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 1050
 expression: s
 ---
 " IGris 0.x   Home                                                                                                       "
@@ -29,12 +28,12 @@ expression: s
 "                        ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                        "
 "                                                                                                                        "
 "                                                                                                                        "
-"                                                                                                                        "
 "┌ ✓ add-csv-export-1a2b · ready to land ───────────────────────────────────────────────────────────────────────────────┐"
 "│Proposed merge, not landed yet: m3rge00 Merge igris task                                                              │"
 "│Task commit, branch igris/add-csv-export-1a2b: 7a5c000 add csv export                                                 │"
 "│Target commit, branch main (current): ta49000 earlier work                                                            │"
 "│Size: 2 files, +40 −3                                                                                                 │"
+"│Checks: Unverified                                                                                                    │"
 "│See exactly what lands: git diff ta49000 m3rge00                                                                      │"
 "│                                                                                                                      │"
 "│[l] Land  [d] Drop  [v] View diff                                                                                     │"

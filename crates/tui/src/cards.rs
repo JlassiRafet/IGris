@@ -405,9 +405,7 @@ pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
                 size,
             ];
             v.extend(flags.iter().map(|f| format!("Flag: {}", clean(f))));
-            if *overall != Overall::Unverified {
-                v.push(format!("Checks: {}", crate::view::overall_words(*overall)));
-            }
+            v.push(format!("Checks: {}", crate::view::overall_words(*overall)));
             v.push(format!(
                 "See exactly what lands: git diff {} {}",
                 clean(&view.target.short),

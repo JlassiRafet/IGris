@@ -290,8 +290,9 @@ async fn run_in_sandbox(
         .await?;
     let state = match code {
         Some(0) => CheckState::Passed,
-        Some(101) => CheckState::Failed,
-        _ => CheckState::CouldntRun,
+        // Cargo passes on the test process's own code, so any other code is a failure.
+        Some(_) => CheckState::Failed,
+        None => CheckState::CouldntRun,
     };
     Ok((state, code))
 }
