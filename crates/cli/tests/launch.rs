@@ -311,6 +311,7 @@ IFS= read -r frame || exit 3
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in"}\n' "$id"
 case " $* " in
   *" --resume $id "*)
+    say "unsaved: $(git status --short | wc -l), last: $(git log -1 --format=%s)"
     say "conversation: $(cat "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl")"
     say "left over: $(cat "$HOME/.bashrc" "$HOME/tmp/junk" "$CLAUDE_CONFIG_DIR/notes" 2>/dev/null)."
     case "$frame" in *"now in blue"*) echo blue > second.txt ;; esac ;;
@@ -352,6 +353,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
         },
     );
     at(&seen, "text: made: 3");
+    // IGris committed the first run, so the agent's own git must not show it as unsaved.
+    at(&seen, "text: unsaved: 0, last: igris: hello");
     at(&seen, "text: conversation: kept");
     at(&seen, "text: left over: .");
     let branch = format!("igris/{}", task.unwrap());

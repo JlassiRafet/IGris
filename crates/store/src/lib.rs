@@ -351,17 +351,19 @@ impl Store {
     }
 
     /// At core start: every task not in an end state becomes `Interrupted`, except Ready,
-    /// which runs nothing and keeps its land card, and a task with a commit, which goes back to
-    /// Ready. Returns the interrupted ids.
+    /// which runs nothing and keeps its land card, and a task that was Ready before a reply, which goes
+    /// back to Ready. Returns the interrupted ids.
     pub fn recover(&self, at: &str) -> Result<Vec<TaskId>> {
         let tx = self.conn.unchecked_transaction()?;
         let interrupted = text(&TaskState::Interrupted)?;
         let ends = END_STATES.iter().map(text).collect::<Result<Vec<_>>>()?;
-        // A task that was working on a reply still has the commit it was Ready with.
+        // A task that was Ready before was working on a reply, and still has what it had.
         let ready = tx
             .prepare(
-                "UPDATE tasks SET state = ?1, updated_at = ?2 WHERE final_commit IS NOT NULL
-                 AND state NOT IN (?1, ?3, ?4, ?5, ?6, ?7) RETURNING id",
+                "UPDATE tasks SET state = ?1, updated_at = ?2 
+                 WHERE state NOT IN (?1, ?3, ?4, ?5, ?6, ?7) AND EXISTS (
+                     SELECT 1 FROM events WHERE task_id = tasks.id AND kind = 'state'
+                     AND json_extract(body, '$.data') = ?1) RETURNING id",
             )?
             .query_map(
                 params![
@@ -377,6 +379,8 @@ impl Store {
             )?
             .collect::<rusqlite::Result<Vec<TaskId>>>()?;
         for task in ready {
+            let note = "IGris stopped before the reply was done. Send it again to continue.";
+            self.append_event(&task, at, &TaskEvent::Note(note.into()))?;
             self.append_event(&task, at, &TaskEvent::State(TaskState::Ready))?;
         }
         let ids = tx

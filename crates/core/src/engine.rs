@@ -233,6 +233,9 @@ fn summary(r: &TaskRecord, elapsed_ms: u64) -> TaskSummary {
 
 /// Starts queued tasks, oldest first, while their agent type has a free slot.
 pub fn schedule(sh: &Arc<Shared>) {
+    // Held from reading the queue to claiming from it, so a task `take_back` took off the
+    // queue is never started.
+    let mut live = sh.live();
     // shortcut: scans every task; a state index in the store when task counts grow.
     let all = sh.store().tasks();
     let queued: Vec<TaskRecord> = match all {
@@ -242,7 +245,6 @@ pub fn schedule(sh: &Arc<Shared>) {
             .collect(),
         Err(_) => return,
     };
-    let mut live = sh.live();
     for rec in queued {
         let busy = live.values().filter(|l| l.kind == rec.agent).count();
         if busy >= sh.cfg.per_agent_limit || live.contains_key(&rec.id) {
@@ -357,12 +359,13 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
                 .map_err(|e| e.to_string())?
         }
         AgentKind::Claude => {
-            let (cfg, task, w, model) = (
-                sh.cfg.clone(),
-                rec.id.clone(),
-                wt.clone(),
-                rec.model.clone(),
-            );
+            // The agent's own git starts from what IGris committed, so a reply's agent doesn't
+            // see its earlier work as unsaved, or undo it with a restore.
+            let start = Worktree {
+                base: rec.final_commit.clone().unwrap_or_else(|| wt.base.clone()),
+                ..wt.clone()
+            };
+            let (cfg, task, w, model) = (sh.cfg.clone(), rec.id.clone(), start, rec.model.clone());
             let resume = match reply {
                 Some(_) => Some(
                     rec.agent_session
@@ -932,8 +935,32 @@ async fn message(sh: &Arc<Shared>, task: &str, text: String) -> Reply {
     Ok(vec![])
 }
 
+/// Takes a waiting task off the queue: Ready again if it waited with a reply, else `ended`.
+/// Returns its new state, or `None` if it isn't waiting.
+fn take_back(sh: &Shared, task: &str, ended: TaskState) -> Result<Option<TaskState>, String> {
+    let live = sh.live();
+    let state = sh.store().task(task).map_err(|e| e.to_string())?.state;
+    if live.contains_key(task) || state != TaskState::Queued {
+        return Ok(None);
+    }
+    let reply = sh.replies().remove(task);
+    let to = if reply.is_some() {
+        TaskState::Ready
+    } else {
+        ended
+    };
+    sh.set_state_with_live(task, to, None)?;
+    Ok(Some(to))
+}
+
 async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
-    let state = sh.store().task(task).map_err(|_| not_found(task))?.state;
+    sh.store().task(task).map_err(|_| not_found(task))?;
+    if take_back(sh, task, TaskState::Stopped)
+        .map_err(store_err)?
+        .is_some()
+    {
+        return Ok(vec![]);
+    }
     let agent = sh.live().get(task).map(|l| l.agent.clone());
     match agent {
         Some(Some(a)) => {
@@ -952,16 +979,6 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
                 "Try again in a moment.",
             ),
         )),
-        None if state == TaskState::Queued => {
-            // A reply not started yet is taken back.
-            let reply = sh.replies().remove(task);
-            let to = if reply.is_some() {
-                TaskState::Ready
-            } else {
-                TaskState::Stopped
-            };
-            sh.set_state(task, to).map(|()| vec![]).map_err(store_err)
-        }
         // Already ended: there is nothing to stop, and stopping never fails for it.
         None => Ok(vec![]),
     }
@@ -970,6 +987,11 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
 async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
     // Never in the middle of a land of the same task.
     let _guard = sh.landing.lock().await;
+    sh.store().task(task).map_err(|_| not_found(task))?;
+    // One that never ran has nothing to clean up. A reply can't come back: it needs the guard.
+    if take_back(sh, task, TaskState::Dropped).map_err(store_err)? == Some(TaskState::Dropped) {
+        return Ok(vec![]);
+    }
     let rec = sh.store().task(task).map_err(|_| not_found(task))?;
     if sh.live().contains_key(task) {
         return Err((
@@ -992,7 +1014,6 @@ async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
         ));
     }
     crate::land::close_card(sh, task, "user", "dropped")?;
-    sh.replies().remove(task);
     if rec.worktree.is_some() {
         let (repo, id) = (rec.repo.clone(), rec.id.clone());
         blocking(move || igris_workspace::remove(&repo, &id))

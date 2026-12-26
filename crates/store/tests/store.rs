@@ -164,13 +164,14 @@ fn recover_interrupts_only_unfinished_tasks() {
 }
 
 #[test]
-fn recovery_returns_a_task_with_a_commit_to_ready() {
+fn recovery_returns_a_task_that_was_ready_before_to_ready() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(&db(&dir)).unwrap();
     // The core stopped while the agent worked on a reply to a Ready task.
     s.insert_task(&new_task("replied", AgentKind::Claude))
         .unwrap();
-    s.set_final_commit("replied", "abc", T0).unwrap();
+    s.append_event("replied", T0, &TaskEvent::State(TaskState::Ready))
+        .unwrap();
     s.set_state("replied", TaskState::Running, T0).unwrap();
     let card = Card {
         id: "replied:1".into(),
@@ -183,10 +184,12 @@ fn recovery_returns_a_task_with_a_commit_to_ready() {
     let t = s.task("replied").unwrap();
     assert_eq!((t.state, t.ended_at), (TaskState::Ready, None));
     assert_eq!(s.open_cards("replied").unwrap(), [card]);
-    assert_eq!(
-        s.events_since("replied", 0).unwrap().last().unwrap().event,
-        TaskEvent::State(TaskState::Ready)
+    let events = s.events_since("replied", 1).unwrap();
+    assert!(
+        matches!(&events[0].event, TaskEvent::Note(n) if n.contains("Send it again")),
+        "{events:?}"
     );
+    assert_eq!(events[1].event, TaskEvent::State(TaskState::Ready));
 }
 
 #[test]

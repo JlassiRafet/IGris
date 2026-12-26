@@ -256,6 +256,26 @@ pub(crate) async fn open_card(sh: &Arc<Shared>, task: &str) -> Result<Card, Refu
     open_land_card(sh, task, kind)
 }
 
+/// At core start: a Ready task whose land card is missing gets one. The last core may have
+/// died while replacing it, or the repo wasn't landable then.
+pub(crate) async fn reopen_cards(sh: Arc<Shared>) {
+    let Ok(tasks) = sh.store().tasks() else {
+        return;
+    };
+    for t in tasks {
+        let _guard = sh.landing.lock().await;
+        let missing = sh
+            .store()
+            .task(&t.id)
+            .is_ok_and(|t| t.state == TaskState::Ready && t.final_commit.is_some())
+            && matches!(land_card(&sh, &t.id), Ok(None));
+        if missing && close_card(&sh, &t.id, "igris", "replaced at core start").is_ok() {
+            // A repo that still can't take it isn't news: the task's log already says why.
+            let _ = open_card(&sh, &t.id).await;
+        }
+    }
+}
+
 fn open_land_card(sh: &Arc<Shared>, task: &str, kind: CardKind) -> Result<Card, Refusal> {
     let CardKind::Land {
         task_branch,
