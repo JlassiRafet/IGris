@@ -47,8 +47,12 @@ pub(crate) struct Launch {
     /// IGris's own binary: its hidden `sandbox-probe` command checks the sandbox before the
     /// launch.
     igris: PathBuf,
-    /// Claude's login file, the one host file the task may read besides the programs.
+    /// Claude's login file. The task may read it, the programs and `link_marker`, and no
+    /// other file of the host's.
     login_file: Option<PathBuf>,
+    /// Without it the worktree's `.git` leads nowhere inside, and Claude Code asks before
+    /// every git command, `git status` too.
+    link_marker: PathBuf,
     /// What runs where, for the task's log: OS, sandbox, srt and Claude versions, login folder.
     pub(crate) record: String,
 }
@@ -205,7 +209,8 @@ pub(crate) fn prepare(
     let mailbox = Mailbox::create(&cfg.paths.runtime, task).map_err(io("the task's mailbox"))?;
 
     let login_file = claude::login_file(&login).ok();
-    let mut read = vec![program.clone(), igris.clone()];
+    let link_marker = igris_workspace::link_marker(wt).map_err(|e| e.to_string())?;
+    let mut read = vec![program.clone(), igris.clone(), link_marker.clone()];
     read.extend(login_file.clone());
     let policy = Policy {
         os: Os::current(),
@@ -266,6 +271,7 @@ pub(crate) fn prepare(
         worktree: wt.path.clone(),
         igris: host.igris.clone(),
         login_file,
+        link_marker,
     })
 }
 
@@ -421,7 +427,7 @@ fn policy_is_the_tasks(l: &Launch, cfg: &Config, task: &str) -> Result<(), Strin
     let p = &l.policy;
     let home = task_dir(cfg, task).join("home");
     let config = home.join(claude::CONFIG);
-    let mut read = vec![l.program.clone(), l.igris.clone()];
+    let mut read = vec![l.program.clone(), l.igris.clone(), l.link_marker.clone()];
     read.extend(l.login_file.clone());
     let deny: Vec<PathBuf> = claude::PROTECTED.iter().map(|n| config.join(n)).collect();
     let hosts: Vec<String> = claude::HOSTS.iter().map(|h| (*h).to_owned()).collect();
@@ -1235,6 +1241,63 @@ echo done"#;
             "{}\n"
         );
         assert!(cfg.is_dir() && !cfg.is_symlink());
+    }
+
+    /// Claude Code asks before every git command, `git status` too, when the worktree's `.git`
+    /// leads nowhere. Inside, it leads to a folder showing one file that says nothing of the
+    /// user's repo; the rest of that repo stays hidden, and the agent's git is still its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_worktrees_git_link_resolves_and_the_users_repo_stays_hidden() {
+        let Some(s) = setup("t5-claude") else { return };
+        let launch = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None, None).unwrap();
+        let host_git = s.root.join("repo/.git");
+        let record = host_git.join("worktrees/t5-claude");
+        let script = r#"link=$(sed 's/^gitdir: //' .git)
+[ -d "$link" ] && echo "link: resolves"
+find "$1" -type f | sed 's/^/visible: /'
+echo x > "$link/commondir"
+echo x > "$link/planted"
+git status --short && echo "own git: works"
+env -u GIT_DIR -u GIT_WORK_TREE git log -1 && echo "host git: READ"
+echo done"#;
+        let args: Vec<OsString> = vec![
+            "-c".into(),
+            script.into(),
+            "_".into(),
+            host_git.clone().into(),
+        ];
+        let mut g = launch
+            .srt
+            .spawn_with_env(
+                &launch.settings,
+                &launch.policy,
+                &launch.env,
+                Path::new("/bin/bash"),
+                &args,
+                &Secrets::default(),
+                GRACE,
+            )
+            .unwrap();
+        drop(g.child().stdin.take());
+        let mut out = String::new();
+        g.child()
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .await
+            .unwrap();
+        g.wait(Duration::from_secs(60)).await.unwrap().unwrap();
+        let shown = format!("visible: {}", record.join("commondir").display());
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            ["link: resolves", &shown, "own git: works", "done"]
+        );
+        assert_eq!(
+            fs::read_to_string(record.join("commondir")).unwrap(),
+            "../..\n"
+        );
+        assert!(!record.join("planted").exists());
     }
 
     #[test]

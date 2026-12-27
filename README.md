@@ -116,7 +116,7 @@ Anywhere else, `/model` says why Claude Code isn't offered, and new tasks run th
 2. **Run `igris doctor` in a terminal.** It checks bubblewrap, socat, ripgrep, Node.js, git, user namespaces, the runtime folder, Claude Code and its version, and the sign-in. It offers to install srt 0.0.83 into IGris's data folder with `npm ci` from the lockfile built into `igris`; answer y.
 3. **Open `igris` in your repo.** Claude Code is the agent for new tasks when it is offered. Type `/model` and press Enter to see the agents and pick one.
 
-Inside the sandbox Claude Code can write only to its task's worktree and its own private home, and reach only api.anthropic.com, claude.ai and platform.claude.com. When it asks for permission, for example to run a command, the request comes to you as a card. Before each launch IGris checks the task's sandbox with its own probe: if the sandbox can't be set up or the check fails, Claude Code doesn't start and the task says why. A Claude Code task uses your own Claude plan or account.
+Inside the sandbox Claude Code can write only to its task's worktree and its own private home, and reach only api.anthropic.com, claude.ai and platform.claude.com. Commands Claude Code itself recognizes as only reading the task's files, such as `ls` or `git status`, run without asking. When it asks for permission, for example to change a file or run another command, the request comes to you as a card. Before each launch IGris checks the task's sandbox with its own probe: if the sandbox can't be set up or the check fails, Claude Code doesn't start and the task says why. A Claude Code task uses your own Claude plan or account.
 
 Claude Code currently runs in Build mode. The fake agent also offers Plan, Ask, and Review for read-only demos.
 
