@@ -106,7 +106,9 @@ git config --add igris.checkRead ~/.cargo/registry
 git config --add igris.checkRead ~/.rustup
 ```
 
-The code being checked can read those folders, so name none that hold secrets (`~/.cargo` itself can hold your crates.io token). Without `igris.check`, nothing is checked and the card says so.
+Name what is inside `~/.cache`, `~/.config` or `~/.local/share`, not those folders themselves: the check has its own.
+
+The code being checked can read the folders you name, so name none that hold secrets (`~/.cargo` itself can hold your crates.io token). Without `igris.check`, nothing is checked and the card says so.
 
 **Automation changes.** If the task adds, changes, renames or deletes a file that runs code (CI workflows, package scripts, git hooks, agent settings), or changes a file's mode, the land card offers **Review automation changes** instead of Land. Review shows those changes and asks you to approve them, for that exact commit. Approving lands nothing; Land then appears on the land card. If the task's branch moves, the approval no longer counts.
 

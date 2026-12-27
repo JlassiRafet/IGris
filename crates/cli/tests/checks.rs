@@ -388,8 +388,9 @@ fn a_core_killed_during_a_check_brings_the_task_back_unchecked() {
     run.lines = BufReader::new(socket.try_clone().unwrap()).lines();
     (run.core, run.socket) = (core, socket);
     run.hello();
+    // A new client gets the open card and the task's past notes in either order.
     let (mut card, mut notes) = (None, String::new());
-    while card.is_none() {
+    while card.is_none() || !notes.contains("Its output goes to") {
         match run.next() {
             CoreMsg::Card(c) => {
                 if let CardKind::Land {
