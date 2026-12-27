@@ -264,11 +264,11 @@ impl Model {
 
 const HOME_PLACEHOLDER: &str = "Describe a task…";
 
-/// Still going: waiting to start, working, or waiting on a card.
+/// Still going: waiting to start, working, being checked, or waiting on a card.
 fn going(s: TaskState) -> bool {
     matches!(
         s,
-        TaskState::Queued | TaskState::Running | TaskState::NeedsYou
+        TaskState::Queued | TaskState::Running | TaskState::NeedsYou | TaskState::Checking
     )
 }
 
@@ -1281,6 +1281,52 @@ pub mod tests {
         );
         // The pick is used up: a second Enter sends nothing more.
         assert_eq!(key(&mut m, KeyCode::Enter), None);
+    }
+
+    #[test]
+    fn a_running_check_can_be_stopped_and_counts_as_running() {
+        let mut m = on_task_tab();
+        let id = m.tasks[0].s.id.clone();
+        let checking = summary(&id, TaskState::Checking, None, 0);
+        update(&mut m, Msg::from(CoreMsg::Task(checking)));
+        assert!(!m.quit_buttons().contains(&QuitButton::StopCore));
+        assert_eq!(esc(&mut m), None);
+        assert_eq!(esc(&mut m), Some(Cmd::Send(ClientMsg::Stop { task: id })));
+    }
+
+    #[test]
+    fn a_check_that_hasnt_passed_takes_an_explicit_land_anyway() {
+        for hasnt in [
+            igris_contracts::Overall::Failed,
+            igris_contracts::Overall::PartlyVerified,
+        ] {
+            takes_land_anyway(hasnt);
+        }
+    }
+
+    fn takes_land_anyway(hasnt: igris_contracts::Overall) {
+        let mut card = land_card("t-1", &[], 3);
+        let CardKind::Land {
+            commit, overall, ..
+        } = &mut card.kind
+        else {
+            unreachable!()
+        };
+        *overall = hasnt;
+        let commit = commit.clone();
+        let mut m = with_cards(vec![card]);
+        ctrl(&mut m, 'n');
+        assert_eq!(key(&mut m, KeyCode::Enter), None, "nothing is picked yet");
+        assert_eq!(key(&mut m, KeyCode::Char('l')), None);
+        assert_eq!(m.pick, Some(Button::LandAnyway));
+        assert_eq!(
+            key(&mut m, KeyCode::Enter),
+            Some(Cmd::Send(ClientMsg::Land {
+                task: "t-1".into(),
+                commit,
+                anyway: true,
+            }))
+        );
     }
 
     #[test]

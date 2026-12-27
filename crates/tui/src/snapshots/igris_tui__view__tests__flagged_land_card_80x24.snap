@@ -1,11 +1,9 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 1000
 expression: "text(&m, 80, 24)"
 ---
 " IGris 0.x   Home                                                               "
 "────────────────────────────────────────────────────────────────────────────────"
-"                                                                                "
 "                                                                                "
 "                                                                                "
 "                                                                                "
@@ -17,6 +15,7 @@ expression: "text(&m, 80, 24)"
 "┃Task commit, branch igris/add-csv-export-1a2b: 7a5c000 add csv export         ┃"
 "┃Target commit, branch main (current): ta49000 earlier work                    ┃"
 "┃Size: 2 files, +40 −3                                                         ┃"
+"┃Check: none set (git config igris.check "<command>")                          ┃"
 "┃Flag: automation changed: .github/workflows/ci.yml                            ┃"
 "┃See exactly what lands: git diff ta49000 m3rge00                              ┃"
 "┃                                                                              ┃"

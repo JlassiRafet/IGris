@@ -107,7 +107,8 @@ fn cut(mut diff: String, whole: &str) -> String {
 
 /// The land card's binding, from the repo as it is now. Blocking (git).
 fn binding(t: &TaskRecord) -> Result<CardKind, Refusal> {
-    let (Some(base), Some(task_branch), Some(_)) = (&t.base_commit, &t.branch, &t.final_commit)
+    let (Some(base), Some(task_branch), Some(checked)) =
+        (&t.base_commit, &t.branch, &t.final_commit)
     else {
         return Err(refusal(
             "nothing_to_land",
@@ -161,13 +162,25 @@ fn binding(t: &TaskRecord) -> Result<CardKind, Refusal> {
             &format!("git diff {target_commit} {commit}"),
         ),
     });
+    // The check's result is for the task's commit. What lands is the merge, so a pass counts
+    // in full only while the two hold the same files.
+    let overall = match t.overall {
+        None => Overall::Unverified,
+        Some(Overall::Verified) if task_commit != *checked => Overall::Failed,
+        Some(Overall::Verified)
+            if !ws::same_files(repo, &commit, &task_commit).map_err(git_refusal)? =>
+        {
+            Overall::PartlyVerified
+        }
+        Some(o) => o,
+    };
     Ok(CardKind::Land {
         commit,
         task_branch: task_branch.clone(),
         task_commit,
         target_branch,
         target_commit,
-        overall: Overall::Unverified,
+        overall,
         flags: flags(&changes),
         view,
     })
@@ -274,12 +287,16 @@ pub(crate) async fn reopen_cards(sh: Arc<Shared>) {
             let (Some(base), Some(branch)) = (t.base_commit, t.branch) else {
                 continue;
             };
-            let tip = tokio::task::spawn_blocking(move || ws::tip(&t.repo, &branch)).await;
+            let repo = t.repo.clone();
+            let tip = tokio::task::spawn_blocking(move || ws::tip(&repo, &branch)).await;
             let Ok(Ok(tip)) = tip else { continue };
             if tip == base {
                 continue;
             }
-            let recorded = sh.store().set_final_commit(&id, &tip, &now());
+            // No check ran on it: with one set, that is not a pass.
+            let check = tokio::task::spawn_blocking(move || ws::user_check(&t.repo)).await;
+            let overall = (!matches!(check, Ok(Ok(None)))).then_some(Overall::Failed);
+            let recorded = sh.store().set_final_commit(&id, &tip, overall, &now());
             if let Err(e) = recorded {
                 eprintln!("IGris could not record the commit of task {id}: {e}");
                 continue;
@@ -434,6 +451,7 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
         target_branch,
         target_commit,
         flags,
+        overall,
         ..
     } = &card.kind
     else {
@@ -478,6 +496,15 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
             ));
         }
     }
+    let unchecked = matches!(overall, Overall::Failed | Overall::PartlyVerified);
+    if unchecked && !anyway {
+        return Err(refusal(
+            "check_not_passed",
+            format!("Your check hasn't passed on what task {task} would land."),
+            "It failed or didn't finish, or a branch has moved since it ran; the card says which.",
+            "Reply to the task to have it fixed, drop it, or choose Land anyway.",
+        ));
+    }
     let (repo, merge) = (t.repo.clone(), commit.to_owned());
     let head = blocking(move || ws::fast_forward(&repo, &merge))
         .await
@@ -495,8 +522,9 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
     let _ = sh.tx.send(CoreMsg::CardClosed {
         card: card.id.clone(),
     });
-    // Before M5 there are no checks, so `anyway` overrides nothing (D115).
-    let anyway = if anyway {
+    let anyway = if unchecked {
+        " You chose to land it although your check hasn't passed."
+    } else if anyway {
         " Land anyway was asked; nothing blocked the land."
     } else {
         ""
@@ -506,6 +534,12 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
         TaskEvent::Note(format!("Landed: {target_branch} is now at {head}.{anyway}")),
     )
     .map_err(store_err)?;
+    // What landed is the merge, so its record says what the card said of it.
+    if t.overall.is_some() {
+        sh.store()
+            .set_overall(task, *overall, &now())
+            .map_err(store_err)?;
+    }
     sh.set_state(task, TaskState::Landed).map_err(store_err)?;
     remove_worktree(sh, &t).await;
     Ok(vec![])

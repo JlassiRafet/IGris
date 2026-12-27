@@ -2,7 +2,9 @@
 //! and Enter (D08); nothing is preselected, and a letter only picks. Every agent or repo
 //! string is cleaned before it is drawn.
 
-use igris_contracts::{Answer, Card, CardKind, ClientMsg, PermissionRequest, TaskState, ToolKind};
+use igris_contracts::{
+    Answer, Card, CardKind, ClientMsg, Overall, PermissionRequest, TaskState, ToolKind,
+};
 use igris_core::text::{clean, clean_clip};
 
 use crate::app::{Cmd, Focus, Model, Overlay};
@@ -55,6 +57,7 @@ pub enum Button {
     Deny,
     Cancel,
     Land,
+    LandAnyway,
     Drop,
     ViewDiff,
     Review,
@@ -69,6 +72,7 @@ impl Button {
             Button::Deny => "Deny",
             Button::Cancel => "Cancel task",
             Button::Land => "Land",
+            Button::LandAnyway => "Land anyway",
             Button::Drop => "Drop",
             Button::ViewDiff => "View diff",
             Button::Review => "Review automation changes",
@@ -83,7 +87,7 @@ impl Button {
             Button::AllowForTask => 't',
             Button::Deny | Button::Drop => 'd',
             Button::Cancel => 'c',
-            Button::Land => 'l',
+            Button::Land | Button::LandAnyway => 'l',
             Button::ViewDiff => 'v',
             Button::Review => 'r',
             Button::Approve => 'a',
@@ -147,6 +151,10 @@ fn buttons_of(m: &Model, c: &Card) -> Vec<Button> {
         CardKind::Land { .. } if automation_open(m, &c.task).is_some() => {
             vec![Button::Review, Button::Drop, Button::ViewDiff]
         }
+        CardKind::Land {
+            overall: Overall::Failed | Overall::PartlyVerified,
+            ..
+        } => vec![Button::LandAnyway, Button::Drop, Button::ViewDiff],
         CardKind::Land { .. } => vec![Button::Land, Button::Drop, Button::ViewDiff],
         CardKind::Automation { .. } => vec![Button::Approve, Button::ViewDiff],
         _ => vec![],
@@ -191,11 +199,13 @@ pub fn act(m: &mut Model, s: Owned, b: Button) -> Option<Cmd> {
         (Button::Deny, _) => answer(&card, Answer::Deny),
         (Button::Cancel, _) => answer(&card, Answer::DenyAndCancel),
         (Button::Approve, _) => answer(&card, Answer::AllowOnce),
-        (Button::Land, CardKind::Land { commit, .. }) => Some(Cmd::Send(ClientMsg::Land {
-            task,
-            commit: commit.clone(),
-            anyway: false,
-        })),
+        (Button::Land | Button::LandAnyway, CardKind::Land { commit, .. }) => {
+            Some(Cmd::Send(ClientMsg::Land {
+                task,
+                commit: commit.clone(),
+                anyway: b == Button::LandAnyway,
+            }))
+        }
         (Button::Drop, _) => Some(Cmd::Send(ClientMsg::Drop { task })),
         (
             Button::ViewDiff,
@@ -353,6 +363,7 @@ pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
         CardKind::Land {
             task_branch,
             target_branch,
+            overall,
             flags,
             view,
             ..
@@ -400,13 +411,31 @@ pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
                 ),
                 size,
             ];
+            v.push(
+                match overall {
+                    Overall::Verified => "Check: passed on exactly these files",
+                    Overall::PartlyVerified => {
+                        "Check: passed on the task's commit, not on this merge"
+                    }
+                    Overall::Failed => "Check: not passed; the task's log says why",
+                    Overall::Unverified => "Check: none set (git config igris.check \"<command>\")",
+                }
+                .into(),
+            );
             v.extend(flags.iter().map(|f| format!("Flag: {}", clean(f))));
             v.push(format!(
                 "See exactly what lands: git diff {} {}",
                 clean(&view.target.short),
                 clean(&view.merge.short)
             ));
-            (format!(" ✓ {task} · ready to land "), v)
+            let title = match overall {
+                Overall::Failed => format!(" ! {task} · your check hasn't passed "),
+                Overall::PartlyVerified => {
+                    format!(" ! {task} · your check hasn't seen this merge ")
+                }
+                _ => format!(" ✓ {task} · ready to land "),
+            };
+            (title, v)
         }
         CardKind::Automation { files, .. } => {
             let mut v = vec![

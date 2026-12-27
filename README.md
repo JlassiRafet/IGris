@@ -9,7 +9,7 @@ IGris is a local-first command center for coding agents, written in Rust. It run
 ## What it aims to do
 - **Run each task in its own boundary.** Every agent gets its own git worktree and a per-task sandbox: a private home and temp directories, its task workspace and the system resources it is allowed, and network only to the hosts it needs. Unrelated files, credentials and processes on your machine, and other tasks, are restricted.
 - **Keep you in charge.** An agent asks before it acts outside its sandbox, and IGris shows you the exact action. Nothing is approved by default, and an agent never lands its own work.
-- **Check claims against facts.** IGris runs the project's own checks before and after a task and reports what it verified itself, separately from what the agent says.
+- **Check claims against facts.** IGris runs the check you name on each task's commit and reports what it verified itself, separately from what the agent says.
 - **Stay on your machine.** IGris runs locally and collects no telemetry; it sends nothing off the machine unless you turn it on. Agents talk to the providers you configure, limited by the task's network policy.
 
 Linux comes first, then macOS. Windows is not planned for the first release.
@@ -89,6 +89,26 @@ It also gives the size of the change. The short ids are only for reading: IGris 
 - **View diff** shows what git recorded for each commit (full ids, parents, author, committer, dates and full messages; git records these as given, so they don't prove who did the work), then `git diff` from the target commit to the proposed merge, which is exactly what lands. Esc closes it.
 
 To decide later, leave the card open. IGris lands only onto a branch (not a detached `HEAD`) that contains the commit the task started from, and only when git can fast-forward to the merge without touching your uncommitted changes. A task that changed nothing shows "nothing to land" with Drop.
+
+**Your check.** Name the command that must pass before a task lands, once per repo:
+
+```sh
+git config igris.check "cargo test --offline"
+```
+
+After each commit, a reply's too, IGris runs it with `sh -c` in its own sandbox, on a fresh checkout of that commit: not in the agent's worktree, and without your uncommitted files. It runs on Linux only for now, without network, for at most 30 minutes. Esc twice in the task's tab ends it and keeps the task. The land card says whether it passed; if it failed or didn't finish, the task's log shows the end of its output and where all of it is, and landing takes an explicit **Land anyway**. If your branch has moved since the task started, what lands is a merge the check never saw: the card says so, and it takes **Land anyway** too. The agent can't change the command (IGris ignores files your git config includes, since one could be in the repo), but it can change the tests and scripts the command runs, so read the diff too.
+
+The check sees the programs in `/usr`. Name any other folder it needs, such as a toolchain in your home. It is read-only there, is found at the same place under `~`, and joins the check's `PATH` if it is on yours:
+
+```sh
+git config --add igris.checkRead ~/.cargo/bin
+git config --add igris.checkRead ~/.cargo/registry
+git config --add igris.checkRead ~/.rustup
+```
+
+Name what is inside `~/.cache`, `~/.config` or `~/.local/share`, not those folders themselves: the check has its own.
+
+The code being checked can read the folders you name, so name none that hold secrets (`~/.cargo` itself can hold your crates.io token). Without `igris.check`, nothing is checked and the card says so.
 
 **Automation changes.** If the task adds, changes, renames or deletes a file that runs code (CI workflows, package scripts, git hooks, agent settings), or changes a file's mode, the land card offers **Review automation changes** instead of Land. Review shows those changes and asks you to approve them, for that exact commit. Approving lands nothing; Land then appears on the land card. If the task's branch moves, the approval no longer counts.
 

@@ -10,12 +10,12 @@ use std::time::Instant;
 use igris_agents::fake::Fake;
 use igris_contracts::{
     Adapter, AgentCommand, AgentEvent, AgentKind, AgentSpec, Answer, ApprovalKey, BaseChoice, Card,
-    CardKind, ClientMsg, CoreMsg, DEFAULT_MAX_TURNS, Mode, PermissionRequest, Problem, Role,
-    Secrets, TaskEvent, TaskId, TaskState, TaskSummary, TurnOutcome, Worktree,
+    CardKind, ClientMsg, CoreMsg, DEFAULT_MAX_TURNS, Mode, Overall, PermissionRequest, Problem,
+    Role, Secrets, TaskEvent, TaskId, TaskState, TaskSummary, TurnOutcome, Worktree,
 };
 use igris_store::{NewTask, Store, TaskRecord};
 use serde_json::json;
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::Config;
 use crate::util::{now, task_id};
@@ -48,6 +48,9 @@ struct Live {
     /// The user stopped or cancelled the task. It ends Stopped even if the agent finishes
     /// its turn before it reads the stop.
     cancelled: bool,
+    /// Set once the agent's work is committed and the user's check runs: a stop then ends
+    /// only the check.
+    check: Option<watch::Sender<bool>>,
 }
 
 #[derive(Clone)]
@@ -260,6 +263,7 @@ pub fn schedule(sh: &Arc<Shared>) {
                 cards: HashMap::new(),
                 remembered: HashMap::new(),
                 cancelled: false,
+                check: None,
             },
         );
         let reply = sh.replies().remove(&rec.id);
@@ -554,9 +558,13 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
         Some(TurnOutcome::Completed) => {
             let path = wt.path.clone();
             let msg = commit_message(prompt);
+            let repo = rec.repo.clone();
+            let check = blocking(move || igris_workspace::user_check(&repo)).await?;
             if let Some(c) = blocking(move || igris_workspace::commit(&path, &msg)).await? {
+                // Not passed until the check says so, whatever happens in between.
+                let overall = check.as_ref().map(|_| Overall::Failed);
                 sh.store()
-                    .set_final_commit(id, &c, &now())
+                    .set_final_commit(id, &c, overall, &now())
                     .map_err(|e| e.to_string())?;
                 // Sent before Ready, so a client that sees Ready knows there is something to land.
                 if let Ok(s) = sh.summary(id) {
@@ -569,6 +577,22 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
                 // After a reply, the old card is for the commit before it.
                 crate::land::close_card(sh, id, "igris", "replaced: the reply changed the task")
                     .map_err(|(_, p)| format!("{} {}", p.what, p.why))?;
+                if let Some(check) = check {
+                    let (tx, rx) = watch::channel(false);
+                    if let Some(l) = sh.live().get_mut(id) {
+                        // A stop that came while IGris committed.
+                        tx.send_replace(l.cancelled);
+                        l.check = Some(tx);
+                    }
+                    // The work is committed and recorded as not passed, so it still gets a card.
+                    if let Err(why) = crate::checks::verify(sh, id, &rec.repo, &c, check, rx).await
+                    {
+                        sh.emit(
+                            id,
+                            TaskEvent::Note(format!("Your check couldn't run: {why}.")),
+                        )?;
+                    }
+                }
                 // Opened before Ready, so a client that sees Ready finds the card.
                 if let Err((_, p)) = crate::land::open_card(sh, id).await {
                     sh.emit(
@@ -970,6 +994,9 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
     }
     // Marked and read under one lock, so both are the same run's.
     let agent = sh.live().get_mut(task).map(|l| {
+        if let Some(check) = &l.check {
+            check.send_replace(true);
+        }
         l.cancelled |= l.agent.is_some();
         l.agent.clone()
     });
@@ -1029,9 +1056,12 @@ async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
             .map_err(store_err)?;
     }
     let (cfg, id) = (sh.cfg.clone(), task.to_owned());
-    blocking(move || crate::claude::remove_task_dir(&cfg, &id))
-        .await
-        .map_err(store_err)?;
+    blocking(move || {
+        crate::checks::remove_logs(&cfg, &id)?;
+        crate::claude::remove_task_dir(&cfg, &id)
+    })
+    .await
+    .map_err(store_err)?;
     sh.set_state(task, TaskState::Dropped).map_err(store_err)?;
     Ok(vec![])
 }

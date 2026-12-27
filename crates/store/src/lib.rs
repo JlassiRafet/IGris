@@ -173,11 +173,27 @@ impl Store {
         )
     }
 
-    pub fn set_final_commit(&self, id: &str, commit: &str, at: &str) -> Result<()> {
+    /// `overall` belongs to the commit, so both change together: a new commit never keeps
+    /// the last one's result.
+    pub fn set_final_commit(
+        &self,
+        id: &str,
+        commit: &str,
+        overall: Option<Overall>,
+        at: &str,
+    ) -> Result<()> {
         self.update(
             id,
-            "UPDATE tasks SET final_commit = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, commit, at],
+            "UPDATE tasks SET final_commit = ?2, overall = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, commit, overall.as_ref().map(text).transpose()?, at],
+        )
+    }
+
+    pub fn set_overall(&self, id: &str, overall: Overall, at: &str) -> Result<()> {
+        self.update(
+            id,
+            "UPDATE tasks SET overall = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, text(&overall)?, at],
         )
     }
 
@@ -351,12 +367,25 @@ impl Store {
     }
 
     /// At core start: every task not in an end state becomes `Interrupted`, except Ready,
-    /// which runs nothing and keeps its land card, and a task that was Ready before a reply, which goes
-    /// back to Ready. Returns the interrupted ids.
+    /// which runs nothing and keeps its land card, and a task that was Ready before a reply or
+    /// was being checked, which goes back to Ready. Returns the interrupted ids.
     pub fn recover(&self, at: &str) -> Result<Vec<TaskId>> {
         let tx = self.conn.unchecked_transaction()?;
         let interrupted = text(&TaskState::Interrupted)?;
         let ends = END_STATES.iter().map(text).collect::<Result<Vec<_>>>()?;
+        // The agent's work is committed before the check, so only the check was lost.
+        let checking = tx
+            .prepare("UPDATE tasks SET state = ?1, updated_at = ?2 WHERE state = ?3 RETURNING id")?
+            .query_map(
+                params![text(&TaskState::Ready)?, at, text(&TaskState::Checking)?],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<TaskId>>>()?;
+        for task in checking {
+            let note = "IGris stopped before your check was done, so it hasn't passed.";
+            self.append_event(&task, at, &TaskEvent::Note(note.into()))?;
+            self.append_event(&task, at, &TaskEvent::State(TaskState::Ready))?;
+        }
         // A task that was Ready before was working on a reply, and still has what it had.
         let ready = tx
             .prepare(

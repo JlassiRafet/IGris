@@ -83,7 +83,11 @@ impl Log {
             TaskEvent::Progress { step, of, label } => {
                 self.igris(format!("── {} ({step}/{of}) ──", clean(label)));
             }
-            TaskEvent::Note(n) => self.detail(clean(n)),
+            TaskEvent::Note(n) => {
+                for line in n.lines() {
+                    self.detail(clean(line));
+                }
+            }
         }
         self.open = false;
     }
