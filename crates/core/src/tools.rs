@@ -69,6 +69,8 @@ pub(crate) fn tools(
     let path = std::env::split_paths(&user_path)
         .filter_map(|d| d.canonicalize().ok())
         .filter(|d| read.iter().any(|r| d.starts_with(r)))
+        // `PATH` can't hold a `:` in a name: it would name other folders.
+        .filter(|d| std::env::join_paths([d]).is_ok())
         .collect();
     // Debian and Ubuntu name `cc` and others through links here, all to programs in /usr.
     let links = Path::new("/etc/alternatives");

@@ -612,13 +612,19 @@ fn resolved(path: &Path) -> io::Result<PathBuf> {
     Ok(out)
 }
 
-fn strings(paths: &[&Path]) -> io::Result<Vec<String>> {
+/// Paths as srt's settings hold them. srt reads `*`, `?` and `[…]` as a pattern unless told not to.
+fn strings(paths: &[&Path]) -> io::Result<Vec<Value>> {
     paths
         .iter()
         .map(|p| {
-            p.to_str()
-                .map(str::to_owned)
-                .ok_or_else(|| refused(format!("{} is not UTF-8", p.display())))
+            let s = p
+                .to_str()
+                .ok_or_else(|| refused(format!("{} is not UTF-8", p.display())))?;
+            Ok(if s.contains(['*', '?', '[', ']']) {
+                json!({ "path": s, "literal": true })
+            } else {
+                json!(s)
+            })
         })
         .collect()
 }

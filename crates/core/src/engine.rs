@@ -322,6 +322,9 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
     let id = rec.id.as_str();
     sh.set_state(id, TaskState::Preparing)?;
     let prompt = reply.unwrap_or(&rec.text);
+    // Read again when the work is done; a setting that can't be read shouldn't cost a run first.
+    let repo = rec.repo.clone();
+    blocking(move || igris_workspace::user_check(&repo)).await?;
     let wt = if reply.is_some() {
         let (Some(path), Some(branch), Some(base)) = (
             rec.worktree.clone(),

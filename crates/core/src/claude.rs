@@ -1347,9 +1347,19 @@ echo done"#;
         let tool = tools.join("bin/mytool");
         fs::write(&tool, "#!/bin/sh\ncat ~/tools/data; echo\n").unwrap();
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
-        s.host.path = Some(tools.join("bin").into_os_string());
         let named = tools.to_str().unwrap();
         git(&s.root.join("repo"), &["config", "igris.read", named]);
+        // `PATH` can't hold this one: its `:` would leave an empty entry, the current folder.
+        let odd = s.host.home.join("odd:");
+        fs::create_dir(&odd).unwrap();
+        std::os::unix::fs::symlink(&odd, s.host.home.join("bin")).unwrap();
+        let link = s.host.home.join("bin");
+        s.host.path = Some(std::env::join_paths([link, tools.join("bin")]).unwrap());
+        let odd = odd.to_str().unwrap();
+        git(
+            &s.root.join("repo"),
+            &["config", "--add", "igris.read", odd],
+        );
 
         let (program, lead) = probe();
         let l = launch_for_check(&mut s, "t16-claude");
