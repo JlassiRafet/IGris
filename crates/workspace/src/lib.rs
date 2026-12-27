@@ -164,6 +164,12 @@ fn admin_dir(wt: &Path) -> Result<PathBuf> {
     })
 }
 
+/// The one file of the host's record of `wt` a task may see, so that the worktree's `.git`
+/// link leads somewhere inside the sandbox: `commondir`, which only says `../..`.
+pub fn link_marker(wt: &Worktree) -> Result<PathBuf> {
+    Ok(fs::canonicalize(admin_dir(&wt.path)?)?.join("commondir"))
+}
+
 /// NUL-separated path list from git (`-z`).
 fn git_paths(dir: &Path, args: &[&str]) -> Result<Vec<PathBuf>> {
     let out = git(dir, args)?;
