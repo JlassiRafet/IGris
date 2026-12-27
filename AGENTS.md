@@ -25,8 +25,11 @@ IGris is a local-first, pure-Rust command center that runs, watches and reviews 
 - Reports separate IGris's own runs from agent claims. Adapters claim only tested features.
 
 ## Workflow
+- [PROJECT.md](PROJECT.md) holds the goal, and only the maintainer changes it. Pick the smallest task that moves directly toward it; issues are provisional.
 - Branch from an up-to-date `main`. One change per branch and per PR, touching only the files it needs. Conventional Commits.
 - `crates/contracts` (shared types, socket protocol, mailbox format) and `crates/store/migrations` are interfaces: a change to either has `[interface]` in the PR title and is explained in the description.
+- Before a PR is called ready, a fresh session of another agent reviews and tests it in a throwaway copy. Give it the goal, these rules, a plain spec and the code; keep back your reasoning, your tests and hints. Fix the real gaps, then ask a new session, until none remain.
+- Merging, tagging and releasing need the maintainer's explicit yes.
 - Changes to CI workflows, package scripts or hooks need their own approval before they land.
 - Crate dependencies point down only: `cli → core, tui → the rest → contracts`.
 
@@ -34,4 +37,5 @@ IGris is a local-first, pure-Rust command center that runs, watches and reviews 
 - `cargo build --workspace --locked` · `cargo test --workspace --locked`
 - `cargo clippy --workspace --all-targets --locked -- -D warnings` · `cargo fmt --all --check`
 - TUI snapshots: `cargo insta test`, `cargo insta review`. Live agent tests: `IGRIS_LIVE=1`, by hand, never in CI.
+- Codex's own sandbox refuses Unix sockets, so the core and CLI socket tests fail there with `Operation not permitted`: run them outside it.
 - Sandbox tests need the pinned srt: `npm ci --ignore-scripts` in `crates/sandbox/srt`; without it they skip locally and fail under `CI`. On Ubuntu 24.04+ with AppArmor's user-namespace limit they check that srt refuses instead.
