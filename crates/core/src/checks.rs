@@ -158,7 +158,7 @@ struct Tools {
 /// tools look for `~/.cargo/registry` or `~/.rustup`, whichever home that is.
 fn tools(check: &UserCheck, host: &Host, home: &Root) -> Result<Tools, String> {
     let mut read = Vec::new();
-    for named in &check.read {
+    for (i, named) in check.read.iter().enumerate() {
         let at = |e: io::Error| format!("igris.checkRead names {}: {e}", named.display());
         if !named.is_absolute() {
             return Err(format!(
@@ -167,6 +167,16 @@ fn tools(check: &UserCheck, host: &Host, home: &Root) -> Result<Tools, String> {
             ));
         }
         let real = named.canonicalize().map_err(at)?;
+        read.push(real.clone());
+        // Named twice, or inside another named folder: that one's link leads to it.
+        if check.read[..i].contains(named)
+            || check
+                .read
+                .iter()
+                .any(|o| o != named && named.starts_with(o))
+        {
+            continue;
+        }
         if let Ok(rel) = named.strip_prefix(&host.home)
             && !host.home.as_os_str().is_empty()
         {
@@ -175,7 +185,6 @@ fn tools(check: &UserCheck, host: &Host, home: &Root) -> Result<Tools, String> {
             }
             home.symlink(&real, rel).map_err(at)?;
         }
-        read.push(real);
     }
     let own = srt::absolute_path(host.path.as_deref()).unwrap_or_default();
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&own)

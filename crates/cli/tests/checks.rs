@@ -293,6 +293,24 @@ fn a_check_that_cant_run_doesnt_let_the_task_land() {
     assert_eq!(run.land(&seen, false), Err("check_not_passed".into()));
 }
 
+/// The commit is made by then: trouble with the check's own files doesn't lose it.
+#[test]
+fn a_check_without_a_log_still_leaves_the_commit_to_land() {
+    let Some(mut run) = Run::start(|env| {
+        set(env, "true");
+        let data = env.dir.path().join("data/igris");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("checks"), "in the way").unwrap();
+    }) else {
+        return;
+    };
+    let seen = run.ready();
+    assert!(seen.notes.contains("couldn't run"), "{}", seen.notes);
+    assert_eq!(seen.overall, Some(Overall::Failed));
+    assert_eq!(run.land(&seen, false), Err("check_not_passed".into()));
+    run.land(&seen, true).unwrap();
+}
+
 /// A tool folder in the user's home is found on `PATH` and at the same place under `~`, and
 /// stays read-only; the rest of that home stays hidden.
 #[test]
@@ -313,10 +331,18 @@ fn a_check_uses_the_tool_folders_the_user_names() {
                 env.dir.path().display()
             ),
         );
-        common::git(
-            &env.repo,
-            &["config", "igris.checkRead", tools.to_str().unwrap()],
-        );
+        // One inside another, in either order, and one twice.
+        for named in [tools.join("bin"), tools.clone(), tools.join("bin"), tools] {
+            common::git(
+                &env.repo,
+                &[
+                    "config",
+                    "--add",
+                    "igris.checkRead",
+                    named.to_str().unwrap(),
+                ],
+            );
+        }
     }) else {
         return;
     };

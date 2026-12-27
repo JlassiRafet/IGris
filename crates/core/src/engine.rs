@@ -584,7 +584,14 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
                         tx.send_replace(l.cancelled);
                         l.check = Some(tx);
                     }
-                    crate::checks::verify(sh, id, &rec.repo, &c, check, rx).await?;
+                    // The work is committed and recorded as not passed, so it still gets a card.
+                    if let Err(why) = crate::checks::verify(sh, id, &rec.repo, &c, check, rx).await
+                    {
+                        sh.emit(
+                            id,
+                            TaskEvent::Note(format!("Your check couldn't run: {why}.")),
+                        )?;
+                    }
                 }
                 // Opened before Ready, so a client that sees Ready finds the card.
                 if let Err((_, p)) = crate::land::open_card(sh, id).await {
