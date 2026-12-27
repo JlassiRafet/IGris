@@ -2,10 +2,10 @@
 //! committed before it can land.
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use igris_contracts::{Check, CheckResult, CheckState, Overall, Secrets, TaskEvent, TaskState};
@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 
 use crate::Config;
-use crate::claude::{Host, launch_canaries, task_dir};
+use crate::claude::{Host, launch_canaries};
 use crate::engine::{Shared, blocking};
 use crate::mailbox::Mailbox;
 use crate::util::now;
@@ -26,9 +26,12 @@ use crate::util::now;
 const LIMIT: Duration = Duration::from_secs(30 * 60);
 const PROBE_LIMIT: Duration = Duration::from_secs(60);
 const GRACE: Duration = Duration::from_secs(2);
-/// How much of the end of the output the log keeps, and how many lines of it the task shows.
-const KEEP: usize = 256 * 1024;
+/// How much output the log file takes, and how much of its end is held to be shown: that many
+/// lines, each cut to so many characters.
+const LOG_MAX: usize = 64 * 1024 * 1024;
+const LAST: usize = 64 * 1024;
 const SHOW: usize = 20;
+const LINE: usize = 400;
 
 /// Runs `check` on `commit` and records how it went. The caller recorded the commit as not
 /// passed, so whatever cuts this short leaves it that way; only a pass changes it.
@@ -49,29 +52,39 @@ pub(crate) async fn verify(
         )),
     )?;
     let started = Instant::now();
-    let mut log = String::new();
-    let ran = run(&sh.cfg, task, repo, commit, &check, &mut log, &mut stop).await;
+    let (cfg, id, name) = (sh.cfg.clone(), task.to_owned(), format!("{commit}.log"));
+    let (file, log_path) = blocking(move || {
+        let dir = Root::open(&cfg.paths.data)?;
+        dir.create_private_dir_all(&logs(&id))?;
+        let dir = dir.open_dir(&logs(&id))?;
+        Ok::<_, io::Error>((dir.write(Path::new(&name))?, dir.path().join(&name)))
+    })
+    .await
+    .map_err(|e| format!("the check's log can't be written: {e}"))?;
+    let log = Mutex::new(Log::new(file));
+    let ran = run(&sh.cfg, task, repo, commit, &check, &log, &mut stop).await;
+    let log = log.into_inner().unwrap_or_else(|p| p.into_inner());
     let (state, exit_code, why) = match ran {
         Ok(Some(0)) => (CheckState::Passed, Some(0), None),
         Ok(code) => (CheckState::Failed, code, None),
         Err(why) => (CheckState::CouldntRun, None, Some(why)),
     };
-    let log_path = task_dir(&sh.cfg, task).join("check.log");
-    let (cfg, id, text) = (sh.cfg.clone(), task.to_owned(), log.clone());
-    let kept = blocking(move || finish(&cfg, &id, &text)).await;
+    let (cfg, id) = (sh.cfg.clone(), task.to_owned());
+    let tidied = blocking(move || remove(&cfg, &check_dir(&id))).await;
     let mut note = why.map_or_else(String::new, |w| format!("The check didn't finish: {w}.\n"));
-    if let Err(e) = kept {
-        note.push_str(&format!("The check's files couldn't be tidied: {e}\n"));
+    if let Err(e) = tidied {
+        note.push_str(&format!("The check's files couldn't be removed: {e}\n"));
+    }
+    if let Some(e) = &log.lost {
+        note.push_str(&format!("The check's log isn't complete: {e}\n"));
     }
     if state != CheckState::Passed {
-        let lines: Vec<&str> = log.lines().collect();
-        let from = lines.len().saturating_sub(SHOW);
-        if from < lines.len() {
-            note.push_str("The end of the check's output:\n");
-        }
-        for l in &lines[from..] {
-            note.push_str(&crate::text::clean(l));
-            note.push('\n');
+        let end = log.end();
+        if !end.is_empty() {
+            note.push_str(&format!(
+                "The end of the check's output:\n{}\n",
+                end.join("\n")
+            ));
         }
         if exit_code == Some(127) {
             note.push_str(
@@ -109,16 +122,23 @@ pub(crate) async fn verify(
     Ok(())
 }
 
-/// Keeps the log and removes the checkout and home the check ran in.
-fn finish(cfg: &Config, task: &str, log: &str) -> io::Result<()> {
-    let (data, rel) = (Root::open(&cfg.paths.data)?, Path::new("tasks").join(task));
-    data.create_private_dir_all(&rel)?;
-    let dir = data.open_dir(&rel)?;
-    let mut f = dir.write(Path::new("check.log"))?;
-    for l in log.lines() {
-        writeln!(f, "{}", crate::text::clean(l))?;
-    }
-    match dir.remove_dir_all(Path::new("check")) {
+/// Where a check runs, beneath the data folder: its checkout, home and sandbox settings.
+fn check_dir(task: &str) -> PathBuf {
+    Path::new("tasks").join(task).join("check")
+}
+
+/// A task's check logs beneath the data folder, one per commit. They outlast the task's own
+/// folder, which goes when it lands: they are the record of what IGris checked.
+fn logs(task: &str) -> PathBuf {
+    Path::new("checks").join(task)
+}
+
+pub(crate) fn remove_logs(cfg: &Config, task: &str) -> io::Result<()> {
+    remove(cfg, &logs(task))
+}
+
+fn remove(cfg: &Config, rel: &Path) -> io::Result<()> {
+    match Root::open(&cfg.paths.data)?.remove_dir_all(rel) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
@@ -177,7 +197,7 @@ async fn run(
     repo: &Path,
     commit: &str,
     check: &UserCheck,
-    log: &mut String,
+    log: &Mutex<Log>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<i32>, String> {
     cfg.paths.srt_sockets_fit(task.len()).map_err(|len| {
@@ -200,11 +220,8 @@ async fn run(
             .map_err(|e| format!("the sandbox isn't ready ({e}); run `igris doctor`"))?;
         let host = Host::from_env()?;
         let data = Root::open(&cfg2.paths.data).map_err(text)?;
-        let rel = Path::new("tasks").join(&id).join("check");
-        match data.remove_dir_all(&rel) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(text(e)),
-            _ => {}
-        }
+        let rel = check_dir(&id);
+        remove(&cfg2, &rel).map_err(text)?;
         for d in ["home", "checkout"] {
             data.create_private_dir_all(&rel.join(d)).map_err(text)?;
         }
@@ -295,16 +312,14 @@ async fn run(
     let out = group.child().stdout.take().expect("piped");
     let err = group.child().stderr.take().expect("piped");
     let lost = |e: io::Error| format!("its processes couldn't be followed ({e})");
-    let (status, out, err) = tokio::select! {
-        r = async { tokio::try_join!(group.wait(LIMIT), tail(out), tail(err)) } => r.map_err(lost)?,
+    let (status, ..) = tokio::select! {
+        r = async { tokio::try_join!(group.wait(LIMIT), pump(out, log), pump(err, log)) } => r.map_err(lost)?,
         // The sender lives as long as the task holds its slot, so this is a stop.
         () = async { stop.wait_for(|s| *s).await.ok(); } => {
             group.stop().await.map_err(lost)?;
             return Err(STOPPED.into());
         }
     };
-    log.push_str(&out);
-    log.push_str(&err);
     match status {
         Ok(s) => Ok(s.code()),
         Err(_) => Err(format!(
@@ -314,32 +329,86 @@ async fn run(
     }
 }
 
-/// Reads all of `pipe` and keeps its last [`KEEP`] bytes.
-async fn tail(mut pipe: impl AsyncRead + Unpin) -> io::Result<String> {
-    let mut kept: Vec<u8> = Vec::new();
+/// The check's output, made safe to print as it arrives: all of it goes to the log file, and
+/// the end stays here to be shown.
+struct Log {
+    file: File,
+    left: usize,
+    last: String,
+    lost: Option<io::Error>,
+}
+
+impl Log {
+    fn new(file: File) -> Log {
+        Log {
+            file,
+            left: LOG_MAX,
+            last: String::new(),
+            lost: None,
+        }
+    }
+
+    fn add(&mut self, text: &str) {
+        let safe: String = text
+            .split_inclusive('\n')
+            .map(|l| match l.strip_suffix('\n') {
+                Some(l) => crate::text::clean(&l.replace('\t', "    ")) + "\n",
+                None => crate::text::clean(&l.replace('\t', "    ")),
+            })
+            .collect();
+        self.last.push_str(&safe);
+        if self.last.len() > 2 * LAST {
+            let from = self.last.ceil_char_boundary(self.last.len() - LAST);
+            self.last.drain(..from);
+        }
+        if self.left == 0 {
+            return;
+        }
+        let written = if safe.len() <= self.left {
+            self.left -= safe.len();
+            self.file.write_all(safe.as_bytes())
+        } else {
+            self.left = 0;
+            writeln!(
+                self.file,
+                "\n[IGris keeps the first {} MiB]",
+                LOG_MAX / 1024 / 1024
+            )
+        };
+        if let Err(e) = written {
+            self.left = 0;
+            self.lost = Some(e);
+        }
+    }
+
+    /// The last lines, each short enough to show.
+    fn end(&self) -> Vec<String> {
+        let lines: Vec<&str> = self.last.lines().collect();
+        lines[lines.len().saturating_sub(SHOW)..]
+            .iter()
+            .map(|l| crate::text::clean_clip(l, LINE))
+            .collect()
+    }
+}
+
+/// Reads `pipe` to its end into the log. A character cut by a read waits for its rest.
+async fn pump(mut pipe: impl AsyncRead + Unpin, log: &Mutex<Log>) -> io::Result<()> {
+    let mut part: Vec<u8> = Vec::new();
     let mut buf = [0; 8192];
-    let mut cut = false;
     loop {
         let n = pipe.read(&mut buf).await?;
+        part.extend_from_slice(&buf[..n]);
+        let whole = match std::str::from_utf8(&part) {
+            Err(e) if e.error_len().is_none() && n > 0 => e.valid_up_to(),
+            _ => part.len(),
+        };
+        let text = String::from_utf8_lossy(&part[..whole]).into_owned();
+        part.drain(..whole);
+        log.lock().unwrap_or_else(|p| p.into_inner()).add(&text);
         if n == 0 {
-            break;
-        }
-        kept.extend_from_slice(&buf[..n]);
-        if kept.len() > 2 * KEEP {
-            kept.drain(..kept.len() - KEEP);
-            cut = true;
+            return Ok(());
         }
     }
-    if kept.len() > KEEP {
-        kept.drain(..kept.len() - KEEP);
-        cut = true;
-    }
-    let text = String::from_utf8_lossy(&kept).into_owned();
-    Ok(if cut {
-        format!("[earlier output cut]\n{text}")
-    } else {
-        text
-    })
 }
 
 #[cfg(test)]
@@ -347,11 +416,39 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn the_log_keeps_the_end_of_a_long_output() {
-        let long = format!("first{}last", "x".repeat(3 * KEEP));
-        let kept = tail(long.as_bytes()).await.unwrap();
-        assert!(kept.starts_with("[earlier output cut]\n") && kept.ends_with("last"));
-        assert!(!kept.contains("first") && kept.len() < KEEP + 100);
-        assert_eq!(tail(&b"short"[..]).await.unwrap(), "short");
+    async fn the_log_has_all_of_the_output_and_shows_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let log = Mutex::new(Log::new(File::create(&path).unwrap()));
+        // 8192-byte reads cut some of these two-byte characters in half.
+        let long = format!("first\n{}\n\tred \u{1b}[31mx\nlast", "xé".repeat(LAST));
+        pump(long.as_bytes(), &log).await.unwrap();
+        let log = log.into_inner().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            long.replace('\t', "    ").replace('\u{1b}', "\\u{1b}")
+        );
+        let end = log.end();
+        assert_eq!(end.last().unwrap(), "last");
+        assert!(end.iter().all(|l| l.chars().count() <= LINE));
+        assert!(log.lost.is_none() && log.last.len() <= 2 * LAST);
+    }
+
+    #[test]
+    fn a_log_that_never_ends_doesnt_fill_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut log = Log::new(File::create(&path).unwrap());
+        log.left = 10;
+        log.add("12345\n");
+        log.add("too much\n");
+        log.add("the end\n");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("12345\n") && !text.contains("too much"),
+            "{text}"
+        );
+        assert!(log.end().contains(&"the end".to_owned()));
     }
 }

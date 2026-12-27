@@ -1049,9 +1049,12 @@ async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
             .map_err(store_err)?;
     }
     let (cfg, id) = (sh.cfg.clone(), task.to_owned());
-    blocking(move || crate::claude::remove_task_dir(&cfg, &id))
-        .await
-        .map_err(store_err)?;
+    blocking(move || {
+        crate::checks::remove_logs(&cfg, &id)?;
+        crate::claude::remove_task_dir(&cfg, &id)
+    })
+    .await
+    .map_err(store_err)?;
     sh.set_state(task, TaskState::Dropped).map_err(store_err)?;
     Ok(vec![])
 }

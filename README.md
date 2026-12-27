@@ -96,7 +96,7 @@ To decide later, leave the card open. IGris lands only onto a branch (not a deta
 git config igris.check "cargo test --offline"
 ```
 
-After each commit, a reply's too, IGris runs it with `sh -c` in its own sandbox, on a fresh checkout of that commit: not in the agent's worktree, and without your uncommitted files. It has no network and 30 minutes. Esc twice in the task's tab ends it and keeps the task. The land card says whether it passed; if it failed or didn't finish, the task's log shows the end of its output, and landing takes an explicit **Land anyway**. If your branch has moved since, the card says that the check passed on the task's commit, not on the merge. The agent can't change the command, but it can change the tests and scripts the command runs, so read the diff too.
+After each commit, a reply's too, IGris runs it with `sh -c` in its own sandbox, on a fresh checkout of that commit: not in the agent's worktree, and without your uncommitted files. It has no network and 30 minutes. Esc twice in the task's tab ends it and keeps the task. The land card says whether it passed; if it failed or didn't finish, the task's log shows the end of its output and where all of it is, and landing takes an explicit **Land anyway**. If your branch has moved since, the card says that the check passed on the task's commit, not on the merge. The agent can't change the command, but it can change the tests and scripts the command runs, so read the diff too.
 
 The check sees the programs in `/usr`. Name any other folder it needs, such as a toolchain in your home. It is read-only there, is found at the same place under `~`, and joins the check's `PATH` if it is on yours:
 

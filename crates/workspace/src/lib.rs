@@ -897,7 +897,9 @@ pub struct UserCheck {
 }
 
 pub fn user_check(repo: &Path) -> Result<Option<UserCheck>> {
-    let (_, command) = git_code(repo, &["config", "--get", "igris.check"])?;
+    // Ended by NUL, so the command stays as the user wrote it to the last space.
+    let (_, command) = git_code(repo, &["config", "-z", "--get", "igris.check"])?;
+    let command = command.trim_end_matches('\0').to_owned();
     if command.trim().is_empty() {
         return Ok(None);
     }

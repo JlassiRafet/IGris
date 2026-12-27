@@ -329,7 +329,8 @@ fn a_check_uses_the_tool_folders_the_user_names() {
 /// The work is committed by then, so stopping the check keeps the task: Ready, not checked.
 #[test]
 fn stopping_a_check_keeps_the_task_but_it_hasnt_passed() {
-    let Some(mut run) = Run::start(|env| set(env, "echo started > mark; sleep 300")) else {
+    let Some(mut run) = Run::start(|env| set(env, "echo so ' ' far; echo x > mark; sleep 300"))
+    else {
         return;
     };
     let tree = checking(&mut run);
@@ -340,6 +341,7 @@ fn stopping_a_check_keeps_the_task_but_it_hasnt_passed() {
     assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(seen.results[0].state, CheckState::CouldntRun);
     assert_eq!(seen.overall, Some(Overall::Failed));
+    assert!(seen.notes.contains("so   far"), "{}", seen.notes);
     assert!(!tree.exists(), "the checkout was left behind");
     assert_eq!(run.land(&seen, false), Err("check_not_passed".into()));
 }
@@ -376,6 +378,31 @@ fn a_core_killed_during_a_check_brings_the_task_back_unchecked() {
     };
     assert_eq!(run.land(&seen, false), Err("check_not_passed".into()));
     run.land(&seen, true).unwrap();
+}
+
+/// Each commit has its own check and its own log, which holds all of the output.
+#[test]
+fn a_replys_commit_is_checked_again_and_the_first_log_stays() {
+    let command = "git log -1 --format=%B; seq 100000; exit 1";
+    let Some(mut run) = Run::start(|env| set(env, command)) else {
+        return;
+    };
+    let first = run.ready();
+    let recording = RECORDING.replace("from the agent", "again");
+    fs::write(run.env.dir.path().join("rec.jsonl"), recording).unwrap();
+    run.send(ClientMsg::Message {
+        task: first.task.clone(),
+        text: "do it again".into(),
+    });
+    let second = run.ready();
+    assert_ne!(first.commit, second.commit);
+    for (seen, prompt) in [(&first, "write the result"), (&second, "do it again")] {
+        assert_eq!(seen.results.len(), 1);
+        let log = fs::read_to_string(&seen.results[0].log_path).unwrap();
+        assert!(log.contains(prompt), "{}", &log[..200]);
+        assert!(log.contains("\n1\n2\n3\n") && log.contains("\n99999\n100000\n"));
+        assert!(seen.notes.contains("100000"));
+    }
 }
 
 /// What lands is the merge. Once the target has moved, that isn't what the check ran on.

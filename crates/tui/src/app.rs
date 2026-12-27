@@ -264,11 +264,11 @@ impl Model {
 
 const HOME_PLACEHOLDER: &str = "Describe a task…";
 
-/// Still going: waiting to start, working, or waiting on a card.
+/// Still going: waiting to start, working, being checked, or waiting on a card.
 fn going(s: TaskState) -> bool {
     matches!(
         s,
-        TaskState::Queued | TaskState::Running | TaskState::NeedsYou
+        TaskState::Queued | TaskState::Running | TaskState::NeedsYou | TaskState::Checking
     )
 }
 
@@ -1281,6 +1281,17 @@ pub mod tests {
         );
         // The pick is used up: a second Enter sends nothing more.
         assert_eq!(key(&mut m, KeyCode::Enter), None);
+    }
+
+    #[test]
+    fn a_running_check_can_be_stopped_and_counts_as_running() {
+        let mut m = on_task_tab();
+        let id = m.tasks[0].s.id.clone();
+        let checking = summary(&id, TaskState::Checking, None, 0);
+        update(&mut m, Msg::from(CoreMsg::Task(checking)));
+        assert!(!m.quit_buttons().contains(&QuitButton::StopCore));
+        assert_eq!(esc(&mut m), None);
+        assert_eq!(esc(&mut m), Some(Cmd::Send(ClientMsg::Stop { task: id })));
     }
 
     #[test]
