@@ -11,6 +11,7 @@ use igris_contracts::{
 };
 use igris_store::TaskRecord;
 use igris_workspace as ws;
+use tokio::sync::watch;
 
 use crate::engine::{Reply, Shared, blocking, not_found, problem, store_err};
 use crate::util::now;
@@ -105,10 +106,10 @@ fn cut(mut diff: String, whole: &str) -> String {
     diff
 }
 
-/// The land card's binding, from the repo as it is now. Blocking (git).
-fn binding(t: &TaskRecord) -> Result<CardKind, Refusal> {
-    let (Some(base), Some(task_branch), Some(checked)) =
-        (&t.base_commit, &t.branch, &t.final_commit)
+/// The land card's binding, from the repo as it is now. `passed` is the tree the user's check
+/// has just passed on, if it has. Blocking (git).
+fn binding(t: &TaskRecord, passed: Option<&str>) -> Result<CardKind, Refusal> {
+    let (Some(base), Some(task_branch), Some(_)) = (&t.base_commit, &t.branch, &t.final_commit)
     else {
         return Err(refusal(
             "nothing_to_land",
@@ -162,13 +163,11 @@ fn binding(t: &TaskRecord) -> Result<CardKind, Refusal> {
             &format!("git diff {target_commit} {commit}"),
         ),
     });
-    // The check's result is for the task's commit. What lands is the merge, so a pass counts
-    // in full only while the two hold the same files.
+    // What lands is the merge, so a pass counts only for exactly its files.
     let overall = match t.overall {
         None => Overall::Unverified,
-        Some(Overall::Verified) if task_commit != *checked => Overall::Failed,
         Some(Overall::Verified)
-            if !ws::same_files(repo, &commit, &task_commit).map_err(git_refusal)? =>
+            if passed != Some(&ws::tree(repo, &commit).map_err(git_refusal)?) =>
         {
             Overall::PartlyVerified
         }
@@ -186,8 +185,8 @@ fn binding(t: &TaskRecord) -> Result<CardKind, Refusal> {
     })
 }
 
-async fn binding_now(t: TaskRecord) -> Result<CardKind, Refusal> {
-    tokio::task::spawn_blocking(move || binding(&t))
+async fn binding_now(t: TaskRecord, passed: Option<String>) -> Result<CardKind, Refusal> {
+    tokio::task::spawn_blocking(move || binding(&t, passed.as_deref()))
         .await
         .map_err(git_refusal)?
 }
@@ -233,9 +232,13 @@ fn approved(sh: &Shared, task: &str, commit: &str, files: &[String]) -> Result<b
 
 /// Opens a land card bound to the repo as it is now, and, when it has flags not yet
 /// approved for this exact commit, the automation card before it.
-pub(crate) async fn open_card(sh: &Arc<Shared>, task: &str) -> Result<Card, Refusal> {
+pub(crate) async fn open_card(
+    sh: &Arc<Shared>,
+    task: &str,
+    passed: Option<String>,
+) -> Result<Card, Refusal> {
     let t = sh.store().task(task).map_err(|_| not_found(task))?;
-    let kind = binding_now(t.clone()).await?;
+    let kind = binding_now(t.clone(), passed).await?;
     if let CardKind::Land {
         task_commit, flags, ..
     } = &kind
@@ -267,6 +270,29 @@ pub(crate) async fn open_card(sh: &Arc<Shared>, task: &str) -> Result<Card, Refu
         }
     }
     open_land_card(sh, task, kind)
+}
+
+/// Runs the user's check on the merge that would land now, and returns the files it ran on.
+/// While the task can't be merged, its own commit is checked: that still says something.
+pub(crate) async fn check(
+    sh: &Arc<Shared>,
+    task: &str,
+    check: ws::UserCheck,
+    stop: watch::Receiver<bool>,
+) -> Result<Option<String>, String> {
+    let t = sh.store().task(task).map_err(|e| e.to_string())?;
+    let commit = match binding_now(t.clone(), None).await {
+        Ok(CardKind::Land { commit, .. }) => commit,
+        _ => t.final_commit.ok_or("the task has no commit")?,
+    };
+    // The task is recorded as not passed, so it still gets a card whatever goes wrong here.
+    if let Err(why) = crate::checks::verify(sh, task, &t.repo, &commit, check, stop).await {
+        sh.emit(
+            task,
+            TaskEvent::Note(format!("Your check couldn't run: {why}.")),
+        )?;
+    }
+    blocking(move || ws::tree(&t.repo, &commit)).await.map(Some)
 }
 
 /// At core start: a Ready task whose land card is missing gets one. The last core may have
@@ -308,7 +334,7 @@ pub(crate) async fn reopen_cards(sh: Arc<Shared>) {
         }
         if close_card(&sh, &id, "igris", "replaced at core start").is_ok() {
             // A repo that still can't take it isn't news: the task's log already says why.
-            let _ = open_card(&sh, &id).await;
+            let _ = open_card(&sh, &id, None).await;
         }
     }
 }
@@ -408,7 +434,10 @@ pub(crate) fn approve(sh: &Shared, card: &Card, answer: Answer, from: &str) -> R
     Ok(vec![])
 }
 
-fn stale(why: &str) -> Refusal {
+const MOVED: &str =
+    "The task's branch, the target branch or its commit changed since the card was shown.";
+
+fn stale(why: impl Into<String>) -> Refusal {
     refusal(
         "stale",
         "That land card is out of date.",
@@ -442,7 +471,7 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
     }
     let Some(card) = land_card(sh, task)? else {
         // None yet (the repo wasn't landable at Ready): try again now.
-        open_card(sh, task).await?;
+        open_card(sh, task, None).await?;
         return Err(stale("The task had no land card; a new one is open."));
     };
     let CardKind::Land {
@@ -460,20 +489,31 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
     if commit != card_commit {
         return Err(stale("The commit named isn't the one on the land card."));
     }
-    let now_kind = binding_now(t.clone()).await?;
-    if let CardKind::Land {
+    let now_kind = binding_now(t.clone(), None).await?;
+    let moved = matches!(&now_kind, CardKind::Land {
         task_commit: tc,
         target_branch: tb,
         target_commit: tt,
         ..
-    } = &now_kind
-        && (tc, tb, tt) != (task_commit, target_branch, target_commit)
-    {
+    } if (tc, tb, tt) != (task_commit, target_branch, target_commit));
+    if moved || (*overall == Overall::PartlyVerified && !anyway) {
+        let repo = t.repo.clone();
+        let check = blocking(move || ws::user_check(&repo))
+            .await
+            .map_err(git_refusal)?;
         close_card(sh, task, "igris", "replaced: a side of the merge moved")?;
-        open_card(sh, task).await?;
-        return Err(stale(
-            "The task's branch, the target branch or its commit changed since the card was shown.",
-        ));
+        let Some(check) = check else {
+            // No check is set any more, so there is no result to hold the task to.
+            sh.store()
+                .set_overall(task, None, &now())
+                .map_err(store_err)?;
+            open_card(sh, task, None).await?;
+            return Err(stale(MOVED));
+        };
+        crate::engine::recheck(sh, &t, check).map_err(store_err)?;
+        return Err(stale(format!(
+            "{MOVED} IGris is running your check on what would land now."
+        )));
     }
     if !flags.is_empty() {
         let (t2, tc) = (t.clone(), task_commit.clone());
@@ -537,7 +577,7 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
     // What landed is the merge, so its record says what the card said of it.
     if t.overall.is_some() {
         sh.store()
-            .set_overall(task, *overall, &now())
+            .set_overall(task, Some(*overall), &now())
             .map_err(store_err)?;
     }
     sh.set_state(task, TaskState::Landed).map_err(store_err)?;

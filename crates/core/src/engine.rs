@@ -53,6 +53,21 @@ struct Live {
     check: Option<watch::Sender<bool>>,
 }
 
+impl Live {
+    fn new(rec: &TaskRecord, check: Option<watch::Sender<bool>>) -> Live {
+        Live {
+            kind: rec.agent.clone(),
+            started: Instant::now(),
+            agent: None,
+            messages: None,
+            cards: HashMap::new(),
+            remembered: HashMap::new(),
+            cancelled: false,
+            check,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Pending {
     /// The agent's own id, used only to route the answer back (it may repeat).
@@ -253,19 +268,7 @@ pub fn schedule(sh: &Arc<Shared>) {
         if busy >= sh.cfg.per_agent_limit || live.contains_key(&rec.id) {
             continue;
         }
-        live.insert(
-            rec.id.clone(),
-            Live {
-                kind: rec.agent.clone(),
-                started: Instant::now(),
-                agent: None,
-                messages: None,
-                cards: HashMap::new(),
-                remembered: HashMap::new(),
-                cancelled: false,
-                check: None,
-            },
-        );
+        live.insert(rec.id.clone(), Live::new(&rec, None));
         let reply = sh.replies().remove(&rec.id);
         tokio::spawn(drive(sh.clone(), rec, reply));
     }
@@ -577,6 +580,7 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
                 // After a reply, the old card is for the commit before it.
                 crate::land::close_card(sh, id, "igris", "replaced: the reply changed the task")
                     .map_err(|(_, p)| format!("{} {}", p.what, p.why))?;
+                let mut on = None;
                 if let Some(check) = check {
                     let (tx, rx) = watch::channel(false);
                     if let Some(l) = sh.live().get_mut(id) {
@@ -584,22 +588,10 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
                         tx.send_replace(l.cancelled);
                         l.check = Some(tx);
                     }
-                    // The work is committed and recorded as not passed, so it still gets a card.
-                    if let Err(why) = crate::checks::verify(sh, id, &rec.repo, &c, check, rx).await
-                    {
-                        sh.emit(
-                            id,
-                            TaskEvent::Note(format!("Your check couldn't run: {why}.")),
-                        )?;
-                    }
+                    sh.set_state(id, TaskState::Checking)?;
+                    on = crate::land::check(sh, id, check, rx).await?;
                 }
-                // Opened before Ready, so a client that sees Ready finds the card.
-                if let Err((_, p)) = crate::land::open_card(sh, id).await {
-                    sh.emit(
-                        id,
-                        TaskEvent::Note(format!("No land card yet: {} {}", p.what, p.why)),
-                    )?;
-                }
+                show_land_card(sh, id, on).await?;
             } else {
                 sh.emit(
                     id,
@@ -612,6 +604,56 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
         Some(TurnOutcome::Failed { message }) => Err(message),
         None => Err("the agent exited before finishing its turn".into()),
     }
+}
+
+/// Opened before Ready, so a client that sees Ready finds the card.
+async fn show_land_card(
+    sh: &Arc<Shared>,
+    task: &str,
+    passed: Option<String>,
+) -> Result<(), String> {
+    if let Err((_, p)) = crate::land::open_card(sh, task, passed).await {
+        sh.emit(
+            task,
+            TaskEvent::Note(format!("No land card yet: {} {}", p.what, p.why)),
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs the check again for a Ready task whose merge has changed; the task is Ready again
+/// after it, with a new land card. The caller holds `landing`, so nothing else has the task.
+pub(crate) fn recheck(
+    sh: &Arc<Shared>,
+    rec: &TaskRecord,
+    check: igris_workspace::UserCheck,
+) -> Result<(), String> {
+    let (tx, rx) = watch::channel(false);
+    let id = rec.id.clone();
+    sh.live().insert(id.clone(), Live::new(rec, Some(tx)));
+    // Not passed until it is, whatever happens in between.
+    let begun = sh
+        .store()
+        .set_overall(&id, Some(Overall::Failed), &now())
+        .map_err(|e| e.to_string());
+    if let Err(e) = begun.and_then(|()| sh.set_state(&id, TaskState::Checking)) {
+        sh.live().remove(&id);
+        return Err(e);
+    }
+    let sh = sh.clone();
+    tokio::spawn(async move {
+        let done = async {
+            let on = crate::land::check(&sh, &id, check, rx).await?;
+            show_land_card(&sh, &id, on).await
+        };
+        if let Err(why) = done.await {
+            let _ = sh.emit(&id, TaskEvent::Note(format!("No land card yet: {why}")));
+        }
+        let _ = sh.set_state(&id, TaskState::Ready);
+        sh.live().remove(&id);
+        schedule(&sh);
+    });
+    Ok(())
 }
 
 fn commit_message(text: &str) -> String {
@@ -993,9 +1035,11 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
         return Ok(vec![]);
     }
     // Marked and read under one lock, so both are the same run's.
+    let mut checking = false;
     let agent = sh.live().get_mut(task).map(|l| {
         if let Some(check) = &l.check {
             check.send_replace(true);
+            checking = true;
         }
         l.cancelled |= l.agent.is_some();
         l.agent.clone()
@@ -1005,6 +1049,7 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
             let _ = a.send(AgentCommand::Stop).await;
             Ok(vec![])
         }
+        Some(None) if checking => Ok(vec![]),
         // Holding a slot but no agent yet (preparing): it stops when the agent starts.
         Some(None) => Err((
             "busy".into(),

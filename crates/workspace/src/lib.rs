@@ -954,10 +954,12 @@ pub fn checkout(repo: &Path, commit: &str, dir: &Path, store: &Path) -> Result<(
     run(&["checkout", "-q", "--detach", commit])
 }
 
-/// Whether two commits have exactly the same files.
-pub fn same_files(repo: &Path, a: &str, b: &str) -> Result<bool> {
-    let tree = |c: &str| git(repo, &["rev-parse", "--verify", &format!("{c}^{{tree}}")]);
-    Ok(tree(a)? == tree(b)?)
+/// The id of a commit's files: two commits share it only if all their files are the same.
+pub fn tree(repo: &Path, commit: &str) -> Result<String> {
+    git(
+        repo,
+        &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+    )
 }
 
 /// Whether commit `a` is an ancestor of (or equal to) commit `b`.
