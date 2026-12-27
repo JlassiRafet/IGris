@@ -65,7 +65,7 @@ fn data_survives_a_reopen() {
             T1,
         )
         .unwrap();
-        s.set_final_commit("fix-1a2b", "def", T1).unwrap();
+        s.set_final_commit("fix-1a2b", "def", None, T1).unwrap();
         s.set_agent_session("fix-1a2b", "sess-1", T1).unwrap();
         s.set_cost("fix-1a2b", 0.25, true, T1).unwrap();
         s.append_event("fix-1a2b", T1, &TaskEvent::State(TaskState::Running))
@@ -190,6 +190,37 @@ fn recovery_returns_a_task_that_was_ready_before_to_ready() {
         "{events:?}"
     );
     assert_eq!(events[1].event, TaskEvent::State(TaskState::Ready));
+}
+
+/// The agent's work is committed before the check starts, so a core that dies during the check
+/// loses only the check: also for a task that was never Ready.
+#[test]
+fn recovery_returns_a_task_whose_check_was_cut_short_to_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&db(&dir)).unwrap();
+    for id in ["first", "replied"] {
+        s.insert_task(&new_task(id, AgentKind::Claude)).unwrap();
+    }
+    s.append_event("replied", T0, &TaskEvent::State(TaskState::Ready))
+        .unwrap();
+    for id in ["first", "replied"] {
+        s.set_final_commit(id, "abc", Some(Overall::Failed), T0)
+            .unwrap();
+        s.set_state(id, TaskState::Checking, T0).unwrap();
+    }
+    assert!(s.recover(T1).unwrap().is_empty());
+    for (id, since) in [("first", 0), ("replied", 1)] {
+        let t = s.task(id).unwrap();
+        assert_eq!((t.state, t.ended_at), (TaskState::Ready, None), "{id}");
+        assert_eq!(t.overall, Some(Overall::Failed), "{id}");
+        let events = s.events_since(id, since).unwrap();
+        assert_eq!(events.len(), 2, "{id}: {events:?}");
+        assert!(
+            matches!(&events[0].event, TaskEvent::Note(n) if n.contains("check")),
+            "{events:?}"
+        );
+        assert_eq!(events[1].event, TaskEvent::State(TaskState::Ready));
+    }
 }
 
 #[test]

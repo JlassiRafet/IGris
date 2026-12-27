@@ -283,7 +283,7 @@ pub(crate) async fn check(l: &Launch, cfg: &Config, task: &str) -> Result<String
 const CHECK_LIMIT: Duration = Duration::from_secs(60);
 
 /// Where the check plants its canaries: IGris's own folders, hidden from every task.
-fn launch_canaries(cfg: &Config, task: &str) -> Vec<(&'static str, PathBuf)> {
+pub(crate) fn launch_canaries(cfg: &Config, task: &str) -> Vec<(&'static str, PathBuf)> {
     vec![
         (
             "IGris's data folder",
@@ -443,7 +443,7 @@ fn policy_is_the_tasks(l: &Launch, cfg: &Config, task: &str) -> Result<(), Strin
 }
 
 /// What a failed check found, as one sentence.
-fn problems(r: &Report) -> String {
+pub(crate) fn problems(r: &Report) -> String {
     let mut out: Vec<String> = r
         .canaries
         .iter()

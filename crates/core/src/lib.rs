@@ -4,6 +4,7 @@
 // A lock guard kept alive by a `match` or `if let` deadlocks the next lock of the same mutex.
 #![deny(clippy::significant_drop_in_scrutinee)]
 
+mod checks;
 mod claude;
 mod conn;
 mod engine;

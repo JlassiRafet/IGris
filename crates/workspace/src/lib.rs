@@ -886,6 +886,74 @@ pub fn tip(repo: &Path, branch: &str) -> Result<String> {
     )
 }
 
+/// The user's check for a repo, from their git config: nothing in the repo's own files, which
+/// an agent can change, sets it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserCheck {
+    /// `igris.check`, run with `sh -c`.
+    pub command: String,
+    /// `igris.checkRead`, any number of times: what the check may read besides the system.
+    pub read: Vec<PathBuf>,
+}
+
+pub fn user_check(repo: &Path) -> Result<Option<UserCheck>> {
+    let (_, command) = git_code(repo, &["config", "--get", "igris.check"])?;
+    if command.trim().is_empty() {
+        return Ok(None);
+    }
+    let (_, read) = git_code(
+        repo,
+        &[
+            "config",
+            "--type=path",
+            "-z",
+            "--get-all",
+            "igris.checkRead",
+        ],
+    )?;
+    Ok(Some(UserCheck {
+        command,
+        read: read
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .collect(),
+    }))
+}
+
+/// Checks `commit` out into the empty folder `dir`, with a git store of its own at the new
+/// path `store`: nothing it shares with the user's repo, and none of their git settings.
+pub fn checkout(repo: &Path, commit: &str, dir: &Path, store: &Path) -> Result<()> {
+    let utf8 = |p: &Path| {
+        p.to_str().map(str::to_owned).ok_or_else(|| {
+            WorkspaceError::Io(io::Error::other(format!("{} is not UTF-8", p.display())))
+        })
+    };
+    let run = |args: &[&str]| -> Result<()> {
+        let out = base_command(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()?;
+        if !out.status.success() {
+            return Err(git_error(args, &out));
+        }
+        Ok(())
+    };
+    let format = git(repo, &["rev-parse", "--show-object-format"])?;
+    let store = format!("--separate-git-dir={}", utf8(store)?);
+    let format = format!("--object-format={format}");
+    run(&["init", "-q", "--template=", &store, &format])?;
+    run(&["fetch", "-q", "--no-tags", "--", &utf8(repo)?, commit])?;
+    run(&["checkout", "-q", "--detach", commit])
+}
+
+/// Whether two commits have exactly the same files.
+pub fn same_files(repo: &Path, a: &str, b: &str) -> Result<bool> {
+    let tree = |c: &str| git(repo, &["rev-parse", "--verify", &format!("{c}^{{tree}}")]);
+    Ok(tree(a)? == tree(b)?)
+}
+
 /// Whether commit `a` is an ancestor of (or equal to) commit `b`.
 pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> Result<bool> {
     Ok(git_code(repo, &["merge-base", "--is-ancestor", a, b])?.0 == Some(0))

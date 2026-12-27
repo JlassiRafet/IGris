@@ -73,6 +73,12 @@ impl Log {
                     clean(phase),
                     clean(&result.check.command)
                 ));
+                if result.state != CheckState::Passed {
+                    self.detail(format!(
+                        "Log: {}",
+                        clean(&result.log_path.to_string_lossy())
+                    ));
+                }
             }
             TaskEvent::Report(r) => {
                 self.igris(format!("── report ── {}", overall_words(r.overall)));
@@ -83,7 +89,11 @@ impl Log {
             TaskEvent::Progress { step, of, label } => {
                 self.igris(format!("── {} ({step}/{of}) ──", clean(label)));
             }
-            TaskEvent::Note(n) => self.detail(clean(n)),
+            TaskEvent::Note(n) => {
+                for line in n.lines() {
+                    self.detail(clean(line));
+                }
+            }
         }
         self.open = false;
     }

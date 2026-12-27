@@ -651,7 +651,8 @@ pub fn words(s: TaskState, overall: Option<Overall>) -> String {
         TaskState::Stopped => "stopped",
         TaskState::Interrupted => "interrupted",
     };
-    match overall {
+    // While a reply runs, the last result is for the commit before it.
+    match overall.filter(|_| matches!(s, TaskState::Ready | TaskState::Landed)) {
         Some(o) => format!("{w} · {}", overall_words(o)),
         None => w.to_owned(),
     }
@@ -662,7 +663,7 @@ pub fn overall_words(o: Overall) -> &'static str {
         Overall::Verified => "Verified",
         Overall::PartlyVerified => "Partly verified",
         Overall::Unverified => "Unverified",
-        Overall::Failed => "Checks failed",
+        Overall::Failed => "Check not passed",
     }
 }
 
