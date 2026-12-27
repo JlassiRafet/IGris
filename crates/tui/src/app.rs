@@ -1296,15 +1296,6 @@ pub mod tests {
 
     #[test]
     fn a_check_that_hasnt_passed_takes_an_explicit_land_anyway() {
-        for hasnt in [
-            igris_contracts::Overall::Failed,
-            igris_contracts::Overall::PartlyVerified,
-        ] {
-            takes_land_anyway(hasnt);
-        }
-    }
-
-    fn takes_land_anyway(hasnt: igris_contracts::Overall) {
         let mut card = land_card("t-1", &[], 3);
         let CardKind::Land {
             commit, overall, ..
@@ -1312,7 +1303,7 @@ pub mod tests {
         else {
             unreachable!()
         };
-        *overall = hasnt;
+        *overall = igris_contracts::Overall::Failed;
         let commit = commit.clone();
         let mut m = with_cards(vec![card]);
         ctrl(&mut m, 'n');

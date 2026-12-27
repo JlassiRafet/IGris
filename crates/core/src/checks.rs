@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use igris_contracts::{Check, CheckResult, CheckState, Overall, Secrets, TaskEvent, TaskState};
+use igris_contracts::{Check, CheckResult, CheckState, Overall, Secrets, TaskEvent};
 use igris_sandbox::paths::Root;
 use igris_sandbox::probe::{self, Canaries};
 use igris_sandbox::srt::{self, Os, Policy};
@@ -34,7 +34,7 @@ const SHOW: usize = 20;
 const LINE: usize = 400;
 const CUT: &str = "\n[IGris keeps the first 64 MiB]\n";
 
-/// Runs `check` on `commit` and records how it went. The caller recorded the commit as not
+/// Runs `check` on `commit` and records how it went. The caller recorded the task as not
 /// passed, so whatever cuts this short leaves it that way; only a pass changes it.
 pub(crate) async fn verify(
     sh: &Arc<Shared>,
@@ -44,7 +44,6 @@ pub(crate) async fn verify(
     check: UserCheck,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    sh.set_state(task, TaskState::Checking)?;
     let started = Instant::now();
     let (cfg, id, name) = (sh.cfg.clone(), task.to_owned(), format!("{commit}.log"));
     let (file, log_path) = blocking(move || {
@@ -101,7 +100,7 @@ pub(crate) async fn verify(
     }
     if state == CheckState::Passed {
         sh.store()
-            .set_overall(task, Overall::Verified, &now())
+            .set_overall(task, Some(Overall::Verified), &now())
             .map_err(|e| e.to_string())?;
     }
     sh.emit(

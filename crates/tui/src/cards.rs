@@ -152,7 +152,7 @@ fn buttons_of(m: &Model, c: &Card) -> Vec<Button> {
             vec![Button::Review, Button::Drop, Button::ViewDiff]
         }
         CardKind::Land {
-            overall: Overall::Failed | Overall::PartlyVerified,
+            overall: Overall::Failed,
             ..
         } => vec![Button::LandAnyway, Button::Drop, Button::ViewDiff],
         CardKind::Land { .. } => vec![Button::Land, Button::Drop, Button::ViewDiff],
@@ -415,7 +415,7 @@ pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
                 match overall {
                     Overall::Verified => "Check: passed on exactly these files",
                     Overall::PartlyVerified => {
-                        "Check: passed on the task's commit, not on this merge"
+                        "Check: not run on this merge yet; Land runs it first"
                     }
                     Overall::Failed => "Check: not passed; the task's log says why",
                     Overall::Unverified => "Check: none set (git config igris.check \"<command>\")",

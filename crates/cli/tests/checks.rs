@@ -122,6 +122,11 @@ impl Run {
 
     /// Reads until the task is Ready.
     fn ready(&mut self) -> Seen {
+        self.ready_after(None)
+    }
+
+    /// The same, when the request `stale` is also to be refused as stale.
+    fn ready_after(&mut self, stale: Option<u64>) -> Seen {
         let mut seen = Seen::default();
         loop {
             match self.next() {
@@ -145,7 +150,9 @@ impl Run {
                     }
                     _ => {}
                 },
+                CoreMsg::Error { id, code, .. } if id == stale && code == "stale" => {}
                 CoreMsg::Error { problem, .. } => panic!("{problem:?}"),
+                CoreMsg::Ok { id } if Some(id) == stale => panic!("it landed"),
                 _ => {}
             }
         }
@@ -167,6 +174,25 @@ impl Run {
                 _ => {}
             }
         }
+    }
+
+    /// Adds a file to the branch the user has checked out.
+    fn commit(&self, file: &str) {
+        fs::write(self.env.repo.join(file), "x").unwrap();
+        common::git(&self.env.repo, &["add", file]);
+        common::git(&self.env.repo, &["commit", "-qm", file]);
+    }
+
+    /// Lands a card whose target has moved: refused as stale, and the task is Ready again
+    /// with a new card.
+    fn land_moved(&mut self, seen: &Seen, meanwhile: impl FnOnce(&mut Run)) -> Seen {
+        let sent = self.send(ClientMsg::Land {
+            task: seen.task.clone(),
+            commit: seen.commit.clone(),
+            anyway: false,
+        });
+        meanwhile(self);
+        self.ready_after(Some(sent))
     }
 
     fn head(&self) -> String {
@@ -431,7 +457,7 @@ fn a_core_killed_during_a_check_brings_the_task_back_unchecked() {
 /// Each commit has its own check and its own log, which holds all of the output.
 #[test]
 fn a_replys_commit_is_checked_again_and_the_first_log_stays() {
-    let command = "git log -1 --format=%B; seq 100000; exit 1";
+    let command = "git log -1 --format=%B HEAD^2; seq 100000; exit 1";
     let Some(mut run) = Run::start(|env| set(env, command)) else {
         return;
     };
@@ -453,58 +479,121 @@ fn a_replys_commit_is_checked_again_and_the_first_log_stays() {
     }
 }
 
-/// What lands is the merge. Once the target has moved, that isn't what the check ran on.
+/// What lands is the merge. When the target has moved, Land checks the new merge first and
+/// brings a new card: nothing lands on the old answer.
 #[test]
-fn a_merge_the_check_never_saw_lands_only_anyway() {
+fn a_moved_target_is_checked_again_before_it_lands() {
     let Some(mut run) = Run::start(|env| set(env, "true")) else {
         return;
     };
     let seen = run.ready();
+    run.commit("other");
+    let main = run.head();
+    let again = run.land_moved(&seen, |_| ());
+    assert_eq!(run.head(), main, "nothing lands without a new yes");
+    assert_eq!(again.results.len(), 1);
+    assert_eq!(again.overall, Some(Overall::Verified));
+    run.land(&again, false).unwrap();
+    assert_eq!(run.head(), again.commit);
+}
+
+/// Two changes that pass alone can break together.
+#[test]
+fn a_merge_that_fails_the_check_doesnt_land() {
+    let command = "test ! -e other || { echo broken together; exit 1; }";
+    let Some(mut run) = Run::start(|env| set(env, command)) else {
+        return;
+    };
+    let seen = run.ready();
     assert_eq!(seen.overall, Some(Overall::Verified));
-    fs::write(run.env.repo.join("other"), "x").unwrap();
-    common::git(&run.env.repo, &["add", "other"]);
-    common::git(&run.env.repo, &["commit", "-qm", "meanwhile"]);
-    let sent = run.send(ClientMsg::Land {
+    run.commit("other");
+    let again = run.land_moved(&seen, |_| ());
+    assert_eq!(again.overall, Some(Overall::Failed));
+    assert_eq!(run.land(&again, false), Err("check_not_passed".into()));
+}
+
+/// The target can move while the agent works too: the first check is already of the merge.
+#[test]
+fn a_target_that_moved_during_the_work_is_part_of_the_check() {
+    let Some(mut run) = Run::start(|env| set(env, "ls")) else {
+        return;
+    };
+    let seen = run.ready();
+    run.commit("other");
+    let recording = RECORDING.replace("from the agent", "again");
+    fs::write(run.env.dir.path().join("rec.jsonl"), recording).unwrap();
+    run.send(ClientMsg::Message {
+        task: seen.task,
+        text: "again".into(),
+    });
+    let again = run.ready();
+    let log = fs::read_to_string(&again.results[0].log_path).unwrap();
+    assert_eq!(log, "README\nother\nresult.txt\n");
+    assert_eq!(again.overall, Some(Overall::Verified));
+    run.land(&again, false).unwrap();
+}
+
+#[test]
+fn a_second_check_can_be_stopped_and_the_task_stays() {
+    let command = "test ! -e other || { echo x > mark; sleep 300; }";
+    let Some(mut run) = Run::start(|env| set(env, command)) else {
+        return;
+    };
+    let seen = run.ready();
+    run.commit("other");
+    let again = run.land_moved(&seen, |run| {
+        checking(run);
+        let task = run.env.tasks()[0].0.clone();
+        run.send(ClientMsg::Stop { task });
+    });
+    assert_eq!(again.results[0].state, CheckState::CouldntRun);
+    assert_eq!(again.overall, Some(Overall::Failed));
+    run.land(&again, true).unwrap();
+}
+
+/// No agent runs while a moved target is checked, so new tasks don't wait for it.
+#[test]
+fn a_second_check_doesnt_hold_up_other_tasks() {
+    let command = "test ! -e other || { echo x > mark; sleep 300; }";
+    let Some(mut run) = Run::start(|env| set(env, command)) else {
+        return;
+    };
+    let seen = run.ready();
+    run.commit("other");
+    run.send(ClientMsg::Land {
         task: seen.task.clone(),
         commit: seen.commit.clone(),
         anyway: false,
     });
-    // The refusal and the new card come in either order.
-    let (mut card, mut refused) = (None, None);
-    while card.is_none() || refused.is_none() {
-        match run.next() {
-            CoreMsg::Card(c) => {
-                if let CardKind::Land {
-                    commit, overall, ..
-                } = c.kind
-                {
-                    card = Some((commit, overall));
-                }
-            }
-            CoreMsg::Error { id, code, .. } if id == Some(sent) => refused = Some(code),
-            _ => {}
-        }
+    checking(&mut run);
+    // As many as may run at once, in a repo with no check.
+    let repo = run.env.dir.path().join("elsewhere");
+    let from = run.env.repo.to_str().unwrap();
+    common::git(
+        run.env.dir.path(),
+        &["clone", "-q", from, repo.to_str().unwrap()],
+    );
+    let slow = format!("{{\"sleep_ms\":300000}}\n{RECORDING}");
+    fs::write(run.env.dir.path().join("rec.jsonl"), slow).unwrap();
+    for text in ["one", "two"] {
+        run.send(ClientMsg::StartTask {
+            repo: repo.clone(),
+            text: text.into(),
+            mode: Mode::Build,
+            agent: AgentKind::Fake,
+            model: None,
+        });
     }
-    assert_eq!(refused.as_deref(), Some("stale"));
-    let (commit, overall) = card.unwrap();
-    assert_eq!(overall, Overall::PartlyVerified);
-    let moved = Seen { commit, ..seen };
-    assert_eq!(run.land(&moved, false), Err("check_not_passed".into()));
-    run.send(ClientMsg::Land {
-        task: moved.task.clone(),
-        commit: moved.commit.clone(),
-        anyway: true,
-    });
-    // Landed, it isn't remembered as checked either.
-    let landed = loop {
-        match run.next() {
-            CoreMsg::Task(t) if t.state == TaskState::Landed => break t.overall,
-            CoreMsg::Error { problem, .. } => panic!("{problem:?}"),
-            _ => {}
+    let started = Instant::now();
+    loop {
+        let states: Vec<String> = run.env.tasks().into_iter().map(|t| t.1).collect();
+        if states.iter().filter(|s| *s == "running").count() == 2 {
+            break;
         }
-    };
-    assert_eq!(landed, Some(Overall::PartlyVerified));
-    assert_eq!(run.head(), moved.commit);
+        let late = started.elapsed() > Duration::from_secs(20);
+        assert!(!late, "a task still waits: {states:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Waits until the check's command runs; the checkout it runs in.
