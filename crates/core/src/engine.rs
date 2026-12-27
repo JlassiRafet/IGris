@@ -264,7 +264,9 @@ pub fn schedule(sh: &Arc<Shared>) {
         Err(_) => return,
     };
     for rec in queued {
-        let busy = live.values().filter(|l| l.kind == rec.agent).count();
+        // A check run again for a Ready task has no agent, and takes no agent's place.
+        let has_place = |l: &&Live| l.kind == rec.agent && (l.agent.is_some() || l.check.is_none());
+        let busy = live.values().filter(has_place).count();
         if busy >= sh.cfg.per_agent_limit || live.contains_key(&rec.id) {
             continue;
         }

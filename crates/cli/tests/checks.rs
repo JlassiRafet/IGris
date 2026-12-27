@@ -551,6 +551,51 @@ fn a_second_check_can_be_stopped_and_the_task_stays() {
     run.land(&again, true).unwrap();
 }
 
+/// No agent runs while a moved target is checked, so new tasks don't wait for it.
+#[test]
+fn a_second_check_doesnt_hold_up_other_tasks() {
+    let command = "test ! -e other || { echo x > mark; sleep 300; }";
+    let Some(mut run) = Run::start(|env| set(env, command)) else {
+        return;
+    };
+    let seen = run.ready();
+    run.commit("other");
+    run.send(ClientMsg::Land {
+        task: seen.task.clone(),
+        commit: seen.commit.clone(),
+        anyway: false,
+    });
+    checking(&mut run);
+    // As many as may run at once, in a repo with no check.
+    let repo = run.env.dir.path().join("elsewhere");
+    let from = run.env.repo.to_str().unwrap();
+    common::git(
+        run.env.dir.path(),
+        &["clone", "-q", from, repo.to_str().unwrap()],
+    );
+    let slow = format!("{{\"sleep_ms\":300000}}\n{RECORDING}");
+    fs::write(run.env.dir.path().join("rec.jsonl"), slow).unwrap();
+    for text in ["one", "two"] {
+        run.send(ClientMsg::StartTask {
+            repo: repo.clone(),
+            text: text.into(),
+            mode: Mode::Build,
+            agent: AgentKind::Fake,
+            model: None,
+        });
+    }
+    let started = Instant::now();
+    loop {
+        let states: Vec<String> = run.env.tasks().into_iter().map(|t| t.1).collect();
+        if states.iter().filter(|s| *s == "running").count() == 2 {
+            break;
+        }
+        let late = started.elapsed() > Duration::from_secs(20);
+        assert!(!late, "a task still waits: {states:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Waits until the check's command runs; the checkout it runs in.
 fn checking(run: &mut Run) -> std::path::PathBuf {
     let tasks = run.env.dir.path().join("data/igris/tasks");

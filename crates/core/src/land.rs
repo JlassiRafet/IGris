@@ -283,7 +283,10 @@ pub(crate) async fn check(
     let t = sh.store().task(task).map_err(|e| e.to_string())?;
     let commit = match binding_now(t.clone(), None).await {
         Ok(CardKind::Land { commit, .. }) => commit,
-        _ => t.final_commit.ok_or("the task has no commit")?,
+        _ => {
+            let (repo, branch) = (t.repo.clone(), t.branch.ok_or("the task has no branch")?);
+            blocking(move || ws::tip(&repo, &branch)).await?
+        }
     };
     // The task is recorded as not passed, so it still gets a card whatever goes wrong here.
     if let Err(why) = crate::checks::verify(sh, task, &t.repo, &commit, check, stop).await {
