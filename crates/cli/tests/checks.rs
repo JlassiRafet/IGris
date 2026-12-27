@@ -407,7 +407,7 @@ fn a_replys_commit_is_checked_again_and_the_first_log_stays() {
 
 /// What lands is the merge. Once the target has moved, that isn't what the check ran on.
 #[test]
-fn a_pass_isnt_claimed_for_a_merge_the_check_never_saw() {
+fn a_merge_the_check_never_saw_lands_only_anyway() {
     let Some(mut run) = Run::start(|env| set(env, "true")) else {
         return;
     };
@@ -422,12 +422,15 @@ fn a_pass_isnt_claimed_for_a_merge_the_check_never_saw() {
         anyway: false,
     });
     // The refusal and the new card come in either order.
-    let (mut overall, mut refused) = (None, None);
-    while overall.is_none() || refused.is_none() {
+    let (mut card, mut refused) = (None, None);
+    while card.is_none() || refused.is_none() {
         match run.next() {
             CoreMsg::Card(c) => {
-                if let CardKind::Land { overall: o, .. } = c.kind {
-                    overall = Some(o);
+                if let CardKind::Land {
+                    commit, overall, ..
+                } = c.kind
+                {
+                    card = Some((commit, overall));
                 }
             }
             CoreMsg::Error { id, code, .. } if id == Some(sent) => refused = Some(code),
@@ -435,7 +438,12 @@ fn a_pass_isnt_claimed_for_a_merge_the_check_never_saw() {
         }
     }
     assert_eq!(refused.as_deref(), Some("stale"));
-    assert_eq!(overall, Some(Overall::PartlyVerified));
+    let (commit, overall) = card.unwrap();
+    assert_eq!(overall, Overall::PartlyVerified);
+    let moved = Seen { commit, ..seen };
+    assert_eq!(run.land(&moved, false), Err("check_not_passed".into()));
+    run.land(&moved, true).unwrap();
+    assert_eq!(run.head(), moved.commit);
 }
 
 /// Waits until the check's command runs; the checkout it runs in.

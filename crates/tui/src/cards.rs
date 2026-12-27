@@ -152,7 +152,7 @@ fn buttons_of(m: &Model, c: &Card) -> Vec<Button> {
             vec![Button::Review, Button::Drop, Button::ViewDiff]
         }
         CardKind::Land {
-            overall: Overall::Failed,
+            overall: Overall::Failed | Overall::PartlyVerified,
             ..
         } => vec![Button::LandAnyway, Button::Drop, Button::ViewDiff],
         CardKind::Land { .. } => vec![Button::Land, Button::Drop, Button::ViewDiff],
@@ -430,6 +430,9 @@ pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
             ));
             let title = match overall {
                 Overall::Failed => format!(" ! {task} · your check hasn't passed "),
+                Overall::PartlyVerified => {
+                    format!(" ! {task} · your check hasn't seen this merge ")
+                }
                 _ => format!(" ✓ {task} · ready to land "),
             };
             (title, v)

@@ -496,12 +496,12 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
             ));
         }
     }
-    let unchecked = *overall == Overall::Failed;
+    let unchecked = matches!(overall, Overall::Failed | Overall::PartlyVerified);
     if unchecked && !anyway {
         return Err(refusal(
             "check_not_passed",
-            format!("Your check hasn't passed on task {task}."),
-            "It failed, didn't finish, or ran on another commit; the task's log says which.",
+            format!("Your check hasn't passed on what task {task} would land."),
+            "It failed or didn't finish, or a branch has moved since it ran; the card says which.",
             "Reply to the task to have it fixed, drop it, or choose Land anyway.",
         ));
     }

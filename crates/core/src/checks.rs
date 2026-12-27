@@ -187,6 +187,7 @@ fn tools(check: &UserCheck, host: &Host, home: &Root) -> Result<Tools, String> {
     if Os::current() == Os::Linux && links.is_dir() {
         read.push(links);
     }
+    read.extend(srt::macos_developer_dir());
     Ok(Tools { read, path })
 }
 
@@ -200,13 +201,16 @@ async fn run(
     log: &Mutex<Log>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<i32>, String> {
-    cfg.paths.srt_sockets_fit(task.len()).map_err(|len| {
-        format!(
-            "the sandbox's sockets would need a {len}-byte path under {}; set XDG_RUNTIME_DIR \
-             to a shorter folder of your own",
-            cfg.paths.runtime.display()
-        )
-    })?;
+    // Only on Linux does srt reach its proxy through sockets in the mailbox.
+    if Os::current() == Os::Linux {
+        cfg.paths.srt_sockets_fit(task.len()).map_err(|len| {
+            format!(
+                "the sandbox's sockets would need a {len}-byte path under {}; set \
+                 XDG_RUNTIME_DIR to a shorter folder of your own",
+                cfg.paths.runtime.display()
+            )
+        })?;
+    }
     let (cfg2, id, repo, commit, user) = (
         cfg.clone(),
         task.to_owned(),
@@ -381,12 +385,15 @@ impl Log {
         }
     }
 
-    /// The last lines, each short enough to show.
+    /// The last lines; of a long one, its end.
     fn end(&self) -> Vec<String> {
         let lines: Vec<&str> = self.last.lines().collect();
         lines[lines.len().saturating_sub(SHOW)..]
             .iter()
-            .map(|l| crate::text::clean_clip(l, LINE))
+            .map(|l| match l.char_indices().rev().nth(LINE - 1) {
+                Some((i, first)) if i > 0 => format!("…{}", &l[i + first.len_utf8()..]),
+                _ => (*l).to_owned(),
+            })
             .collect()
     }
 }
@@ -443,12 +450,18 @@ mod tests {
         log.left = 10;
         log.add("12345\n");
         log.add("too much\n");
-        log.add("the end\n");
+        log.add(&format!("{} the end\n", "x".repeat(10 * LINE)));
         let text = fs::read_to_string(&path).unwrap();
         assert!(
             text.starts_with("12345\n") && !text.contains("too much"),
             "{text}"
         );
-        assert!(log.end().contains(&"the end".to_owned()));
+        // A long line keeps its end: that is where the error is.
+        let last = log.end().pop().unwrap();
+        assert!(
+            last.starts_with('…') && last.ends_with("x the end"),
+            "{last}"
+        );
+        assert_eq!(last.chars().count(), LINE);
     }
 }
