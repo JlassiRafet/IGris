@@ -898,7 +898,7 @@ pub fn tip(repo: &Path, branch: &str) -> Result<String> {
 pub struct UserCheck {
     /// `igris.check`, run with `sh -c`.
     pub command: String,
-    /// `igris.checkRead`, any number of times: what the check may read besides the system.
+    /// What it may read besides the system ([`tool_folders`]).
     pub read: Vec<PathBuf>,
 }
 
@@ -912,6 +912,15 @@ pub fn user_check(repo: &Path) -> Result<Option<UserCheck>> {
     if command.trim().is_empty() {
         return Ok(None);
     }
+    Ok(Some(UserCheck {
+        command,
+        read: tool_folders(repo)?,
+    }))
+}
+
+/// `igris.read`, any number of times: folders outside the system's own that a repo's tasks may
+/// read, their agent and their check. From the user's git config as [`user_check`] is.
+pub fn tool_folders(repo: &Path) -> Result<Vec<PathBuf>> {
     let (_, read) = git_code(
         repo,
         &[
@@ -920,17 +929,14 @@ pub fn user_check(repo: &Path) -> Result<Option<UserCheck>> {
             "--type=path",
             "-z",
             "--get-all",
-            "igris.checkRead",
+            "igris.read",
         ],
     )?;
-    Ok(Some(UserCheck {
-        command,
-        read: read
-            .split('\0')
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .collect(),
-    }))
+    Ok(read
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .collect())
 }
 
 /// Checks `commit` out into the empty folder `dir`, with a git store of its own at the new

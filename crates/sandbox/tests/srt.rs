@@ -33,6 +33,7 @@ fn sample(os: Os) -> Policy {
         read: vec!["/opt/agent/bin/agent".into()],
         deny_write: vec!["/data/igris/tasks/t1/home/.agent/settings.json".into()],
         hosts: vec!["api.example.com".into()],
+        path: vec![],
         masked: vec![Masked {
             name: "AGENT_API_KEY".into(),
             inject_hosts: vec!["api.example.com".into()],
@@ -540,6 +541,7 @@ fn fake_task(os: Os, root: &Path) -> Policy {
         read: vec![],
         deny_write: vec![],
         hosts: vec!["api.example.com".into()],
+        path: vec![],
         masked: vec![Masked {
             name: "AGENT_API_KEY".into(),
             inject_hosts: vec!["api.example.com".into()],
@@ -782,6 +784,7 @@ fn task(s: &Srt, hosts: &[&str], masked: Vec<Masked>) -> Task {
         read: vec![],
         deny_write: vec![],
         hosts: hosts.iter().map(|h| h.to_string()).collect(),
+        path: vec![],
         masked,
     };
     let settings = policy

@@ -454,8 +454,8 @@ fn the_users_check_is_read_exactly_from_their_git_config() {
     assert_eq!(user_check(&r).unwrap(), None);
     let command = "test 'x\\' = x\\ ";
     sh_git(&r, &["config", "igris.check", command]);
-    sh_git(&r, &["config", "--add", "igris.checkRead", "/opt/a tool "]);
-    sh_git(&r, &["config", "--add", "igris.checkRead", "/opt/b"]);
+    sh_git(&r, &["config", "--add", "igris.read", "/opt/a tool "]);
+    sh_git(&r, &["config", "--add", "igris.read", "/opt/b"]);
     let check = user_check(&r).unwrap().unwrap();
     assert_eq!(check.command, command);
     assert_eq!(check.read, [Path::new("/opt/a tool "), Path::new("/opt/b")]);
@@ -467,7 +467,7 @@ fn a_file_the_git_config_includes_doesnt_set_the_check() {
     let (_t, r, _) = repo();
     fs::write(
         r.join("tools.conf"),
-        "[igris]\n\tcheck = true\n\tcheckRead = /\n",
+        "[igris]\n\tcheck = true\n\tread = /\n",
     )
     .unwrap();
     sh_git(&r, &["config", "include.path", "../tools.conf"]);

@@ -132,6 +132,7 @@ fn task(s: &Srt) -> Task {
         read: [vec![bin], srt::macos_developer_dir()].concat(),
         deny_write: vec![],
         hosts: vec![],
+        path: vec![],
         masked: vec![],
     };
     let settings = policy

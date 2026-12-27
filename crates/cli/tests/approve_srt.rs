@@ -79,6 +79,7 @@ impl Sandboxed {
             read: vec![bin.clone()],
             deny_write: vec![],
             hosts: vec![],
+            path: vec![],
             masked: vec![],
         };
         let settings = policy

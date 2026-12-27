@@ -307,7 +307,7 @@ fn a_check_that_cant_run_doesnt_let_the_task_land() {
         let missing = env.dir.path().join("missing");
         common::git(
             &env.repo,
-            &["config", "igris.checkRead", missing.to_str().unwrap()],
+            &["config", "igris.read", missing.to_str().unwrap()],
         );
     }) else {
         return;
@@ -361,12 +361,7 @@ fn a_check_uses_the_tool_folders_the_user_names() {
         for named in [tools.join("bin"), tools.clone(), tools.join("bin"), tools] {
             common::git(
                 &env.repo,
-                &[
-                    "config",
-                    "--add",
-                    "igris.checkRead",
-                    named.to_str().unwrap(),
-                ],
+                &["config", "--add", "igris.read", named.to_str().unwrap()],
             );
         }
     }) else {
