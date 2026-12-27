@@ -1,5 +1,6 @@
 //! The user's check (`git config igris.check`) end to end: the real core, the real sandbox and
-//! the fake agent, driven over the socket.
+//! the fake agent, driven over the socket. Linux only, as checks are.
+#![cfg(target_os = "linux")]
 
 mod common;
 
@@ -349,7 +350,9 @@ fn stopping_a_check_keeps_the_task_but_it_hasnt_passed() {
 /// A core that dies during a check leaves the finished work landable, and not as passed.
 #[test]
 fn a_core_killed_during_a_check_brings_the_task_back_unchecked() {
-    let Some(mut run) = Run::start(|env| set(env, "echo started > mark; sleep 300")) else {
+    let Some(mut run) =
+        Run::start(|env| set(env, "echo started; sleep 1; echo x > mark; sleep 300"))
+    else {
         return;
     };
     checking(&mut run);
@@ -359,16 +362,34 @@ fn a_core_killed_during_a_check_brings_the_task_back_unchecked() {
     run.lines = BufReader::new(socket.try_clone().unwrap()).lines();
     (run.core, run.socket) = (core, socket);
     run.hello();
-    let mut card = None;
+    let (mut card, mut notes) = (None, String::new());
     while card.is_none() {
-        if let CoreMsg::Card(c) = run.next()
-            && let CardKind::Land {
-                commit, overall, ..
-            } = c.kind
-        {
-            card = Some((c.task, commit, overall));
+        match run.next() {
+            CoreMsg::Card(c) => {
+                if let CardKind::Land {
+                    commit, overall, ..
+                } = c.kind
+                {
+                    card = Some((c.task, commit, overall));
+                }
+            }
+            CoreMsg::Event {
+                event: TaskEvent::Note(n),
+                ..
+            } => notes.push_str(&n),
+            _ => {}
         }
     }
+    // The task's log still says where the output so far is.
+    let logs = run.env.dir.path().join("data/igris/checks");
+    let log = fs::read_dir(fs::read_dir(logs).unwrap().next().unwrap().unwrap().path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(notes.contains(log.to_str().unwrap()), "{notes}");
+    assert_eq!(fs::read_to_string(log).unwrap(), "started\n");
     let (task, commit, overall) = card.unwrap();
     assert_eq!(overall, Overall::Failed);
     let seen = Seen {
@@ -442,7 +463,20 @@ fn a_merge_the_check_never_saw_lands_only_anyway() {
     assert_eq!(overall, Overall::PartlyVerified);
     let moved = Seen { commit, ..seen };
     assert_eq!(run.land(&moved, false), Err("check_not_passed".into()));
-    run.land(&moved, true).unwrap();
+    run.send(ClientMsg::Land {
+        task: moved.task.clone(),
+        commit: moved.commit.clone(),
+        anyway: true,
+    });
+    // Landed, it isn't remembered as checked either.
+    let landed = loop {
+        match run.next() {
+            CoreMsg::Task(t) if t.state == TaskState::Landed => break t.overall,
+            CoreMsg::Error { problem, .. } => panic!("{problem:?}"),
+            _ => {}
+        }
+    };
+    assert_eq!(landed, Some(Overall::PartlyVerified));
     assert_eq!(run.head(), moved.commit);
 }
 

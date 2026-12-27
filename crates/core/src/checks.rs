@@ -32,6 +32,7 @@ const LOG_MAX: usize = 64 * 1024 * 1024;
 const LAST: usize = 64 * 1024;
 const SHOW: usize = 20;
 const LINE: usize = 400;
+const CUT: &str = "\n[IGris keeps the first 64 MiB]\n";
 
 /// Runs `check` on `commit` and records how it went. The caller recorded the commit as not
 /// passed, so whatever cuts this short leaves it that way; only a pass changes it.
@@ -44,13 +45,6 @@ pub(crate) async fn verify(
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
     sh.set_state(task, TaskState::Checking)?;
-    sh.emit(
-        task,
-        TaskEvent::Note(format!(
-            "IGris is running your check on a fresh checkout of {commit}: {}",
-            check.command
-        )),
-    )?;
     let started = Instant::now();
     let (cfg, id, name) = (sh.cfg.clone(), task.to_owned(), format!("{commit}.log"));
     let (file, log_path) = blocking(move || {
@@ -61,6 +55,15 @@ pub(crate) async fn verify(
     })
     .await
     .map_err(|e| format!("the check's log can't be written: {e}"))?;
+    sh.emit(
+        task,
+        TaskEvent::Note(format!(
+            "IGris is running your check on a fresh checkout of {commit}: {}\nIts output goes \
+             to {}",
+            check.command,
+            log_path.display()
+        )),
+    )?;
     let log = Mutex::new(Log::new(file));
     let ran = run(&sh.cfg, task, repo, commit, &check, &log, &mut stop).await;
     let log = log.into_inner().unwrap_or_else(|p| p.into_inner());
@@ -184,10 +187,9 @@ fn tools(check: &UserCheck, host: &Host, home: &Root) -> Result<Tools, String> {
     path.push(std::env::join_paths(dirs).map_err(|e| e.to_string())?);
     // Debian and Ubuntu name `cc` and others through links here, all to programs in /usr.
     let links = PathBuf::from("/etc/alternatives");
-    if Os::current() == Os::Linux && links.is_dir() {
+    if links.is_dir() {
         read.push(links);
     }
-    read.extend(srt::macos_developer_dir());
     Ok(Tools { read, path })
 }
 
@@ -201,16 +203,17 @@ async fn run(
     log: &Mutex<Log>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<i32>, String> {
-    // Only on Linux does srt reach its proxy through sockets in the mailbox.
-    if Os::current() == Os::Linux {
-        cfg.paths.srt_sockets_fit(task.len()).map_err(|len| {
-            format!(
-                "the sandbox's sockets would need a {len}-byte path under {}; set \
-                 XDG_RUNTIME_DIR to a shorter folder of your own",
-                cfg.paths.runtime.display()
-            )
-        })?;
+    // As for Claude Code: no real agent runs in IGris's sandbox on macOS yet.
+    if Os::current() != Os::Linux {
+        return Err("IGris runs checks only on Linux for now".into());
     }
+    cfg.paths.srt_sockets_fit(task.len()).map_err(|len| {
+        format!(
+            "the sandbox's sockets would need a {len}-byte path under {}; set XDG_RUNTIME_DIR \
+             to a shorter folder of your own",
+            cfg.paths.runtime.display()
+        )
+    })?;
     let (cfg2, id, repo, commit, user) = (
         cfg.clone(),
         task.to_owned(),
@@ -346,7 +349,7 @@ impl Log {
     fn new(file: File) -> Log {
         Log {
             file,
-            left: LOG_MAX,
+            left: LOG_MAX - CUT.len(),
             last: String::new(),
             lost: None,
         }
@@ -373,11 +376,7 @@ impl Log {
             self.file.write_all(safe.as_bytes())
         } else {
             self.left = 0;
-            writeln!(
-                self.file,
-                "\n[IGris keeps the first {} MiB]",
-                LOG_MAX / 1024 / 1024
-            )
+            self.file.write_all(CUT.as_bytes())
         };
         if let Err(e) = written {
             self.left = 0;
@@ -447,15 +446,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log");
         let mut log = Log::new(File::create(&path).unwrap());
-        log.left = 10;
-        log.add("12345\n");
-        log.add("too much\n");
+        log.add(&"a".repeat(8191));
+        let block = "b".repeat(8192);
+        for _ in 0..LOG_MAX / block.len() {
+            log.add(&block);
+        }
         log.add(&format!("{} the end\n", "x".repeat(10 * LINE)));
         let text = fs::read_to_string(&path).unwrap();
-        assert!(
-            text.starts_with("12345\n") && !text.contains("too much"),
-            "{text}"
-        );
+        assert!(text.len() <= LOG_MAX && text.len() > LOG_MAX - 10_000);
+        assert!(text.ends_with(CUT));
         // A long line keeps its end: that is where the error is.
         let last = log.end().pop().unwrap();
         assert!(

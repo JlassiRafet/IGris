@@ -460,3 +460,19 @@ fn the_users_check_is_read_exactly_from_their_git_config() {
     assert_eq!(check.command, command);
     assert_eq!(check.read, [Path::new("/opt/a tool "), Path::new("/opt/b")]);
 }
+
+/// An agent can change any file of the repo, one the user's git config includes too.
+#[test]
+fn a_file_the_git_config_includes_doesnt_set_the_check() {
+    let (_t, r, _) = repo();
+    fs::write(
+        r.join("tools.conf"),
+        "[igris]\n\tcheck = true\n\tcheckRead = /\n",
+    )
+    .unwrap();
+    sh_git(&r, &["config", "include.path", "../tools.conf"]);
+    assert_eq!(user_check(&r).unwrap(), None);
+    sh_git(&r, &["config", "igris.check", "false"]);
+    let check = user_check(&r).unwrap().unwrap();
+    assert_eq!((check.command.as_str(), check.read.len()), ("false", 0));
+}

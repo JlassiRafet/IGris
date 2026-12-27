@@ -660,9 +660,9 @@ pub fn words(s: TaskState, overall: Option<Overall>) -> String {
 
 pub fn overall_words(o: Overall) -> &'static str {
     match o {
-        Overall::Verified => "Verified",
-        Overall::PartlyVerified => "Partly verified",
-        Overall::Unverified => "Unverified",
+        Overall::Verified => "Check passed",
+        Overall::PartlyVerified => "Merge not checked",
+        Overall::Unverified => "Not checked",
         Overall::Failed => "Check not passed",
     }
 }

@@ -534,6 +534,12 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
         TaskEvent::Note(format!("Landed: {target_branch} is now at {head}.{anyway}")),
     )
     .map_err(store_err)?;
+    // What landed is the merge, so its record says what the card said of it.
+    if t.overall.is_some() {
+        sh.store()
+            .set_overall(task, *overall, &now())
+            .map_err(store_err)?;
+    }
     sh.set_state(task, TaskState::Landed).map_err(store_err)?;
     remove_worktree(sh, &t).await;
     Ok(vec![])

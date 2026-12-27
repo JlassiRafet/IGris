@@ -886,8 +886,8 @@ pub fn tip(repo: &Path, branch: &str) -> Result<String> {
     )
 }
 
-/// The user's check for a repo, from their git config: nothing in the repo's own files, which
-/// an agent can change, sets it.
+/// The user's check for a repo, from their git config. Files that config includes don't count:
+/// one of them can be in the repo, where an agent can change it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserCheck {
     /// `igris.check`, run with `sh -c`.
@@ -898,7 +898,10 @@ pub struct UserCheck {
 
 pub fn user_check(repo: &Path) -> Result<Option<UserCheck>> {
     // Ended by NUL, so the command stays as the user wrote it to the last space.
-    let (_, command) = git_code(repo, &["config", "-z", "--get", "igris.check"])?;
+    let (_, command) = git_code(
+        repo,
+        &["config", "--no-includes", "-z", "--get", "igris.check"],
+    )?;
     let command = command.trim_end_matches('\0').to_owned();
     if command.trim().is_empty() {
         return Ok(None);
@@ -907,6 +910,7 @@ pub fn user_check(repo: &Path) -> Result<Option<UserCheck>> {
         repo,
         &[
             "config",
+            "--no-includes",
             "--type=path",
             "-z",
             "--get-all",
