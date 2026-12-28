@@ -420,12 +420,9 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
     if reply.is_some() {
         let note = match crate::checks::unpassed(sh, rec).await {
             Ok(None) => None,
-            Ok(Some(told)) => {
+            Ok(Some((told, note))) => {
                 sent.push_str(&format!("\n\n{told}"));
-                Some(
-                    "The agent also gets the result of your check and the end of its output."
-                        .into(),
-                )
+                Some(note)
             }
             Err(why) => Some(format!("The agent wasn't told how your check went: {why}")),
         };
