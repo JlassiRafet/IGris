@@ -59,6 +59,7 @@ pub enum Button {
     Land,
     LandAnyway,
     Fix,
+    Resolve,
     Drop,
     ViewDiff,
     Review,
@@ -78,6 +79,7 @@ impl Button {
             Button::Land => "Land",
             Button::LandAnyway => "Land anyway",
             Button::Fix => "Have it fixed",
+            Button::Resolve => "Have it resolved",
             Button::Drop => "Drop",
             Button::ViewDiff => "View diff",
             Button::Review => "Review automation changes",
@@ -95,7 +97,7 @@ impl Button {
             Button::Land | Button::LandAnyway => 'l',
             Button::Fix => 'f',
             Button::ViewDiff => 'v',
-            Button::Review => 'r',
+            Button::Review | Button::Resolve => 'r',
             Button::Approve => 'a',
         }
     }
@@ -135,10 +137,10 @@ fn automation_open<'a>(m: &'a Model, task: &str) -> Option<&'a Card> {
         .find(|c| c.task == task && matches!(c.kind, CardKind::Automation { .. }))
 }
 
-/// A land card and its automation card wait, unseen, while the agent works on a reply: the
+/// The cards about landing wait, unseen, while the agent works on a reply: the
 /// task lands only when it is Ready again.
 fn waits(m: &Model, c: &Card) -> bool {
-    matches!(c.kind, CardKind::Land { .. } | CardKind::Automation { .. })
+    !matches!(c.kind, CardKind::Permission(_))
         && m.tasks
             .iter()
             .any(|t| t.s.id == c.task && t.s.state != TaskState::Ready)
@@ -168,6 +170,7 @@ fn buttons_of(m: &Model, c: &Card) -> Vec<Button> {
             fix.into_iter().chain(rest).collect()
         }
         CardKind::Automation { .. } => vec![Button::Approve, Button::ViewDiff],
+        CardKind::Conflict { .. } => vec![Button::Resolve, Button::Drop],
         _ => vec![],
     }
 }
@@ -177,6 +180,14 @@ pub fn buttons(m: &Model, s: &Shown) -> Vec<Button> {
         Shown::Core(c) => buttons_of(m, c),
         Shown::Nothing(_) => vec![Button::Drop],
     }
+}
+
+fn reply(m: &mut Model, task: String, text: String) -> Cmd {
+    // A tab not shown yet loads its log from the start: this would come before all of it.
+    if let Some(log) = m.logs.get_mut(&task).filter(|l| l.subscribed) {
+        log.you(&text);
+    }
+    Cmd::Send(ClientMsg::Message { task, text })
 }
 
 fn answer(card: &Card, a: Answer) -> Option<Cmd> {
@@ -217,13 +228,10 @@ pub fn act(m: &mut Model, s: Owned, b: Button) -> Option<Cmd> {
                 anyway: b == Button::LandAnyway,
             }))
         }
-        (Button::Fix, _) => {
-            // A tab not shown yet loads its log from the start: this would come before all of it.
-            if let Some(log) = m.logs.get_mut(&task).filter(|l| l.subscribed) {
-                log.you(FIX);
-            }
-            let text = FIX.into();
-            Some(Cmd::Send(ClientMsg::Message { task, text }))
+        (Button::Fix, _) => Some(reply(m, task, FIX.into())),
+        (Button::Resolve, CardKind::Conflict { target_branch, .. }) => {
+            let text = format!("Resolve the conflicts with {target_branch}.");
+            Some(reply(m, task, text))
         }
         (Button::Drop, _) => Some(Cmd::Send(ClientMsg::Drop { task })),
         (
@@ -466,6 +474,16 @@ pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
                 format!(" ! {task} · automation changes need your approval "),
                 v,
             )
+        }
+        CardKind::Conflict {
+            target_branch,
+            files,
+        } => {
+            let branch = clean_clip(target_branch, SUBJECT_MAX);
+            let mut v = vec![format!("{branch} has changed the same files since:")];
+            v.extend(files.iter().map(|f| format!("  {}", clean(f))));
+            v.push("The agent can merge the two; you review the result before it lands.".into());
+            (format!(" ! {task} · conflicts with {branch} "), v)
         }
         _ => (format!(" {task} "), vec![]),
     }

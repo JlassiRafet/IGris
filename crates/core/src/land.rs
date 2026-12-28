@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use igris_contracts::{
     Answer, Card, CardKind, CoreMsg, DIFF_MAX, LandView, Overall, Problem, TaskEvent, TaskState,
+    Worktree,
 };
 use igris_store::TaskRecord;
 use igris_workspace as ws;
@@ -106,6 +107,62 @@ fn cut(mut diff: String, whole: &str) -> String {
     diff
 }
 
+/// The commit a task's own changes count from: its base, or the newest commit of the target
+/// that was merged into it since.
+fn since(repo: &Path, base: &str, task_commit: &str) -> ws::Result<String> {
+    match ws::current_branch(repo)? {
+        Some((_, target)) if ws::is_ancestor(repo, base, &target)? => {
+            ws::merge_base(repo, &target, task_commit)
+        }
+        _ => Ok(base.to_owned()),
+    }
+}
+
+/// What the cleanup after a run takes the user's own links from (see [`since`]).
+pub(crate) fn links_from(wt: &Worktree, repo: &Path) -> ws::Result<String> {
+    since(repo, &wt.base, &ws::tip(repo, &wt.branch)?)
+}
+
+/// The target branch, merged into a task's worktree for the agent to resolve.
+pub(crate) struct Merge {
+    pub(crate) target: String,
+    /// What the agent's own git starts from.
+    pub(crate) start: String,
+    /// For the task's log.
+    pub(crate) note: String,
+    /// For the agent.
+    pub(crate) told: String,
+}
+
+/// Merges the target into a task's worktree when the two conflict, or takes up such a merge an
+/// earlier reply didn't finish. Blocking (git).
+pub(crate) fn merge_target(repo: &Path, wt: &Worktree) -> ws::Result<Option<Merge>> {
+    let Some((branch, target)) = ws::current_branch(repo)? else {
+        return Ok(None);
+    };
+    if !ws::is_merging(&wt.path)?
+        && (!ws::is_ancestor(repo, &wt.base, &target)?
+            || ws::conflicts(repo, &target, &ws::tip(repo, &wt.branch)?)?.is_empty())
+    {
+        return Ok(None);
+    }
+    let merge = ws::merge_into(wt, &target)?;
+    let files: Vec<String> = merge.files.iter().map(|f| crate::text::clean(f)).collect();
+    let files = files.join("\n");
+    Ok(Some(Merge {
+        note: format!("IGris merged {branch} into the task's worktree. In conflict:\n{files}"),
+        told: format!(
+            "Your change conflicts with {branch}, which has moved on. IGris has merged {branch} \
+             into your worktree; these files are still in conflict:\n{files}\n\nIn each, your \
+             work is above the ======= line and theirs is below it. Resolve every conflict so \
+             that both changes keep working, and leave no conflict markers. The other changes \
+             of the merge are already in place. Edit the files only: IGris commits the merge."
+        ),
+        target,
+        start: merge.start,
+    }))
+}
+
 /// The land card's binding, from the repo as it is now. `passed` is the tree the user's check
 /// has just passed on, if it has. Blocking (git).
 fn binding(t: &TaskRecord, passed: Option<&str>) -> Result<CardKind, Refusal> {
@@ -146,13 +203,14 @@ fn binding(t: &TaskRecord, passed: Option<&str>) -> Result<CardKind, Refusal> {
         ws::merge_commit(repo, &target_commit, &task_commit, &message).map_err(git_refusal)?
     else {
         return Err(refusal(
-            "conflict",
+            CONFLICT,
             format!("Task {} conflicts with {target_branch}.", t.id),
-            "git can't merge the two without someone resolving the conflict.",
-            "Resolve it on the task's branch or drop the task.",
+            "Both changed the same things, so git can't merge them by itself.",
+            "Reply to the task to have its agent resolve it, or drop the task.",
         ));
     };
-    let changes = ws::changes(repo, base, &task_commit).map_err(git_refusal)?;
+    let from = ws::merge_base(repo, &target_commit, &task_commit).map_err(git_refusal)?;
+    let changes = ws::changes(repo, &from, &task_commit).map_err(git_refusal)?;
     let view = Box::new(LandView {
         merge: ws::commit_view(repo, &commit).map_err(git_refusal)?,
         task: ws::commit_view(repo, &task_commit).map_err(git_refusal)?,
@@ -197,6 +255,7 @@ fn automation_card(t: &TaskRecord, task_commit: &str) -> Result<Option<CardKind>
         return Ok(None);
     };
     let repo = t.repo.as_path();
+    let base = &since(repo, base, task_commit).map_err(git_refusal)?;
     let changes = ws::changes(repo, base, task_commit).map_err(git_refusal)?;
     let files: Vec<String> = flagged(&changes).into_iter().map(|(p, _)| p).collect();
     if files.is_empty() {
@@ -230,6 +289,25 @@ fn approved(sh: &Shared, task: &str, commit: &str, files: &[String]) -> Result<b
         }))
 }
 
+/// Says which files keep the task from landing, on a card of its own.
+async fn open_conflict_card(sh: &Arc<Shared>, t: TaskRecord, why: &Problem) -> Result<(), Refusal> {
+    let task = t.id.clone();
+    let kind = blocking(move || {
+        let (branch, target) = ws::current_branch(&t.repo)?.unwrap_or_default();
+        let tip = ws::tip(&t.repo, &t.branch.unwrap_or_default())?;
+        Ok::<_, ws::WorkspaceError>(CardKind::Conflict {
+            files: ws::conflicts(&t.repo, &target, &tip)?,
+            target_branch: branch,
+        })
+    })
+    .await
+    .map_err(git_refusal)?;
+    let note = format!("{} {} {}", why.what, why.why, why.fix);
+    let seq = sh.emit(&task, TaskEvent::Note(note)).map_err(store_err)?;
+    let id = format!("{task}:{seq}");
+    sh.open_card(Card { id, task, kind }).map_err(store_err)
+}
+
 /// Opens a land card bound to the repo as it is now, and, when it has flags not yet
 /// approved for this exact commit, the automation card before it.
 pub(crate) async fn open_card(
@@ -238,7 +316,13 @@ pub(crate) async fn open_card(
     passed: Option<String>,
 ) -> Result<Card, Refusal> {
     let t = sh.store().task(task).map_err(|_| not_found(task))?;
-    let kind = binding_now(t.clone(), passed).await?;
+    let kind = match binding_now(t.clone(), passed).await {
+        Err(why) if why.0 == CONFLICT => {
+            open_conflict_card(sh, t, &why.1).await?;
+            return Err(why);
+        }
+        kind => kind?,
+    };
     if let CardKind::Land {
         task_commit, flags, ..
     } = &kind
@@ -377,13 +461,13 @@ fn land_card(sh: &Shared, task: &str) -> Result<Option<Card>, Refusal> {
         .find(|c| matches!(c.kind, CardKind::Land { .. })))
 }
 
-/// Closes the task's open land card and automation card, recording who and why: replaced by
+/// Closes the task's open cards about landing, recording who and why: replaced by
 /// IGris, or dropped by the user. A closed automation card approves nothing.
 pub(crate) fn close_card(sh: &Shared, task: &str, by: &str, why: &str) -> Result<(), Refusal> {
     let open = sh.store().open_cards(task).map_err(store_err)?;
     for card in open
         .into_iter()
-        .filter(|c| matches!(c.kind, CardKind::Land { .. } | CardKind::Automation { .. }))
+        .filter(|c| !matches!(c.kind, CardKind::Permission(_)))
     {
         sh.store()
             .answer_card(&card.id, Answer::Deny, by, why, &now())
@@ -437,6 +521,9 @@ pub(crate) fn approve(sh: &Shared, card: &Card, answer: Answer, from: &str) -> R
     Ok(vec![])
 }
 
+/// The refusal of a task whose changes git can't merge with the target's.
+pub(crate) const CONFLICT: &str = "conflict";
+
 const MOVED: &str =
     "The task's branch, the target branch or its commit changed since the card was shown.";
 
@@ -474,6 +561,7 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
     }
     let Some(card) = land_card(sh, task)? else {
         // None yet (the repo wasn't landable at Ready): try again now.
+        close_card(sh, task, "igris", "replaced: asked to land again")?;
         open_card(sh, task, None).await?;
         return Err(stale("The task had no land card; a new one is open."));
     };
@@ -492,7 +580,13 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
     if commit != card_commit {
         return Err(stale("The commit named isn't the one on the land card."));
     }
-    let now_kind = binding_now(t.clone(), None).await?;
+    let now_kind = match binding_now(t.clone(), None).await {
+        Err(why) if why.0 == CONFLICT => {
+            close_card(sh, task, "igris", "replaced: it conflicts now")?;
+            return Err(open_card(sh, task, None).await.err().unwrap_or(why));
+        }
+        kind => kind?,
+    };
     let moved = matches!(&now_kind, CardKind::Land {
         task_commit: tc,
         target_branch: tb,

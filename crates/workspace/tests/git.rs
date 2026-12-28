@@ -476,3 +476,76 @@ fn a_file_the_git_config_includes_doesnt_set_the_check() {
     let check = user_check(&r).unwrap().unwrap();
     assert_eq!((check.command.as_str(), check.read.len()), ("false", 0));
 }
+
+/// The target's new work comes into the task's worktree as git merges it. The commit waits for
+/// the conflicts, then joins both sides.
+#[test]
+fn a_merge_into_the_worktree_is_committed_once_its_conflicts_are_resolved() {
+    let (_t, r, marker) = repo();
+    fs::write(r.join("gone.txt"), "x\n").unwrap();
+    sh_git(&r, &["add", "-A"]);
+    let quiet = ["-c", "core.hooksPath=/dev/null", "commit", "-qam"];
+    sh_git(&r, &[&quiet[..], &["one more"]].concat());
+    let wt = create(&r, "both-1a2b", BaseChoice::LastCommit).unwrap();
+    fs::write(wt.path.join("a.txt"), "task\n").unwrap();
+    fs::write(wt.path.join("gone.txt"), "task\n").unwrap();
+    let ours = commit(&wt.path, "task").unwrap().unwrap();
+    fs::write(r.join("a.txt"), "main\n").unwrap();
+    fs::remove_file(r.join("gone.txt")).unwrap();
+    fs::write(r.join("run.sh"), "main\n").unwrap();
+    sh_git(&r, &[&quiet[..], &["main"]].concat());
+    let theirs = sh_git(&r, &["rev-parse", "HEAD"]);
+
+    let files = ["a.txt", "gone.txt"];
+    assert_eq!(conflicts(&r, &theirs, &ours).unwrap(), files);
+    assert!(!is_merging(&wt.path).unwrap());
+    let merge = merge_into(&wt, &theirs).unwrap();
+    assert!(is_merging(&wt.path).unwrap());
+    let both = "a.txt (both changed it)";
+    assert_eq!(
+        merge.files,
+        [both, "gone.txt (you changed it, they deleted it)"]
+    );
+    // What the agent starts from is the worktree as git left it, markers and all.
+    assert_eq!(sh_git(&wt.path, &["diff", "--stat", &merge.start]), "");
+    assert_eq!(
+        tip(&r, &wt.branch).unwrap(),
+        ours,
+        "nothing is committed yet"
+    );
+
+    let why = commit(&wt.path, "too early").unwrap_err().to_string();
+    assert!(why.contains("a.txt") && !why.contains("gone.txt"), "{why}");
+    // Taken up again after a run that didn't finish it.
+    assert_eq!(merge_into(&wt, &theirs).unwrap().files.len(), 2);
+    fs::write(wt.path.join("a.txt"), "task and main\n").unwrap();
+    let done = commit(&wt.path, "resolved").unwrap().unwrap();
+    assert_eq!(
+        sh_git(&r, &["log", "-1", "--format=%P", &done]),
+        format!("{ours} {theirs}")
+    );
+    assert_eq!(sh_git(&r, &["show", &format!("{done}:run.sh")]), "main");
+    assert!(conflicts(&r, &theirs, &done).unwrap().is_empty());
+    assert_eq!(merge_base(&r, &theirs, &done).unwrap(), theirs);
+    assert!(!is_merging(&wt.path).unwrap() && !marker.exists());
+}
+
+/// Keeping the task's side of everything is a resolution too, though no file changes.
+#[test]
+fn a_merge_that_keeps_the_tasks_side_is_still_committed() {
+    let (_t, r, _) = repo();
+    let wt = create(&r, "ours-1a2b", BaseChoice::LastCommit).unwrap();
+    fs::write(wt.path.join("a.txt"), "task\n").unwrap();
+    let ours = commit(&wt.path, "task").unwrap().unwrap();
+    fs::write(r.join("a.txt"), "main\n").unwrap();
+    sh_git(
+        &r,
+        &["-c", "core.hooksPath=/dev/null", "commit", "-qam", "main"],
+    );
+    let theirs = sh_git(&r, &["rev-parse", "HEAD"]);
+    merge_into(&wt, &theirs).unwrap();
+    fs::write(wt.path.join("a.txt"), "task\n").unwrap();
+    let done = commit(&wt.path, "ours").unwrap().expect("a merge commit");
+    assert_eq!(tree(&r, &done).unwrap(), tree(&r, &ours).unwrap());
+    assert!(is_ancestor(&r, &theirs, &done).unwrap());
+}

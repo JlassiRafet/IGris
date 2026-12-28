@@ -1,4 +1,4 @@
-{"type":"welcome","proto":3,"core_version":"0.1.0"}
+{"type":"welcome","proto":4,"core_version":"0.1.0"}
 {"type":"ok","id":7}
 {"type":"error","id":null,"code":"proto","problem":{"what":"w","why":"y","fix":"f"}}
 {"type":"card_closed","card":"c1"}
@@ -42,3 +42,4 @@
 {"type":"card","id":"c5","task":"fix-login-bug-1a2b","kind":{"type":"permission","id":"r-7f3a","kind":"execute","command":"cargo test","paths":["/w/src/lib.rs"],"cwd":"/w","network_hosts":["crates.io"],"raw":{"input":{"command":"cargo test"},"tool":"Bash"}}}
 {"type":"card","id":"c6","task":"fix-login-bug-1a2b","kind":{"type":"land","commit":"def456","task_branch":"igris/fix-login-bug-1a2b","task_commit":"abc123","target_branch":"main","target_commit":"fed789","overall":"verified","flags":["automation changed: .github/workflows/ci.yml"],"view":{"merge":{"short":"def456","subject":"Merge igris/fix-login-bug-1a2b into main","author":"Ann <ann@example.invalid>","author_date":"2026-12-18T10:00:00+00:00","committer":"Ann <ann@example.invalid>","committer_date":"2026-12-18T10:00:00+00:00","parents":["fed789","abc123"],"message":"Merge igris/fix-login-bug-1a2b into main\n\nFix login"},"task":{"short":"","subject":"","author":"","author_date":"","committer":"","committer_date":"","parents":[],"message":""},"target":{"short":"","subject":"","author":"","author_date":"","committer":"","committer_date":"","parents":[],"message":""},"stat":{"files":3,"insertions":10,"deletions":2,"binary":1,"renamed":1,"deleted":0,"mode_changed":1},"diff":"diff --git a/src/a.rs b/src/a.rs\n+x\n"}}}
 {"type":"card","id":"c7","task":"fix-login-bug-1a2b","kind":{"type":"automation","task_commit":"abc123","base_commit":"fed789","files":[".github/workflows/ci.yml"],"diff":"diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n+on: push\n"}}
+{"type":"card","id":"c8","task":"fix-login-bug-1a2b","kind":{"type":"conflict","target_branch":"main","files":["src/a.rs"]}}

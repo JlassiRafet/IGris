@@ -64,6 +64,12 @@ pub enum CardKind {
         /// `git diff <base_commit> <task_commit> -- <files>`, cut to `DIFF_MAX` bytes.
         diff: String,
     },
+    /// In place of a land card: the task and the branch it would land on changed the same
+    /// things. It takes no answer; a reply to the task has its agent resolve them.
+    Conflict {
+        target_branch: String,
+        files: Vec<String>,
+    },
 }
 
 /// The most diff text a card carries; a longer one is cut and says where to see it whole.

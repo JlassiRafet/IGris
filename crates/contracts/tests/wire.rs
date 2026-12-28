@@ -211,6 +211,10 @@ fn cards() -> Vec<Card> {
             diff: "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n+on: push\n"
                 .into(),
         },
+        CardKind::Conflict {
+            target_branch: "main".into(),
+            files: vec!["src/a.rs".into()],
+        },
     ]
     .into_iter()
     .enumerate()
