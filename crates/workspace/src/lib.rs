@@ -49,6 +49,8 @@ pub enum WorkspaceError {
     Submodules(String),
     #[error("the agent left conflict markers in {0}")]
     Unresolved(String),
+    #[error("the merge would overwrite files that are in no commit: {0}")]
+    InTheWay(String),
 }
 
 pub type Result<T> = std::result::Result<T, WorkspaceError>;
@@ -338,11 +340,29 @@ pub fn is_merging(wt: &Path) -> Result<bool> {
 /// a merge already under way there is taken up as it is. The next [`commit`] ends it.
 pub fn merge_into(wt: &Worktree, commit: &str) -> Result<Merging> {
     if !is_merging(&wt.path)? {
+        // git itself keeps every file in no commit but the ignored ones.
+        let args = [
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            "-z",
+            "HEAD",
+            commit,
+        ];
+        let added = wt_git_ok(&wt.path, &args)?;
+        let there = |f: &&str| !f.is_empty() && wt.path.join(f).symlink_metadata().is_ok();
+        let in_the_way: Vec<&str> = added.split('\0').filter(there).collect();
+        if !in_the_way.is_empty() {
+            return Err(WorkspaceError::InTheWay(in_the_way.join(", ")));
+        }
         let args = [
             "-c",
             "rerere.enabled=false",
             "-c",
             "merge.autoStash=false",
+            "-c",
+            "merge.conflictStyle=merge",
             "merge",
             "--no-commit",
             "--no-ff",

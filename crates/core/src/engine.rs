@@ -341,7 +341,7 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
             .map_err(|e| e.to_string())?;
         wt
     };
-    let mut merge = None;
+    let (mut merge, mut unmerged) = (None, None);
     if reply.is_some() {
         let (repo, w) = (rec.repo.clone(), wt.clone());
         let note = match blocking(move || crate::land::merge_target(&repo, &w)).await {
@@ -351,10 +351,14 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
             }
             // What an earlier reply left unfinished can be in the way: this one finishes that, and
             // the conflict's card is there again after it.
-            Err(why) => Some(format!(
-                "The task conflicts with the branch it lands on, which couldn't be merged into \
-                 its worktree for this reply: {why}"
-            )),
+            Err(why) => {
+                unmerged = Some(format!(
+                    "The task conflicts with the branch it lands on, which couldn't be merged \
+                     into its worktree for this reply: {}",
+                    crate::text::clean(&why)
+                ));
+                unmerged.clone()
+            }
         };
         if let Some(note) = note {
             sh.emit(id, TaskEvent::Note(note))?;
@@ -441,6 +445,12 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
     let mut sent = prompt.to_owned();
     if let Some(m) = &merge {
         sent.push_str(&format!("\n\n{}", m.told));
+    }
+    if let Some(why) = unmerged {
+        sent.push_str(&format!(
+            "\n\n{why}\nIGris tries again on the next reply. Finish what you left undone in those \
+             files; move or remove an ignored file that is in the way if it isn't needed."
+        ));
     }
     if reply.is_some() {
         let note = match crate::checks::unpassed(sh, rec).await {

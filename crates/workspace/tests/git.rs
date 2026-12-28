@@ -570,6 +570,36 @@ fn only_this_merges_own_markers_stop_the_commit() {
     commit(&wt.path, "resolved").unwrap().expect("a merge");
 }
 
+/// An ignored file in the worktree is in no commit, so a merge must not replace it. And the
+/// markers are the plain ones, whatever style the user likes.
+#[test]
+fn a_merge_keeps_ignored_files_and_writes_plain_markers() {
+    let (_t, r, _) = repo();
+    sh_git(&r, &["config", "merge.conflictStyle", "diff3"]);
+    let wt = create(&r, "kept-1a2b", BaseChoice::LastCommit).unwrap();
+    fs::write(wt.path.join("a.txt"), "task\n").unwrap();
+    commit(&wt.path, "task").unwrap().unwrap();
+    fs::write(wt.path.join("made.log"), "unfinished\n").unwrap();
+    fs::write(r.join("a.txt"), "main\n").unwrap();
+    let quiet = ["-c", "core.hooksPath=/dev/null", "commit", "-qam"];
+    sh_git(&r, &[&quiet[..], &["main"]].concat());
+    let plain = sh_git(&r, &["rev-parse", "HEAD"]);
+    fs::write(r.join("made.log"), "main\n").unwrap();
+    sh_git(&r, &["add", "-f", "made.log"]);
+    sh_git(&r, &[&quiet[..], &["a log"]].concat());
+
+    merge_into(&wt, &sh_git(&r, &["rev-parse", "HEAD"])).unwrap_err();
+    assert!(!is_merging(&wt.path).unwrap());
+    let kept = |f: &str| fs::read_to_string(wt.path.join(f)).unwrap();
+    assert_eq!(
+        (&*kept("made.log"), &*kept("a.txt")),
+        ("unfinished\n", "task\n")
+    );
+    merge_into(&wt, &plain).unwrap();
+    let marked = format!("<<<<<<< HEAD\ntask\n=======\nmain\n>>>>>>> {plain}\n");
+    assert_eq!(kept("a.txt"), marked);
+}
+
 /// Keeping the task's side of everything is a resolution too, though no file changes.
 #[test]
 fn a_merge_that_keeps_the_tasks_side_is_still_committed() {
