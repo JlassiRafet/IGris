@@ -1864,6 +1864,48 @@ async fn the_task_list_gives_a_running_task_its_elapsed_time() {
     c.call(ClientMsg::Stop { task: id }).await;
 }
 
+/// A check IGris can't read stops the task before its agent runs, not after its work.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_cant_be_read_fails_the_task_before_the_agent_runs() {
+    use std::os::unix::ffi::OsStrExt;
+    let e = env("{\"write\": {\"path\": \"out.txt\", \"content\": \"done\\n\"}}\n");
+    let bad = std::ffi::OsStr::from_bytes(b"make test\xff");
+    let mut set = Command::new("git");
+    set.arg("-C").arg(&e.repo).args(["config", "igris.check"]);
+    assert!(set.arg(bad).status().unwrap().success());
+    start_core(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let mut c = Client::connect(&e.cfg).await;
+    c.call(start(&e.repo, "unread")).await;
+    let mut notes = vec![];
+    loop {
+        match sub.recv().await.expect("closed") {
+            CoreMsg::Event {
+                event: TaskEvent::Note(n),
+                ..
+            } => notes.push(n),
+            CoreMsg::Event {
+                event: TaskEvent::State(s),
+                ..
+            } => {
+                assert_ne!(s, TaskState::Running, "the agent ran");
+                if s == TaskState::Failed {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let why = notes.iter().any(|n| n.contains("igris.check"));
+    assert!(why, "{notes:?}");
+}
+
 /// On a detached checkout the task is Ready with no land card, and one note says why, without
 /// the commit's full id.
 #[tokio::test(flavor = "multi_thread")]

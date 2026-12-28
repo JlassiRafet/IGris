@@ -100,17 +100,19 @@ git config igris.check "cargo test --offline"
 
 After each commit, a reply's too, IGris runs it with `sh -c` in its own sandbox, on a fresh checkout of the merge that would land: not in the agent's worktree, and without your uncommitted files. It runs on Linux only for now, without network, for at most 30 minutes. Esc twice in the task's tab ends it and keeps the task. The land card says whether it passed; if it failed or didn't finish, the task's log shows the end of its output and where all of it is, and landing takes an explicit **Land anyway**. **Have it fixed** on that card sends the agent back to work; as with any reply you type then, IGris adds how the check went and the end of its output. If your branch has moved since then, **Land** lands nothing yet: IGris first runs the check on the new merge, then shows a new card for it. The agent can't change the command (IGris ignores files your git config includes, since one could be in the repo), but it can change the tests and scripts the command runs, so read the diff too.
 
-The check sees the programs in `/usr`. Name any other folder it needs, such as a toolchain in your home. It is read-only there, is found at the same place under `~`, and joins the check's `PATH` if it is on yours:
+Without `igris.check`, nothing is checked and the card says so.
+
+**Your tools.** An agent and your check see only the programs in `/usr`. Name any other folder a repo's tasks need, such as a toolchain in your home:
 
 ```sh
-git config --add igris.checkRead ~/.cargo/bin
-git config --add igris.checkRead ~/.cargo/registry
-git config --add igris.checkRead ~/.rustup
+git config --add igris.read ~/.cargo/bin
+git config --add igris.read ~/.cargo/registry
+git config --add igris.read ~/.rustup
 ```
 
-Name what is inside `~/.cache`, `~/.config` or `~/.local/share`, not those folders themselves: the check has its own.
+Each is read-only, is found at the same place under the task's own `~`, and joins its `PATH` if it is on yours. Tasks have no network for downloads, so fetch dependencies yourself first (`cargo fetch`). Name what is inside `~/.cache`, `~/.config` or `~/.local/share`, not those folders themselves: a task has its own. Like the check, this lives only in your git config.
 
-The code being checked can read the folders you name, so name none that hold secrets (`~/.cargo` itself can hold your crates.io token). Without `igris.check`, nothing is checked and the card says so.
+An agent sends what it reads to its model's provider, so name nothing that holds secrets: `~/.cargo` itself can hold your crates.io token.
 
 **Automation changes.** If the task adds, changes, renames or deletes a file that runs code (CI workflows, package scripts, git hooks, agent settings), or changes a file's mode, the land card offers **Review automation changes** instead of Land. Review shows those changes and asks you to approve them, for that exact commit. Approving lands nothing; Land then appears on the land card. If the task's branch moves, the approval no longer counts.
 

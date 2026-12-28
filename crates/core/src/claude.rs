@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 
 use crate::Config;
 use crate::mailbox::{Incoming, Mailbox};
+use crate::tools::{Tools, tools};
 
 /// How long Claude gets to end once stopped before its process group is killed.
 const GRACE: Duration = Duration::from_secs(2);
@@ -47,12 +48,13 @@ pub(crate) struct Launch {
     /// IGris's own binary: its hidden `sandbox-probe` command checks the sandbox before the
     /// launch.
     igris: PathBuf,
-    /// Claude's login file. The task may read it, the programs and `link_marker`, and no
-    /// other file of the host's.
+    /// Claude's login file. The task may read it, the programs, `link_marker` and what the
+    /// user named (`tools`), and no other file of the host's.
     login_file: Option<PathBuf>,
     /// Without it the worktree's `.git` leads nowhere inside, and Claude Code asks before
     /// every git command, `git status` too.
     link_marker: PathBuf,
+    tools: Tools,
     /// What runs where, for the task's log: OS, sandbox, srt and Claude versions, login folder.
     pub(crate) record: String,
 }
@@ -212,6 +214,13 @@ pub(crate) fn prepare(
     let link_marker = igris_workspace::link_marker(wt).map_err(|e| e.to_string())?;
     let mut read = vec![program.clone(), igris.clone(), link_marker.clone()];
     read.extend(login_file.clone());
+    // From the user's repo, never through the worktree, which is the agent's.
+    let repo = wt.path.ancestors().nth(3).ok_or("the task has no repo")?;
+    let named = igris_workspace::tool_folders(repo).map_err(|e| e.to_string())?;
+    let tools = tools(&named, repo, cfg, host, &home_root)?;
+    read.extend(tools.read.clone());
+    let mut deny_write: Vec<_> = claude::PROTECTED.iter().map(|n| config.join(n)).collect();
+    deny_write.extend(tools.read.clone());
     let policy = Policy {
         os: Os::current(),
         worktree: wt.path.clone(),
@@ -219,7 +228,8 @@ pub(crate) fn prepare(
         mailbox: mailbox.dir().to_owned(),
         srt_vendor: srt.vendor(),
         read,
-        deny_write: claude::PROTECTED.iter().map(|n| config.join(n)).collect(),
+        path: tools.path.clone(),
+        deny_write,
         hosts: claude::HOSTS.iter().map(|h| (*h).to_owned()).collect(),
         masked: Vec::new(),
     };
@@ -272,6 +282,7 @@ pub(crate) fn prepare(
         igris: host.igris.clone(),
         login_file,
         link_marker,
+        tools,
     })
 }
 
@@ -429,7 +440,9 @@ fn policy_is_the_tasks(l: &Launch, cfg: &Config, task: &str) -> Result<(), Strin
     let config = home.join(claude::CONFIG);
     let mut read = vec![l.program.clone(), l.igris.clone(), l.link_marker.clone()];
     read.extend(l.login_file.clone());
-    let deny: Vec<PathBuf> = claude::PROTECTED.iter().map(|n| config.join(n)).collect();
+    read.extend(l.tools.read.clone());
+    let mut deny: Vec<PathBuf> = claude::PROTECTED.iter().map(|n| config.join(n)).collect();
+    deny.extend(l.tools.read.clone());
     let hosts: Vec<String> = claude::HOSTS.iter().map(|h| (*h).to_owned()).collect();
     let wrong = [
         ("system", p.os != Os::current()),
@@ -438,7 +451,8 @@ fn policy_is_the_tasks(l: &Launch, cfg: &Config, task: &str) -> Result<(), Strin
         ("mailbox", p.mailbox != l.mailbox.dir()),
         ("srt", p.srt_vendor != l.srt.vendor()),
         ("read", p.read != read),
-        ("protected config", p.deny_write != deny),
+        ("PATH", p.path != l.tools.path),
+        ("read-only files", p.deny_write != deny),
         ("network", p.hosts != hosts),
         ("secrets", !p.masked.is_empty()),
     ];
@@ -1298,6 +1312,119 @@ echo done"#;
             "../..\n"
         );
         assert!(!record.join("planted").exists());
+    }
+
+    /// Runs `script` as the agent would run it and returns what it printed.
+    async fn as_the_agent(launch: &Launch, script: &str) -> String {
+        let mut g = launch
+            .srt
+            .spawn_with_env(
+                &launch.settings,
+                &launch.policy,
+                &launch.env,
+                Path::new("/bin/bash"),
+                &["-c".into(), script.into()],
+                &Secrets::default(),
+                GRACE,
+            )
+            .unwrap();
+        drop(g.child().stdin.take());
+        let mut out = String::new();
+        let mut pipe = g.child().stdout.take().unwrap();
+        pipe.read_to_string(&mut out).await.unwrap();
+        g.wait(Duration::from_secs(60)).await.unwrap().unwrap();
+        out
+    }
+
+    /// A folder the user names is on the agent's `PATH` and under its `~`, read-only; the rest
+    /// of the user's home stays hidden, and the launch check still passes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_agent_uses_the_tool_folders_the_user_names() {
+        let Some(mut s) = setup("t16-claude") else {
+            return;
+        };
+        let tools = s.host.home.join("tools");
+        fs::create_dir_all(tools.join("bin")).unwrap();
+        fs::write(tools.join("data"), "shared").unwrap();
+        fs::write(s.host.home.join("private"), "x").unwrap();
+        let tool = tools.join("bin/mytool");
+        fs::write(&tool, "#!/bin/sh\ncat ~/tools/data; echo\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let named = tools.to_str().unwrap();
+        git(&s.root.join("repo"), &["config", "igris.read", named]);
+        // `PATH` can't hold this one: its `:` would leave an empty entry, the current folder.
+        let odd = s.host.home.join("odd:");
+        fs::create_dir(&odd).unwrap();
+        std::os::unix::fs::symlink(&odd, s.host.home.join("bin")).unwrap();
+        let link = s.host.home.join("bin");
+        s.host.path = Some(std::env::join_paths([link, tools.join("bin")]).unwrap());
+        let odd = odd.to_str().unwrap();
+        git(
+            &s.root.join("repo"),
+            &["config", "--add", "igris.read", odd],
+        );
+        // The user's home may be a link (`/home` to `/var/home`): the folders are still in it.
+        let linked = s.root.join("linked-home");
+        std::os::unix::fs::symlink(&s.host.home, &linked).unwrap();
+        s.host.home = linked;
+
+        let (program, lead) = probe();
+        let l = launch_for_check(&mut s, "t16-claude");
+        check_with(&l, &s.cfg, "t16-claude", &program, &lead)
+            .await
+            .unwrap();
+        let script = format!(
+            "mytool; (echo x > ~/tools/data) 2>/dev/null || echo read-only; \
+             [ -e {}/private ] || echo hidden; echo \"$PATH\"",
+            s.host.home.display()
+        );
+        let out = as_the_agent(&l, &script).await;
+        let path = format!("{}:/usr/bin:/bin", tools.join("bin").display());
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            ["shared", "read-only", "hidden", &path]
+        );
+        assert_eq!(fs::read_to_string(tools.join("data")).unwrap(), "shared");
+    }
+
+    /// Naming a folder never shows a task IGris's own: its database, other tasks' homes,
+    /// mailboxes and worktrees. And only a folder can be named.
+    #[test]
+    fn a_named_folder_that_shows_igriss_own_refuses_the_launch() {
+        let Some(s) = setup("t17-claude") else { return };
+        let (data, run) = (&s.cfg.paths.data, &s.cfg.paths.runtime);
+        let repo = s.root.join("repo");
+        let refused = |named: &Path| {
+            let named = named.to_str().unwrap();
+            git(&repo, &["config", "igris.read", named]);
+            prepare(&s.cfg, &s.host, "t17-claude", &s.wt, None, None)
+                .err()
+                .expect(named)
+        };
+        for named in [data, &data.join("srt"), run, &s.root, &repo, &s.wt.path] {
+            let why = refused(named);
+            assert!(why.contains("IGris's own"), "{named:?}: {why}");
+        }
+        let file = repo.join("file");
+        fs::write(&file, "x").unwrap();
+        let why = refused(&file);
+        assert!(why.contains("isn't a folder"), "{why}");
+        // A link in the repo is the repo's: a task that lands could lead it anywhere.
+        let private = s.root.join("private");
+        fs::create_dir(&private).unwrap();
+        std::os::unix::fs::symlink(&private, repo.join("link")).unwrap();
+        let alias = |name: &str, to: &Path| {
+            std::os::unix::fs::symlink(to, s.root.join(name)).unwrap();
+            s.root.join(name)
+        };
+        let repo_alias = alias("alias", &repo).join("link");
+        let link_alias = alias("other", &repo.join("link"));
+        for named in [repo.join("link"), repo_alias, link_alias] {
+            let why = refused(&named);
+            assert!(why.contains("a link in the repo"), "{named:?}: {why}");
+        }
+        let why = refused(Path::new(""));
+        assert!(why.contains("isn't a full path"), "{why}");
     }
 
     #[test]

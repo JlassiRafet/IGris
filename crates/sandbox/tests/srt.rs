@@ -33,6 +33,7 @@ fn sample(os: Os) -> Policy {
         read: vec!["/opt/agent/bin/agent".into()],
         deny_write: vec!["/data/igris/tasks/t1/home/.agent/settings.json".into()],
         hosts: vec!["api.example.com".into()],
+        path: vec![],
         masked: vec![Masked {
             name: "AGENT_API_KEY".into(),
             inject_hosts: vec!["api.example.com".into()],
@@ -540,6 +541,7 @@ fn fake_task(os: Os, root: &Path) -> Policy {
         read: vec![],
         deny_write: vec![],
         hosts: vec!["api.example.com".into()],
+        path: vec![],
         masked: vec![Masked {
             name: "AGENT_API_KEY".into(),
             inject_hosts: vec!["api.example.com".into()],
@@ -782,6 +784,7 @@ fn task(s: &Srt, hosts: &[&str], masked: Vec<Masked>) -> Task {
         read: vec![],
         deny_write: vec![],
         hosts: hosts.iter().map(|h| h.to_string()).collect(),
+        path: vec![],
         masked,
     };
     let settings = policy
@@ -825,6 +828,29 @@ async fn run(s: &Srt, t: &Task, script: &str, secrets: &Secrets) -> String {
     let status = g.wait(LIMIT).await.unwrap().unwrap();
     assert!(status.success(), "srt failed: {status}\n{out}\n{err}");
     out + &err
+}
+
+/// srt takes `*`, `?` and `[…]` in a path as a pattern. IGris names folders, so such a folder
+/// opens itself and never the ones a pattern would match.
+#[tokio::test]
+async fn a_folder_named_like_a_pattern_opens_only_itself() {
+    let Some(s) = installed() else { return };
+    let mut t = task(&s, &[], vec![]);
+    for d in ["tool[1]", "tool1", "**"] {
+        fs::create_dir(t.root.join(d)).unwrap();
+        fs::write(t.root.join(d).join("f"), d).unwrap();
+    }
+    t.policy.read = vec![t.root.join("tool[1]"), t.root.join("**")];
+    t.settings = t
+        .policy
+        .write_settings(&Root::open(&t.root).unwrap(), "srt.json")
+        .unwrap();
+    let script = r#"cat "$1/tool[1]/f" "$1/**/f"; echo; cat "$1/tool1/f" "$1/outside.txt"; true"#;
+    let out = run(&s, &t, script, &Secrets::default()).await;
+    assert!(out.starts_with("tool[1]**\n"), "{out}");
+    assert!(!out.contains(CANARY) && !out.contains("tool1\n"), "{out}");
+    // Linux says "No such file", macOS "Operation not permitted".
+    assert_eq!(out.matches("\ncat: ").count(), 2, "{out}");
 }
 
 #[tokio::test]
