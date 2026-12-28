@@ -396,8 +396,18 @@ fn overwritten(wt: &Path, commit: &str) -> Result<Vec<String>> {
     // A folder with nothing else in it is one entry.
     args.extend(["--exclude-standard", "--directory"]);
     let ignored = list(&args)?;
+    // What git would write, wherever it puts it: a file can follow a folder one side renamed.
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "HEAD",
+        commit,
+    ];
+    let (_, merged) = wt_git(wt, &args)?;
+    let merged = merged.lines().next().unwrap_or_default();
     let mut args = vec!["diff", "--name-only", "--no-renames", "--diff-filter=A"];
-    args.extend(["-z", "HEAD", commit]);
+    args.extend(["-z", "HEAD", merged]);
     let mut added = list(&args)?;
     added.retain(|new| {
         ignored.iter().any(|old| {
@@ -464,7 +474,7 @@ fn unresolved(wt: &Path) -> Result<Vec<String>> {
         git(&["-c", "diff.ignoreSubmodules=all", "add", "-A"])?;
         let theirs = wt_git_ok(wt, &["rev-parse", "MERGE_HEAD"])?;
         let mut left = holding(&format!("^>+ {theirs}"), "--cached")?;
-        let ours = "^<+ HEAD([^[:alnum:]]|$)";
+        let ours = "^<{3,} HEAD(:.*)?[[:space:]]*$";
         let mut before = Vec::new();
         for commit in ["HEAD", "MERGE_HEAD"] {
             let files = holding(ours, commit)?;

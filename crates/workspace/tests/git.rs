@@ -572,6 +572,7 @@ fn only_this_merges_own_markers_stop_the_commit() {
     fs::remove_file(wt.path.join("moved.txt")).unwrap();
     let example = "an example:\n<<<<<<< ours\n=======\n>>>>>>> theirs\n";
     fs::write(wt.path.join("a.txt"), example).unwrap();
+    fs::write(wt.path.join("notes.md"), "< HEAD >\n").unwrap();
     commit(&wt.path, "resolved").unwrap().expect("a merge");
 }
 
@@ -615,6 +616,28 @@ fn a_merge_keeps_ignored_files_and_writes_plain_markers() {
     }
     let both = kept("dir.log") + &kept("file/x.log");
     assert_eq!(both, "unfinished\n".repeat(2));
+    // Nor where git moves a file along with the folder the task renamed.
+    sh_git(&r, &["reset", "-q", "--hard", &plain]);
+    let (old, new) = (r.join("old"), wt.path.join("new"));
+    for dir in [&old, &new] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("x"), "the same\n").unwrap();
+    }
+    sh_git(&r, &["add", "-A"]);
+    sh_git(&r, &[&quiet[..], &["old/x"]].concat());
+    let moved = create(&r, "moved-1a2b", BaseChoice::LastCommit).unwrap();
+    fs::rename(moved.path.join("old"), moved.path.join("new")).unwrap();
+    fs::write(moved.path.join("a.txt"), "task\n").unwrap();
+    commit(&moved.path, "renamed").unwrap().unwrap();
+    fs::write(moved.path.join("new/data.log"), "unfinished\n").unwrap();
+    fs::write(old.join("data.log"), "main\n").unwrap();
+    fs::write(r.join("a.txt"), "main again\n").unwrap();
+    sh_git(&r, &["add", "-f", "old/data.log"]);
+    sh_git(&r, &[&quiet[..], &["a log in old"]].concat());
+    merge_into(&moved, &sh_git(&r, &["rev-parse", "HEAD"])).unwrap_err();
+    let log = fs::read_to_string(moved.path.join("new/data.log")).unwrap();
+    assert_eq!(log, "unfinished\n");
+    fs::remove_dir_all(&new).unwrap();
     // What is in a commit may change between file and folder.
     sh_git(&r, &["reset", "-q", "--hard", &plain]);
     fs::remove_file(r.join("run.sh")).unwrap();
