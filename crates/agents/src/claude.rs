@@ -196,6 +196,11 @@ pub fn args(
         mcp_config,
         "--permission-prompt-tool",
         "mcp__igris__approve",
+        // Claude edits files of its worktree without asking: a copy nobody else uses, whose
+        // diff the user reviews before it lands. It still asks for its protected paths
+        // (`.git`, `.claude`, …), for anything outside and for other commands.
+        "--permission-mode",
+        "acceptEdits",
     ]
     .map(String::from)
     .to_vec();
