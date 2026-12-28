@@ -33,6 +33,7 @@ const LOG_MAX: usize = 64 * 1024 * 1024;
 const LAST: usize = 64 * 1024;
 const SHOW: usize = 20;
 const LINE: usize = 400;
+const NO_RESULT: &str = "there is no result for the task's last commit";
 /// How much of the end of a check's output the agent gets.
 const SENT: u64 = 16 * 1024;
 const CUT: &str = "\n[IGris keeps the first 64 MiB and the end]\n";
@@ -144,7 +145,7 @@ pub(crate) async fn unpassed(sh: &Shared, rec: &TaskRecord) -> Result<Option<Str
         .next()
         .filter(|r| r.state != CheckState::Passed)
     else {
-        return Ok(None);
+        return Err(NO_RESULT.into());
     };
     let (cfg, repo, id) = (sh.cfg.clone(), rec.repo.clone(), rec.id.clone());
     blocking(move || {
@@ -153,11 +154,11 @@ pub(crate) async fn unpassed(sh: &Shared, rec: &TaskRecord) -> Result<Option<Str
         let on = on.to_string_lossy();
         // An earlier commit's check says nothing about this one.
         if !igris_workspace::is_ancestor(&repo, &last, &on).map_err(|e| e.to_string())? {
-            return Ok(None);
+            return Err(NO_RESULT.into());
         }
         let end = Root::open(&cfg.paths.data)
             .and_then(|d| end_of(d.read(&logs(&id).join(name))?))
-            .map_err(|e| format!("its log can't be read: {e}"))?;
+            .unwrap_or_else(|e| format!("(its log can't be read: {e})"));
         let merged = if on == last {
             ""
         } else {
