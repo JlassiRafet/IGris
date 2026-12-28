@@ -528,6 +528,10 @@ fn a_merge_into_the_worktree_is_committed_once_its_conflicts_are_resolved() {
     assert_eq!(sh_git(&r, &["show", &format!("{done}:run.sh")]), "main");
     assert!(conflicts(&r, &theirs, &done).unwrap().is_empty());
     assert_eq!(merge_base(&r, &theirs, &done).unwrap(), theirs);
+    assert_eq!(last_merged(&r, &wt.base, &ours).unwrap(), wt.base);
+    fs::write(wt.path.join("a.txt"), "and more\n").unwrap();
+    let later = commit(&wt.path, "later").unwrap().unwrap();
+    assert_eq!(last_merged(&r, &wt.base, &later).unwrap(), theirs);
     assert!(!is_merging(&wt.path).unwrap() && !marker.exists());
 }
 
@@ -538,6 +542,7 @@ fn only_this_merges_own_markers_stop_the_commit() {
     let (_t, r, _) = repo();
     let quiet = ["-c", "core.hooksPath=/dev/null", "commit", "-qam"];
     fs::write(r.join(".gitattributes"), "a.txt conflict-marker-size=5\n").unwrap();
+    fs::write(r.join("git.md"), "<<<<<<< HEAD\nis what git writes\n").unwrap();
     sh_git(&r, &["add", "-A"]);
     sh_git(&r, &[&quiet[..], &["short markers"]].concat());
     let wt = create(&r, "size-1a2b", BaseChoice::LastCommit).unwrap();
@@ -552,6 +557,9 @@ fn only_this_merges_own_markers_stop_the_commit() {
     fs::rename(wt.path.join("a.txt"), wt.path.join("moved.txt")).unwrap();
     let why = commit(&wt.path, "moved").unwrap_err().to_string();
     assert!(why.contains("moved.txt"), "{why}");
+    fs::write(wt.path.join("moved.txt"), "<<<<< HEAD\r\ntask\r\n").unwrap();
+    let why = commit(&wt.path, "half done").unwrap_err().to_string();
+    assert!(why.ends_with("markers in moved.txt"), "{why}");
     fs::remove_file(wt.path.join("moved.txt")).unwrap();
     let example = "an example:\n<<<<<<< ours\n=======\n>>>>>>> theirs\n";
     fs::write(wt.path.join("a.txt"), example).unwrap();

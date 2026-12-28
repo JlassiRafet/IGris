@@ -391,39 +391,27 @@ fn unmerged(wt: &Path) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-/// The files that still hold this merge's markers, wherever they are now. They are told by the names git
-/// puts after them, since a repo can choose their length.
+/// The files that still hold this merge's markers, wherever they are now. They are told by the
+/// names git puts after them, since a repo can choose their length. `HEAD` is a name other text
+/// may use too: a file that had such a line on either side is left out.
 fn unresolved(wt: &Path) -> Result<Vec<String>> {
-    let root = Root::open(wt)?;
+    let holding = |line: &str, commit: &[&str]| -> Result<Vec<String>> {
+        let args = ["grep", "-lzIE", "-e", line];
+        let (_, files) = wt_git(wt, &[&args[..], commit].concat())?;
+        let files = files.split('\0').filter(|f| !f.is_empty());
+        Ok(files.map(str::to_owned).collect())
+    };
     let theirs = wt_git_ok(wt, &["rev-parse", "MERGE_HEAD"])?;
-    let is_marker = |line: &[u8]| {
-        let named = |sign: char, name: &str| {
-            let rest = String::from_utf8_lossy(line);
-            let label = rest.trim_start_matches(sign);
-            label.len() < rest.len() && label.starts_with(&format!(" {name}"))
-        };
-        named('<', "HEAD") || named('>', &theirs)
-    };
-    let marked = |file: &String| -> bool {
-        let mut text = Vec::new();
-        // Gone, or a link now: the agent's answer to the conflict, and no text to look at.
-        root.read(Path::new(file))
-            .and_then(|mut f| io::Read::read_to_end(&mut f, &mut text))
-            .is_ok()
-            && text.split(|b| *b == b'\n').any(is_marker)
-    };
-    let files = unmerged(wt)?.into_iter().map(|(_, file)| file);
-    let mut left: Vec<String> = files.filter(marked).collect();
-    // A file in conflict may have been moved; no other text has a line with this commit's id.
-    let line = format!("^>+ {theirs}");
-    let args = ["grep", "-lzIE", "--untracked", "-e", &line];
-    let (_, moved) = wt_git(wt, &args)?;
-    left.extend(
-        moved
-            .split('\0')
-            .filter(|f| !f.is_empty())
-            .map(str::to_owned),
-    );
+    let mut left = holding(&format!("^>+ {theirs}"), &["--untracked"])?;
+    let ours = "^<+ HEAD([^[:alnum:]]|$)";
+    let mut before = Vec::new();
+    for commit in ["HEAD", "MERGE_HEAD"] {
+        let files = holding(ours, &[commit])?;
+        let names = files.iter().filter_map(|f| f.split_once(':'));
+        before.extend(names.map(|(_, f)| f.to_owned()));
+    }
+    let now = holding(ours, &["--untracked"])?;
+    left.extend(now.into_iter().filter(|f| !before.contains(f)));
     left.sort();
     left.dedup();
     Ok(left)
@@ -1099,6 +1087,15 @@ pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> Result<bool> {
 /// The last commit both `a` and `b` were built on.
 pub fn merge_base(repo: &Path, a: &str, b: &str) -> Result<String> {
     git(repo, &["merge-base", a, b])
+}
+
+/// The user's commit last merged into a task's branch, whose tip is `tip`; `base` if none was.
+pub fn last_merged(repo: &Path, base: &str, tip: &str) -> Result<String> {
+    let range = format!("{base}..{tip}");
+    let args = ["log", "-1", "--merges", "--first-parent", "--format=%P"];
+    let parents = git(repo, &[&args[..], &[&range]].concat())?;
+    let merged = parents.split(' ').next_back().filter(|p| !p.is_empty());
+    Ok(merged.unwrap_or(base).to_owned())
 }
 
 /// The files that stop a merge of `task` into `target`; none when git can merge them.

@@ -118,11 +118,6 @@ fn since(repo: &Path, base: &str, task_commit: &str) -> ws::Result<String> {
     }
 }
 
-/// What the cleanup after a run takes the user's own links from (see [`since`]).
-pub(crate) fn links_from(wt: &Worktree, repo: &Path) -> ws::Result<String> {
-    since(repo, &wt.base, &ws::tip(repo, &wt.branch)?)
-}
-
 /// The target branch, merged into a task's worktree for the agent to resolve.
 pub(crate) struct Merge {
     /// The target's commit that is merged in.

@@ -561,9 +561,13 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
     // its repos. If that can't be done, nothing is committed.
     let (mut path, repo) = (wt.clone(), rec.repo.clone());
     let removed = blocking(move || {
+        // The links kept are the user's: those of their commit the task was last built on.
         path.base = match merge {
             Some(m) => m.theirs,
-            None => crate::land::links_from(&path, &repo)?,
+            None => {
+                let tip = igris_workspace::tip(&repo, &path.branch)?;
+                igris_workspace::last_merged(&repo, &path.base, &tip)?
+            }
         };
         igris_workspace::clean_after_run(&path)
     })
