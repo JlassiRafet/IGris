@@ -334,6 +334,11 @@ fn a_check_without_a_log_still_leaves_the_commit_to_land() {
     assert!(seen.notes.contains("couldn't run"), "{}", seen.notes);
     assert_eq!(seen.overall, Some(Overall::Failed));
     assert_eq!(run.land(&seen, false), Err("check_not_passed".into()));
+    // There is no result for a reply to pass on, and the log says so.
+    let (task, text) = (seen.task.clone(), "fix it".into());
+    run.send(ClientMsg::Message { task, text });
+    let notes = run.ready().notes;
+    assert!(notes.contains("wasn't told how your check"), "{notes}");
     run.land(&seen, true).unwrap();
 }
 

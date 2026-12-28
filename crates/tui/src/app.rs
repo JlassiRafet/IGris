@@ -1321,6 +1321,41 @@ pub mod tests {
     }
 
     #[test]
+    fn a_failed_check_goes_back_to_the_agent_from_its_card() {
+        let (id, text) = ("fix-login-9f3c", "Fix what makes the check fail.");
+        for automation in [None, Some(auto_card(id))] {
+            let mut card = land_card(id, &[], 3);
+            let CardKind::Land { overall, .. } = &mut card.kind else {
+                unreachable!()
+            };
+            *overall = igris_contracts::Overall::Failed;
+            let mut m = on_task_tab();
+            update(
+                &mut m,
+                Msg::from(CoreMsg::Task(summary(id, TaskState::Ready, None, 0))),
+            );
+            for c in [Some(card), automation].into_iter().flatten() {
+                update(&mut m, Msg::from(CoreMsg::Card(c)));
+            }
+            ctrl(&mut m, 'n');
+            assert_eq!(key(&mut m, KeyCode::Char('f')), None, "a letter only picks");
+            assert_eq!(
+                key(&mut m, KeyCode::Enter),
+                Some(Cmd::Send(ClientMsg::Message {
+                    task: id.into(),
+                    text: text.into(),
+                }))
+            );
+            assert_eq!(m.logs[id].entries.last().unwrap().text, text);
+        }
+
+        let mut passed = with_cards(vec![land_card("t-1", &[], 3)]);
+        ctrl(&mut passed, 'n');
+        key(&mut passed, KeyCode::Char('f'));
+        assert_eq!(key(&mut passed, KeyCode::Enter), None, "nothing to fix");
+    }
+
+    #[test]
     fn arrows_pick_and_cancel_answers_deny_and_cancel() {
         let mut m = with_cards(vec![perm_card("t-1", 1)]);
         ctrl(&mut m, 'n');

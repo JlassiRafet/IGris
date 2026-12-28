@@ -58,11 +58,15 @@ pub enum Button {
     Cancel,
     Land,
     LandAnyway,
+    Fix,
     Drop,
     ViewDiff,
     Review,
     Approve,
 }
+
+/// What **Have it fixed** says to the agent; the core adds how the check went.
+const FIX: &str = "Fix what makes the check fail.";
 
 impl Button {
     pub fn label(self) -> &'static str {
@@ -73,6 +77,7 @@ impl Button {
             Button::Cancel => "Cancel task",
             Button::Land => "Land",
             Button::LandAnyway => "Land anyway",
+            Button::Fix => "Have it fixed",
             Button::Drop => "Drop",
             Button::ViewDiff => "View diff",
             Button::Review => "Review automation changes",
@@ -88,6 +93,7 @@ impl Button {
             Button::Deny | Button::Drop => 'd',
             Button::Cancel => 'c',
             Button::Land | Button::LandAnyway => 'l',
+            Button::Fix => 'f',
             Button::ViewDiff => 'v',
             Button::Review => 'r',
             Button::Approve => 'a',
@@ -148,14 +154,19 @@ fn buttons_of(m: &Model, c: &Card) -> Vec<Button> {
             Button::Deny,
             Button::Cancel,
         ],
-        CardKind::Land { .. } if automation_open(m, &c.task).is_some() => {
-            vec![Button::Review, Button::Drop, Button::ViewDiff]
+        CardKind::Land { overall, .. } => {
+            let failed = *overall == Overall::Failed;
+            let land = if automation_open(m, &c.task).is_some() {
+                Button::Review
+            } else if failed {
+                Button::LandAnyway
+            } else {
+                Button::Land
+            };
+            let fix = failed.then_some(Button::Fix);
+            let rest = [land, Button::Drop, Button::ViewDiff];
+            fix.into_iter().chain(rest).collect()
         }
-        CardKind::Land {
-            overall: Overall::Failed,
-            ..
-        } => vec![Button::LandAnyway, Button::Drop, Button::ViewDiff],
-        CardKind::Land { .. } => vec![Button::Land, Button::Drop, Button::ViewDiff],
         CardKind::Automation { .. } => vec![Button::Approve, Button::ViewDiff],
         _ => vec![],
     }
@@ -205,6 +216,14 @@ pub fn act(m: &mut Model, s: Owned, b: Button) -> Option<Cmd> {
                 commit: commit.clone(),
                 anyway: b == Button::LandAnyway,
             }))
+        }
+        (Button::Fix, _) => {
+            // A tab not shown yet loads its log from the start: this would come before all of it.
+            if let Some(log) = m.logs.get_mut(&task).filter(|l| l.subscribed) {
+                log.you(FIX);
+            }
+            let text = FIX.into();
+            Some(Cmd::Send(ClientMsg::Message { task, text }))
         }
         (Button::Drop, _) => Some(Cmd::Send(ClientMsg::Drop { task })),
         (
