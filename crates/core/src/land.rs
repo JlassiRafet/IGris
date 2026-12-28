@@ -268,7 +268,7 @@ fn automation_card(repo: &Path, land: &CardKind) -> Result<Option<CardKind>, Ref
 }
 
 /// Whether the user approved exactly what the automation card `auto` shows: the task commit, the
-/// files and their changes (D112). An approval of anything else doesn't count; that the target
+/// files and their changes (D112); a diff too long to show names both commits where it is cut. An approval of anything else doesn't count; that the target
 /// moved elsewhere doesn't matter.
 fn approved(sh: &Shared, task: &str, auto: &CardKind) -> Result<bool, Refusal> {
     let shows = |card: &CardKind| match card {

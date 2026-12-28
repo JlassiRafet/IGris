@@ -109,13 +109,16 @@ fn base_command(dir: &Path) -> Command {
 
 /// git for a task worktree through the host's own records of it, never through the
 /// worktree's `.git`, which the agent can write.
-fn wt_output(wt: &Path, args: &[&str]) -> Result<std::process::Output> {
+fn wt_command(wt: &Path) -> Result<Command> {
     let admin = admin_dir(wt)?;
-    Ok(base_command(wt)
-        .arg(format!("--git-dir={}", admin.display()))
-        .arg(format!("--work-tree={}", wt.display()))
-        .args(args)
-        .output()?)
+    let mut c = base_command(wt);
+    c.arg(format!("--git-dir={}", admin.display()))
+        .arg(format!("--work-tree={}", wt.display()));
+    Ok(c)
+}
+
+fn wt_output(wt: &Path, args: &[&str]) -> Result<std::process::Output> {
+    Ok(wt_command(wt)?.args(args).output()?)
 }
 
 fn wt_git(wt: &Path, args: &[&str]) -> Result<(Option<i32>, String)> {
@@ -432,31 +435,51 @@ fn unmerged(wt: &Path) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-/// The files that still hold this merge's markers, wherever they are now. They are told by the
-/// names git puts after them, since a repo can choose their length. `HEAD` is a name other text
-/// may use too: a file that had such a line on either side is left out. Every file is read as
-/// text (`-a`): the agent could call one binary in `.gitattributes`.
+/// The files that a commit of the worktree would hold with this merge's markers still in them.
+/// They are told by the names git puts after them, since a repo can choose their length. `HEAD`
+/// is a name other text may use too: a file that had such a line on either side is left out.
 fn unresolved(wt: &Path) -> Result<Vec<String>> {
-    let holding = |line: &str, commit: &[&str]| -> Result<Vec<String>> {
-        let args = ["grep", "-lzaE", "-e", line];
-        let (_, files) = wt_git(wt, &[&args[..], commit].concat())?;
+    // Staged in a copy of the index, so exactly what would be committed is searched, and the
+    // merge stays unfinished in the real one.
+    let admin = admin_dir(wt)?;
+    let index = admin.join("igris-index");
+    fs::copy(admin.join("index"), &index)?;
+    let git = |args: &[&str]| -> Result<String> {
+        let out = wt_command(wt)?
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .output()?;
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Err(git_error(args, &out));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    // Every file is read as text (`-a`): the agent could call one binary in `.gitattributes`.
+    let holding = |line: &str, place: &str| -> Result<Vec<String>> {
+        let files = git(&["grep", "-lzaE", "-e", line, place])?;
         let files = files.split('\0').filter(|f| !f.is_empty());
         Ok(files.map(str::to_owned).collect())
     };
-    let theirs = wt_git_ok(wt, &["rev-parse", "MERGE_HEAD"])?;
-    let mut left = holding(&format!("^>+ {theirs}"), &["--untracked"])?;
-    let ours = "^<+ HEAD([^[:alnum:]]|$)";
-    let mut before = Vec::new();
-    for commit in ["HEAD", "MERGE_HEAD"] {
-        let files = holding(ours, &[commit])?;
-        let names = files.iter().filter_map(|f| f.split_once(':'));
-        before.extend(names.map(|(_, f)| f.to_owned()));
-    }
-    let now = holding(ours, &["--untracked"])?;
-    left.extend(now.into_iter().filter(|f| !before.contains(f)));
-    left.sort();
-    left.dedup();
-    Ok(left)
+    let find = || -> Result<Vec<String>> {
+        git(&["-c", "diff.ignoreSubmodules=all", "add", "-A"])?;
+        let theirs = wt_git_ok(wt, &["rev-parse", "MERGE_HEAD"])?;
+        let mut left = holding(&format!("^>+ {theirs}"), "--cached")?;
+        let ours = "^<+ HEAD([^[:alnum:]]|$)";
+        let mut before = Vec::new();
+        for commit in ["HEAD", "MERGE_HEAD"] {
+            let files = holding(ours, commit)?;
+            let names = files.iter().filter_map(|f| f.split_once(':'));
+            before.extend(names.map(|(_, f)| f.to_owned()));
+        }
+        let now = holding(ours, "--cached")?;
+        left.extend(now.into_iter().filter(|f| !before.contains(f)));
+        left.sort();
+        left.dedup();
+        Ok(left)
+    };
+    let left = find();
+    fs::remove_file(&index)?;
+    left
 }
 
 /// Commits everything in the worktree with hooks off. Returns the new commit, or `None` when
