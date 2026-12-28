@@ -1409,8 +1409,16 @@ echo done"#;
         let private = s.root.join("private");
         fs::create_dir(&private).unwrap();
         std::os::unix::fs::symlink(&private, repo.join("link")).unwrap();
-        let why = refused(&repo.join("link"));
-        assert!(why.contains("a link in the repo"), "{why}");
+        let alias = |name: &str, to: &Path| {
+            std::os::unix::fs::symlink(to, s.root.join(name)).unwrap();
+            s.root.join(name)
+        };
+        let repo_alias = alias("alias", &repo).join("link");
+        let link_alias = alias("other", &repo.join("link"));
+        for named in [repo.join("link"), repo_alias, link_alias] {
+            let why = refused(&named);
+            assert!(why.contains("a link in the repo"), "{named:?}: {why}");
+        }
         let why = refused(Path::new(""));
         assert!(why.contains("isn't a full path"), "{why}");
     }

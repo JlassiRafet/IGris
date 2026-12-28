@@ -44,10 +44,7 @@ pub(crate) fn tools(
         }
         let real = folder.canonicalize().map_err(at)?;
         // The repo's files change with every task that lands, so none of its links names a folder.
-        let inside = [repo, &top]
-            .iter()
-            .find_map(|r| folder.strip_prefix(r).ok());
-        if inside.is_some_and(|rel| real != top.join(rel)) {
+        if led_by(&top, folder).map_err(at)? {
             return Err(format!(
                 "igris.read names {}, which goes through a link in the repo; name the folder \
                  it leads to",
@@ -98,4 +95,19 @@ pub(crate) fn tools(
         read.push(links.to_owned());
     }
     Ok(Tools { read, path })
+}
+
+/// Whether a link inside `top` decides where `path` leads, directly or through other links.
+/// Only for a path that exists, so its links don't go in circles.
+fn led_by(top: &Path, path: &Path) -> io::Result<bool> {
+    for p in path.ancestors() {
+        let Some(dir) = p.parent().filter(|_| p.is_symlink()) else {
+            continue;
+        };
+        let dir = dir.canonicalize()?;
+        if dir.starts_with(top) || led_by(top, &dir.join(p.read_link()?))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
