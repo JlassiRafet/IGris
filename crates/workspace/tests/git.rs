@@ -595,6 +595,29 @@ fn a_merge_keeps_ignored_files_and_writes_plain_markers() {
         (&*kept("made.log"), &*kept("a.txt")),
         ("unfinished\n", "task\n")
     );
+    // Nor where a folder of the target's would go, or a file would take a folder's place.
+    fs::write(wt.path.join("dir.log"), "unfinished\n").unwrap();
+    fs::create_dir(wt.path.join("file")).unwrap();
+    fs::write(wt.path.join("file/x.log"), "unfinished\n").unwrap();
+    for (dir, file) in [("dir.log", "dir.log/f"), (".", "file")] {
+        sh_git(&r, &["reset", "-q", "--hard", &plain]);
+        fs::create_dir_all(r.join(dir)).unwrap();
+        fs::write(r.join(file), "main\n").unwrap();
+        sh_git(&r, &["add", "-f", file]);
+        sh_git(&r, &[&quiet[..], &["in the way"]].concat());
+        merge_into(&wt, &sh_git(&r, &["rev-parse", "HEAD"])).unwrap_err();
+        assert!(!is_merging(&wt.path).unwrap());
+    }
+    let both = kept("dir.log") + &kept("file/x.log");
+    assert_eq!(both, "unfinished\n".repeat(2));
+    // What is in a commit may change between file and folder.
+    sh_git(&r, &["reset", "-q", "--hard", &plain]);
+    fs::remove_file(r.join("run.sh")).unwrap();
+    fs::create_dir(r.join("run.sh")).unwrap();
+    fs::write(r.join("run.sh/f"), "main\n").unwrap();
+    sh_git(&r, &["add", "-A"]);
+    sh_git(&r, &[&quiet[..], &["a folder now"]].concat());
+    let plain = sh_git(&r, &["rev-parse", "HEAD"]);
     merge_into(&wt, &plain).unwrap();
     let marked = format!("<<<<<<< HEAD\ntask\n=======\nmain\n>>>>>>> {plain}\n");
     assert_eq!(kept("a.txt"), marked);

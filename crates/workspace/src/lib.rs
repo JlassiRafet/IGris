@@ -340,19 +340,7 @@ pub fn is_merging(wt: &Path) -> Result<bool> {
 /// a merge already under way there is taken up as it is. The next [`commit`] ends it.
 pub fn merge_into(wt: &Worktree, commit: &str) -> Result<Merging> {
     if !is_merging(&wt.path)? {
-        // git itself keeps every file in no commit but the ignored ones.
-        let args = [
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "--diff-filter=A",
-            "-z",
-            "HEAD",
-            commit,
-        ];
-        let added = wt_git_ok(&wt.path, &args)?;
-        let there = |f: &&str| !f.is_empty() && wt.path.join(f).symlink_metadata().is_ok();
-        let in_the_way: Vec<&str> = added.split('\0').filter(there).collect();
+        let in_the_way = overwritten(&wt.path, commit)?;
         if !in_the_way.is_empty() {
             return Err(WorkspaceError::InTheWay(in_the_way.join(", ")));
         }
@@ -391,6 +379,39 @@ pub fn merge_into(wt: &Worktree, commit: &str) -> Result<Merging> {
         theirs,
         files,
     })
+}
+
+/// The ignored files a merge of `commit` would overwrite: git keeps every other file that is in
+/// no commit.
+fn overwritten(wt: &Path, commit: &str) -> Result<Vec<String>> {
+    let list = |args: &[&str]| -> Result<Vec<String>> {
+        let files = wt_git_ok(wt, args)?;
+        let files = files.split('\0').filter(|f| !f.is_empty());
+        Ok(files.map(|f| f.trim_end_matches('/').to_owned()).collect())
+    };
+    let mut args = vec!["ls-files", "-z", "--others", "--ignored"];
+    // A folder with nothing else in it is one entry.
+    args.extend(["--exclude-standard", "--directory"]);
+    let ignored = list(&args)?;
+    let mut args = vec!["diff", "--name-only", "--no-renames", "--diff-filter=A"];
+    args.extend(["-z", "HEAD", commit]);
+    let mut added = list(&args)?;
+    added.retain(|new| {
+        ignored.iter().any(|old| {
+            let (new, old) = (Path::new(new), Path::new(old));
+            // Beneath an ignored folder only what is there already counts, or a file on the way.
+            let taken = |p: &Path| match wt.join(p).symlink_metadata() {
+                Ok(m) => p == new || !m.is_dir(),
+                Err(_) => false,
+            };
+            old.starts_with(new)
+                || new
+                    .ancestors()
+                    .take_while(|p| p.starts_with(old))
+                    .any(taken)
+        })
+    });
+    Ok(added)
 }
 
 /// The files a merge under way left in conflict, with git's two letters for how.

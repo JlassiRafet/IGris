@@ -267,20 +267,24 @@ fn automation_card(repo: &Path, land: &CardKind) -> Result<Option<CardKind>, Ref
     }))
 }
 
-/// Whether the user approved exactly this task commit and these files (D112). An approval of
-/// another commit or file list doesn't count.
-fn approved(sh: &Shared, task: &str, commit: &str, files: &[String]) -> Result<bool, Refusal> {
-    Ok(sh
-        .store()
-        .answered_cards(task)
-        .map_err(store_err)?
-        .into_iter()
-        .any(|(c, answer, by)| {
-            matches!(&c.kind, CardKind::Automation { task_commit, files: f, .. }
-                if task_commit == commit && f == files)
-                && answer == Answer::AllowOnce
-                && by == "user"
-        }))
+/// Whether the user approved exactly what the automation card `auto` shows: the task commit, the
+/// files and their changes (D112). An approval of anything else doesn't count; that the target
+/// moved elsewhere doesn't matter.
+fn approved(sh: &Shared, task: &str, auto: &CardKind) -> Result<bool, Refusal> {
+    let shows = |card: &CardKind| match card {
+        CardKind::Automation {
+            task_commit,
+            files,
+            diff,
+            ..
+        } => Some((task_commit.clone(), files.clone(), diff.clone())),
+        _ => None,
+    };
+    let wanted = shows(auto);
+    let answered = sh.store().answered_cards(task).map_err(store_err)?;
+    Ok(answered.into_iter().any(|(c, answer, by)| {
+        wanted.is_some() && shows(&c.kind) == wanted && answer == Answer::AllowOnce && by == "user"
+    }))
 }
 
 /// Says which files keep the task from landing, on a card of its own.
@@ -317,9 +321,7 @@ pub(crate) async fn open_card(
         }
         kind => kind?,
     };
-    if let CardKind::Land {
-        task_commit, flags, ..
-    } = &kind
+    if let CardKind::Land { flags, .. } = &kind
         && !flags.is_empty()
     {
         let land = kind.clone();
@@ -327,8 +329,7 @@ pub(crate) async fn open_card(
             .await
             .map_err(git_refusal)??;
         if let Some(auto) = auto
-            && let CardKind::Automation { files, .. } = &auto
-            && !approved(sh, task, task_commit, files)?
+            && !approved(sh, task, &auto)?
         {
             let seq = sh
                 .emit(
@@ -611,18 +612,18 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
         let auto = tokio::task::spawn_blocking(move || automation_card(&repo, &land))
             .await
             .map_err(git_refusal)??;
-        let files = match &auto {
-            Some(CardKind::Automation { files, .. }) => files.clone(),
-            _ => vec![],
+        let approved = match &auto {
+            Some(auto) => approved(sh, task, auto)?,
+            None => false,
         };
-        if !approved(sh, task, task_commit, &files)? {
+        if !approved {
             return Err(refusal(
                 "automation",
                 format!(
                     "Task {task} changes files that run code: {}.",
                     flags.join("; ")
                 ),
-                "Automation changes need their own approval, for this exact commit, before they land.",
+                "Automation changes need their own approval, for exactly what lands, before they land.",
                 "Review the automation changes on the task's card and approve them, or drop the task.",
             ));
         }

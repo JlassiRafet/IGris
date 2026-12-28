@@ -54,7 +54,7 @@ pub enum CardKind {
         view: Box<LandView>,
     },
     /// The separate approval automation changes need before they land (D112). Bound to the
-    /// exact task commit and file list: a different commit or list needs a new card. Approving
+    /// exact task commit, file list and diff: anything else needs a new card. Approving
     /// it lands nothing; `Land` is still its own answer.
     Automation {
         task_commit: String,

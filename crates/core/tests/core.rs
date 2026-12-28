@@ -1670,6 +1670,49 @@ async fn a_change_that_lands_in_a_workflow_needs_approval_whatever_its_path_was(
     assert_eq!(refused.unwrap_err(), "automation");
 }
 
+/// An approval is for the changes it showed. When main moves so that more of the task's lands,
+/// it asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_doesnt_cover_more_than_it_showed() {
+    let path = ".github/workflows/ci.yml";
+    let flow = |a: &str, b: &str| format!("a: {a}\n1\n2\n3\n4\n5\n6\n7\n8\n9\nb: {b}\n");
+    let write = serde_json::json!({"write": {"path": path, "content": flow("new", "new")}});
+    let e = env(&format!("{{\"sleep_ms\": 300}}\n{write}\n"));
+    main_moves(&e, &[(path, &flow("old", "old"))]);
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let id = task_of(&c.call(start(&e.repo, "both ends")).await).id;
+    until_state(&mut c, TaskState::Running).await;
+    main_moves(&e, &[(path, &flow("new", "old"))]);
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    let auto = auto.expect("an automation card");
+    assert!(!auto.diff.contains("+a: new"), "{}", auto.diff);
+    until_state(&mut c, TaskState::Ready).await;
+    c.call(answer(&auto.id, Answer::AllowOnce)).await;
+
+    // Elsewhere, main may move: what was approved is still all of it.
+    main_moves(&e, &[("other.txt", "x\n")]);
+    let refused = c.try_call(land(&id, &card.commit)).await;
+    assert_eq!(refused.unwrap_err(), "stale");
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    assert!(auto.is_none(), "it was approved");
+
+    main_moves(&e, &[(path, &flow("old", "old"))]);
+    let refused = c.try_call(land(&id, &card.commit)).await;
+    assert_eq!(refused.unwrap_err(), "stale");
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    let auto = auto.expect("a new automation card");
+    assert!(auto.diff.contains("+a: new"), "{}", auto.diff);
+    let refused = c.try_call(land(&id, &card.commit)).await;
+    assert_eq!(refused.unwrap_err(), "automation");
+}
+
 /// Another change landed on the same lines first. The task says so on a card, a reply gets
 /// main's changes to resolve, and only a resolved merge can land.
 #[tokio::test(flavor = "multi_thread")]
