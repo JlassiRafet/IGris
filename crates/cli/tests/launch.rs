@@ -612,3 +612,64 @@ fn a_runtime_folder_too_deep_for_srts_sockets_refuses_the_launch() {
     at(&seen, "XDG_RUNTIME_DIR");
     assert!(!seen.iter().any(|l| l == "started"), "{seen:#?}");
 }
+
+/// IGris runs the check outside the agent's sandbox, so a reply says how it went: with its
+/// output while it hasn't passed on the task's last commit, and nothing after that.
+#[test]
+fn a_reply_tells_the_agent_how_its_failed_check_went() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let check = "echo 'the parser test broke'; cat done.txt";
+    common::git(&env.repo, &["config", "igris.check", check]);
+    let script = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+IFS= read -r frame || exit 3
+echo "$frame" >> received.jsonl
+echo '{"type":"system","subtype":"init","session_id":"ee940bc9-25bd-4d9f-ad3d-7d767e417ca6","model":"stand-in"}'
+case "$frame" in *"second try"*) echo ok > done.txt ;; esac
+echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
+"#;
+    let mut replies = ["first try", "second try", "one more thing"].into_iter();
+    let mut task = None;
+    let seen = observe_claude_runs(
+        &env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        script,
+        4,
+        |msg, s| {
+            if let CoreMsg::Event {
+                task: id,
+                event: TaskEvent::State(TaskState::Ready),
+                ..
+            } = msg
+            {
+                task = Some(id.clone());
+                if let Some(text) = replies.next() {
+                    let (task, text) = (id.clone(), text.into());
+                    send(s, 10, ClientMsg::Message { task, text });
+                }
+            }
+        },
+    );
+    let received = format!("igris/{}:received.jsonl", task.unwrap());
+    let received: Vec<String> = common::git(&env.repo, &["show", &received])
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .map(|f| f["message"]["content"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!((received.len(), &*received[0]), (4, "hello"), "{seen:#?}");
+    for (got, text) in received[1..].iter().zip(["first try", "second try"]) {
+        assert!(got.starts_with(&format!("{text}\n\n")), "{got}");
+        for part in [
+            check,
+            "exit code 1",
+            "\nthe parser test broke\n",
+            "done.txt: No such",
+        ] {
+            assert!(got.contains(part), "no {part:?} in {got}");
+        }
+    }
+    assert_eq!(received[3], "one more thing", "the check passed by then");
+}

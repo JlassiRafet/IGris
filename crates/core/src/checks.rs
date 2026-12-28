@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use igris_contracts::{Check, CheckResult, CheckState, Overall, Secrets, TaskEven
 use igris_sandbox::paths::Root;
 use igris_sandbox::probe::{self, Canaries};
 use igris_sandbox::srt::{self, Os, Policy};
+use igris_store::TaskRecord;
 use igris_workspace::UserCheck;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
@@ -32,7 +33,10 @@ const LOG_MAX: usize = 64 * 1024 * 1024;
 const LAST: usize = 64 * 1024;
 const SHOW: usize = 20;
 const LINE: usize = 400;
-const CUT: &str = "\n[IGris keeps the first 64 MiB]\n";
+const NO_RESULT: &str = "there is no result for the task's last commit";
+/// How much of the end of a check's output the agent gets.
+const SENT: u64 = 16 * 1024;
+const CUT: &str = "\n[IGris keeps the first 64 MiB and the end]\n";
 
 /// Runs `check` on `commit` and records how it went. The caller recorded the task as not
 /// passed, so whatever cuts this short leaves it that way; only a pass changes it.
@@ -65,7 +69,8 @@ pub(crate) async fn verify(
     )?;
     let log = Mutex::new(Log::new(file));
     let ran = run(&sh.cfg, task, repo, commit, &check, &log, &mut stop).await;
-    let log = log.into_inner().unwrap_or_else(|p| p.into_inner());
+    let mut log = log.into_inner().unwrap_or_else(|p| p.into_inner());
+    log.finish();
     let (state, exit_code, why) = match ran {
         Ok(Some(0)) => (CheckState::Passed, Some(0), None),
         Ok(code) => (CheckState::Failed, code, None),
@@ -122,6 +127,81 @@ pub(crate) async fn verify(
         },
     )?;
     Ok(())
+}
+
+/// What a reply's agent is told of the check that hasn't passed on the task's last commit:
+/// IGris runs it outside the agent's sandbox. And what the task's log says of that. `None` when
+/// there is nothing to tell.
+pub(crate) async fn unpassed(
+    sh: &Shared,
+    rec: &TaskRecord,
+) -> Result<Option<(String, String)>, String> {
+    let (Some(Overall::Failed), Some(last)) = (rec.overall, rec.final_commit.clone()) else {
+        return Ok(None);
+    };
+    let events = sh.store().events_since(&rec.id, 0);
+    let ran = events.map_err(|e| e.to_string())?.into_iter().rev();
+    let Some(ran) = ran
+        .filter_map(|e| match e.event {
+            TaskEvent::Check { result, .. } => Some(result),
+            _ => None,
+        })
+        .next()
+        .filter(|r| r.state != CheckState::Passed)
+    else {
+        return Err(NO_RESULT.into());
+    };
+    let (cfg, repo, id) = (sh.cfg.clone(), rec.repo.clone(), rec.id.clone());
+    blocking(move || {
+        let name = ran.log_path.file_name().unwrap_or_default();
+        let on = Path::new(name).file_stem().unwrap_or_default();
+        let on = on.to_string_lossy();
+        // An earlier commit's check says nothing about this one.
+        if !igris_workspace::is_ancestor(&repo, &last, &on).map_err(|e| e.to_string())? {
+            return Err(NO_RESULT.into());
+        }
+        let end = Root::open(&cfg.paths.data).and_then(|d| end_of(d.read(&logs(&id).join(name))?));
+        let (end, note) = match end {
+            Ok(end) => (end, " and the end of its output.".to_owned()),
+            Err(e) => (
+                "(IGris can't read it)".into(),
+                format!(", but not its output: the log can't be read: {e}."),
+            ),
+        };
+        let merged = if on == last {
+            ""
+        } else {
+            ", merged into their branch"
+        };
+        let went = match ran.exit_code {
+            Some(code) => format!("It failed with exit code {code}."),
+            None => "It didn't finish.".into(),
+        };
+        let told = format!(
+            "IGris ran the user's check on your last commit{merged}: {}\n{went} The end of its \
+             output:\n\n{}",
+            ran.check.command,
+            if end.is_empty() { "(none)" } else { &end }
+        );
+        let note = format!("The agent also gets the result of your check{note}");
+        Ok::<_, String>(Some((told, note)))
+    })
+    .await
+}
+
+/// The last [`SENT`] bytes of a log, in whole lines unless one line is longer than that.
+fn end_of(mut log: File) -> io::Result<String> {
+    // One more byte says whether the first line is whole.
+    let from = log.metadata()?.len().saturating_sub(SENT + 1);
+    log.seek(SeekFrom::Start(from))?;
+    let mut end = Vec::new();
+    log.take(SENT + 1).read_to_end(&mut end)?;
+    let end = String::from_utf8_lossy(&end);
+    let whole = match end.split_once('\n') {
+        Some((_, rest)) if from > 0 && !rest.trim().is_empty() => rest,
+        _ => &end,
+    };
+    Ok(whole.trim_end().to_owned())
 }
 
 /// Where a check runs, beneath the data folder: its checkout, home and sandbox settings.
@@ -349,6 +429,8 @@ async fn run(
 struct Log {
     file: File,
     left: usize,
+    /// How much of the output the file doesn't have.
+    cut: usize,
     last: String,
     lost: Option<io::Error>,
 }
@@ -358,6 +440,7 @@ impl Log {
         Log {
             file,
             left: LOG_MAX - CUT.len(),
+            cut: 0,
             last: String::new(),
             lost: None,
         }
@@ -377,6 +460,7 @@ impl Log {
             self.last.drain(..from);
         }
         if self.left == 0 {
+            self.cut += safe.len();
             return;
         }
         let written = if safe.len() <= self.left {
@@ -384,11 +468,21 @@ impl Log {
             self.file.write_all(safe.as_bytes())
         } else {
             self.left = 0;
+            self.cut = safe.len();
             self.file.write_all(CUT.as_bytes())
         };
         if let Err(e) = written {
             self.left = 0;
             self.lost = Some(e);
+        }
+    }
+
+    /// Ends a file that was cut with the end of the output.
+    fn finish(&mut self) {
+        let end = self.last.len().saturating_sub(self.cut.min(LAST));
+        let end = &self.last[self.last.ceil_char_boundary(end)..];
+        if self.lost.is_none() {
+            self.lost = self.file.write_all(end.as_bytes()).err();
         }
     }
 
@@ -470,5 +564,24 @@ mod tests {
             "{last}"
         );
         assert_eq!(last.chars().count(), LINE);
+        log.finish();
+        let sent = end_of(File::open(&path).unwrap()).unwrap();
+        assert!(sent.ends_with("x the end"), "{sent}");
+        assert!(fs::metadata(&path).unwrap().len() <= (LOG_MAX + LAST) as u64);
+    }
+
+    #[test]
+    fn the_agent_gets_the_last_whole_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let sent = |text: &str| {
+            fs::write(&path, text).unwrap();
+            end_of(File::open(&path).unwrap()).unwrap()
+        };
+        assert_eq!(sent("short\n"), "short");
+        let full = "x".repeat(SENT as usize - 4) + "\nend";
+        assert_eq!(sent(&format!("before\n{full}")), full);
+        assert_eq!(sent(&format!("before\nx{full}")), "end");
+        assert!(sent(&"y".repeat(SENT as usize * 2)).len() >= SENT as usize);
     }
 }
