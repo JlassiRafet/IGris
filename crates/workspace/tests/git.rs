@@ -517,7 +517,8 @@ fn a_merge_into_the_worktree_is_committed_once_its_conflicts_are_resolved() {
     let why = commit(&wt.path, "too early").unwrap_err().to_string();
     assert!(why.contains("a.txt") && !why.contains("gone.txt"), "{why}");
     // Taken up again after a run that didn't finish it.
-    assert_eq!(merge_into(&wt, &theirs).unwrap().files.len(), 2);
+    let again = merge_into(&wt, "HEAD").unwrap();
+    assert_eq!((again.files.len(), &again.theirs), (2, &theirs));
     fs::write(wt.path.join("a.txt"), "task and main\n").unwrap();
     let done = commit(&wt.path, "resolved").unwrap().unwrap();
     assert_eq!(
@@ -547,6 +548,11 @@ fn only_this_merges_own_markers_stop_the_commit() {
     merge_into(&wt, &sh_git(&r, &["rev-parse", "HEAD"])).unwrap();
     let why = commit(&wt.path, "too early").unwrap_err().to_string();
     assert!(why.contains("a.txt"), "{why}");
+    // Moving the file resolves nothing.
+    fs::rename(wt.path.join("a.txt"), wt.path.join("moved.txt")).unwrap();
+    let why = commit(&wt.path, "moved").unwrap_err().to_string();
+    assert!(why.contains("moved.txt"), "{why}");
+    fs::remove_file(wt.path.join("moved.txt")).unwrap();
     let example = "an example:\n<<<<<<< ours\n=======\n>>>>>>> theirs\n";
     fs::write(wt.path.join("a.txt"), example).unwrap();
     commit(&wt.path, "resolved").unwrap().expect("a merge");

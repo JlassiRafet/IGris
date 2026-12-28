@@ -323,6 +323,8 @@ pub struct Merging {
     /// A commit of the worktree as git left it, conflict markers included, which no branch
     /// points to: what the agent starts from.
     pub start: String,
+    /// The commit that is being merged into the task's.
+    pub theirs: String,
     /// The files in conflict, each with how.
     pub files: Vec<String>,
 }
@@ -363,7 +365,12 @@ pub fn merge_into(wt: &Worktree, commit: &str) -> Result<Merging> {
             _ => format!("{file} (both changed it)"),
         })
         .collect();
-    Ok(Merging { start, files })
+    let theirs = wt_git_ok(&wt.path, &["rev-parse", "MERGE_HEAD"])?;
+    Ok(Merging {
+        start,
+        theirs,
+        files,
+    })
 }
 
 /// The files a merge under way left in conflict, with git's two letters for how.
@@ -384,7 +391,7 @@ fn unmerged(wt: &Path) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-/// The files in conflict that still hold this merge's markers. They are told by the names git
+/// The files that still hold this merge's markers, wherever they are now. They are told by the names git
 /// puts after them, since a repo can choose their length.
 fn unresolved(wt: &Path) -> Result<Vec<String>> {
     let root = Root::open(wt)?;
@@ -406,7 +413,20 @@ fn unresolved(wt: &Path) -> Result<Vec<String>> {
             && text.split(|b| *b == b'\n').any(is_marker)
     };
     let files = unmerged(wt)?.into_iter().map(|(_, file)| file);
-    Ok(files.filter(marked).collect())
+    let mut left: Vec<String> = files.filter(marked).collect();
+    // A file in conflict may have been moved; no other text has a line with this commit's id.
+    let line = format!("^>+ {theirs}");
+    let args = ["grep", "-lzIE", "--untracked", "-e", &line];
+    let (_, moved) = wt_git(wt, &args)?;
+    left.extend(
+        moved
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned),
+    );
+    left.sort();
+    left.dedup();
+    Ok(left)
 }
 
 /// Commits everything in the worktree with hooks off. Returns the new commit, or `None` when

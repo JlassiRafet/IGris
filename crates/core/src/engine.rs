@@ -349,6 +349,8 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
                 merge = m;
                 merge.as_ref().map(|m| m.note.clone())
             }
+            // What an earlier reply left unfinished can be in the way: this one finishes that, and
+            // the conflict's card is there again after it.
             Err(why) => Some(format!(
                 "The task conflicts with the branch it lands on, which couldn't be merged into \
                  its worktree for this reply: {why}"
@@ -560,7 +562,7 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
     let (mut path, repo) = (wt.clone(), rec.repo.clone());
     let removed = blocking(move || {
         path.base = match merge {
-            Some(m) => m.target,
+            Some(m) => m.theirs,
             None => crate::land::links_from(&path, &repo)?,
         };
         igris_workspace::clean_after_run(&path)

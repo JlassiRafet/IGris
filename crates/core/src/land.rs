@@ -125,7 +125,8 @@ pub(crate) fn links_from(wt: &Worktree, repo: &Path) -> ws::Result<String> {
 
 /// The target branch, merged into a task's worktree for the agent to resolve.
 pub(crate) struct Merge {
-    pub(crate) target: String,
+    /// The target's commit that is merged in.
+    pub(crate) theirs: String,
     /// What the agent's own git starts from.
     pub(crate) start: String,
     /// For the task's log.
@@ -158,7 +159,7 @@ pub(crate) fn merge_target(repo: &Path, wt: &Worktree) -> ws::Result<Option<Merg
              that both changes keep working, and leave no conflict markers. The other changes \
              of the merge are already in place. Edit the files only: IGris commits the merge."
         ),
-        target,
+        theirs: merge.theirs,
         start: merge.start,
     }))
 }
