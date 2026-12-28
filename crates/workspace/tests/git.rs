@@ -530,6 +530,28 @@ fn a_merge_into_the_worktree_is_committed_once_its_conflicts_are_resolved() {
     assert!(!is_merging(&wt.path).unwrap() && !marker.exists());
 }
 
+/// A repo can choose the length of its conflict markers, and a file can hold the usual ones for
+/// a reason of its own.
+#[test]
+fn only_this_merges_own_markers_stop_the_commit() {
+    let (_t, r, _) = repo();
+    let quiet = ["-c", "core.hooksPath=/dev/null", "commit", "-qam"];
+    fs::write(r.join(".gitattributes"), "a.txt conflict-marker-size=5\n").unwrap();
+    sh_git(&r, &["add", "-A"]);
+    sh_git(&r, &[&quiet[..], &["short markers"]].concat());
+    let wt = create(&r, "size-1a2b", BaseChoice::LastCommit).unwrap();
+    fs::write(wt.path.join("a.txt"), "task\n").unwrap();
+    commit(&wt.path, "task").unwrap().unwrap();
+    fs::write(r.join("a.txt"), "main\n").unwrap();
+    sh_git(&r, &[&quiet[..], &["main"]].concat());
+    merge_into(&wt, &sh_git(&r, &["rev-parse", "HEAD"])).unwrap();
+    let why = commit(&wt.path, "too early").unwrap_err().to_string();
+    assert!(why.contains("a.txt"), "{why}");
+    let example = "an example:\n<<<<<<< ours\n=======\n>>>>>>> theirs\n";
+    fs::write(wt.path.join("a.txt"), example).unwrap();
+    commit(&wt.path, "resolved").unwrap().expect("a merge");
+}
+
 /// Keeping the task's side of everything is a resolution too, though no file changes.
 #[test]
 fn a_merge_that_keeps_the_tasks_side_is_still_committed() {

@@ -384,18 +384,26 @@ fn unmerged(wt: &Path) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-/// The files in conflict that still hold git's conflict markers.
+/// The files in conflict that still hold this merge's markers. They are told by the names git
+/// puts after them, since a repo can choose their length.
 fn unresolved(wt: &Path) -> Result<Vec<String>> {
     let root = Root::open(wt)?;
+    let theirs = wt_git_ok(wt, &["rev-parse", "MERGE_HEAD"])?;
+    let is_marker = |line: &[u8]| {
+        let named = |sign: char, name: &str| {
+            let rest = String::from_utf8_lossy(line);
+            let label = rest.trim_start_matches(sign);
+            label.len() < rest.len() && label.starts_with(&format!(" {name}"))
+        };
+        named('<', "HEAD") || named('>', &theirs)
+    };
     let marked = |file: &String| -> bool {
         let mut text = Vec::new();
         // Gone, or a link now: the agent's answer to the conflict, and no text to look at.
         root.read(Path::new(file))
             .and_then(|mut f| io::Read::read_to_end(&mut f, &mut text))
             .is_ok()
-            && text
-                .split(|b| *b == b'\n')
-                .any(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> "))
+            && text.split(|b| *b == b'\n').any(is_marker)
     };
     let files = unmerged(wt)?.into_iter().map(|(_, file)| file);
     Ok(files.filter(marked).collect())
