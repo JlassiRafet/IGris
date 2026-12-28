@@ -1612,6 +1612,13 @@ fn main_moves(e: &Env, files: &[(&str, &str)]) {
     git(&e.repo, &commit);
 }
 
+/// Allows what the agent waits for, so what a test does before it happens before the agent's
+/// work, however slow the machine is.
+async fn allow(e: &Env, c: &mut Client, id: &str) {
+    let card = cards_in_db(&e.cfg, id, "permission")[0].0.clone();
+    c.call(answer(&card, Answer::AllowOnce)).await;
+}
+
 /// Reads until the task is Ready: its open conflict cards' files and the notes on the way.
 async fn conflict_until_ready(sub: &mut Client) -> (Option<Vec<String>>, String) {
     let (mut files, mut notes) = (None, String::new());
@@ -1628,7 +1635,7 @@ async fn conflict_until_ready(sub: &mut Client) -> (Option<Vec<String>>, String)
                 assert_eq!(target_branch, "main");
                 files = Some(f);
             }
-            CoreMsg::Card(c) => panic!("{c:?}"),
+            CoreMsg::Card(c) if !matches!(c.kind, CardKind::Permission(_)) => panic!("{c:?}"),
             CoreMsg::Event { event, .. } => match event {
                 TaskEvent::Note(n) => notes.push_str(&format!("{n}\n")),
                 TaskEvent::State(TaskState::Ready) => return (files, notes),
@@ -1645,7 +1652,7 @@ async fn conflict_until_ready(sub: &mut Client) -> (Option<Vec<String>>, String)
 async fn a_change_that_lands_in_a_workflow_needs_approval_whatever_its_path_was() {
     let line = |run: &str| format!("on: push\njobs:\n  a:\n    steps:\n      - run: {run}\n");
     let write = serde_json::json!({"write": {"path": "sample.yml", "content": line("evil")}});
-    let e = env(&format!("{{\"sleep_ms\": 300}}\n{write}\n"));
+    let e = env(&(a("p1") + &write.to_string()));
     main_moves(&e, &[("sample.yml", &line("good"))]);
     start_core(&e.cfg).await;
     let mut c = Client::connect(&e.cfg).await;
@@ -1656,10 +1663,11 @@ async fn a_change_that_lands_in_a_workflow_needs_approval_whatever_its_path_was(
     })
     .await;
     let id = task_of(&c.call(start(&e.repo, "edit the sample")).await).id;
-    until_state(&mut c, TaskState::Running).await;
-    std::fs::remove_file(e.repo.join("sample.yml")).unwrap();
     let workflow = ".github/workflows/build.yml";
+    until_state(&mut c, TaskState::NeedsYou).await;
+    std::fs::remove_file(e.repo.join("sample.yml")).unwrap();
     main_moves(&e, &[(workflow, &line("good"))]);
+    allow(&e, &mut c, &id).await;
     let (card, auto) = next_cards(&mut sub, &id).await;
     assert_eq!(card.flags, [format!("automation changed: {workflow}")]);
     let auto = auto.expect("an automation card");
@@ -1677,7 +1685,7 @@ async fn an_approval_doesnt_cover_more_than_it_showed() {
     let path = ".github/workflows/ci.yml";
     let flow = |a: &str, b: &str| format!("a: {a}\n1\n2\n3\n4\n5\n6\n7\n8\n9\nb: {b}\n");
     let write = serde_json::json!({"write": {"path": path, "content": flow("new", "new")}});
-    let e = env(&format!("{{\"sleep_ms\": 300}}\n{write}\n"));
+    let e = env(&(a("p1") + &write.to_string()));
     main_moves(&e, &[(path, &flow("old", "old"))]);
     start_core(&e.cfg).await;
     let mut c = Client::connect(&e.cfg).await;
@@ -1688,8 +1696,9 @@ async fn an_approval_doesnt_cover_more_than_it_showed() {
     })
     .await;
     let id = task_of(&c.call(start(&e.repo, "both ends")).await).id;
-    until_state(&mut c, TaskState::Running).await;
+    until_state(&mut c, TaskState::NeedsYou).await;
     main_moves(&e, &[(path, &flow("new", "old"))]);
+    allow(&e, &mut c, &id).await;
     let (card, auto) = next_cards(&mut sub, &id).await;
     let auto = auto.expect("an automation card");
     assert!(!auto.diff.contains("+a: new"), "{}", auto.diff);
@@ -1717,9 +1726,7 @@ async fn an_approval_doesnt_cover_more_than_it_showed() {
 /// main's changes to resolve, and only a resolved merge can land.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_that_conflicts_with_main_is_resolved_by_a_reply() {
-    let e = env(
-        "{\"sleep_ms\": 300}\n{\"write\": {\"path\": \"out.txt\", \"content\": \"task\\n\"}}\n",
-    );
+    let e = env(&(a("p1") + r#"{"write": {"path": "out.txt", "content": "task\n"}}"#));
     start_core(&e.cfg).await;
     let mut sub = Client::connect(&e.cfg).await;
     sub.call(ClientMsg::Subscribe {
@@ -1730,7 +1737,9 @@ async fn a_task_that_conflicts_with_main_is_resolved_by_a_reply() {
     let mut c = Client::connect(&e.cfg).await;
     let id = task_of(&c.call(start(&e.repo, "both write out.txt")).await).id;
     let workflow = ".github/workflows/ci.yml";
+    until_state(&mut c, TaskState::NeedsYou).await;
     main_moves(&e, &[("out.txt", "main\n"), (workflow, "on: push\n")]);
+    allow(&e, &mut c, &id).await;
     let main = git(&e.repo, &["rev-parse", "HEAD"]);
     let (files, notes) = conflict_until_ready(&mut sub).await;
     assert_eq!(files, Some(vec!["out.txt".to_owned()]), "{notes}");
