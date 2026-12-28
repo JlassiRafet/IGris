@@ -189,6 +189,8 @@ mod launch {
             r#"--settings {"disableAllHooks":true}"#,
             r#"--strict-mcp-config --mcp-config {"mcpServers":{}}"#,
             "--permission-prompt-tool mcp__igris__approve",
+            // Edits in the worktree need no card: they are the diff the user reviews.
+            "--permission-mode acceptEdits",
             "--model haiku",
             "--max-turns 7",
         ] {

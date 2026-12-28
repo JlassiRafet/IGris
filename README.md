@@ -8,7 +8,7 @@ IGris is a local-first command center for coding agents, written in Rust. It run
 
 ## What it aims to do
 - **Run each task in its own boundary.** Every agent gets its own git worktree and a per-task sandbox: a private home and temp directories, its task workspace and the system resources it is allowed, and network only to the hosts it needs. Unrelated files, credentials and processes on your machine, and other tasks, are restricted.
-- **Keep you in charge.** An agent asks before it acts outside its sandbox, and IGris shows you the exact action. Nothing is approved by default, and an agent never lands its own work.
+- **Keep you in charge.** An agent edits and manages files in its own copy of your repo, and asks before it runs any other command that does more than read; IGris shows you the exact action. An agent never lands its own work: you review the whole change first.
 - **Check claims against facts.** IGris runs the check you name on each task's commit and reports what it verified itself, separately from what the agent says.
 - **Stay on your machine.** IGris runs locally and collects no telemetry; it sends nothing off the machine unless you turn it on. Agents talk to the providers you configure, limited by the task's network policy.
 
@@ -136,7 +136,7 @@ Anywhere else, `/model` says why Claude Code isn't offered, and new tasks run th
 2. **Run `igris doctor` in a terminal.** It checks bubblewrap, socat, ripgrep, Node.js, git, user namespaces, the runtime folder, Claude Code and its version, and the sign-in. It offers to install srt 0.0.83 into IGris's data folder with `npm ci` from the lockfile built into `igris`; answer y.
 3. **Open `igris` in your repo.** Claude Code is the agent for new tasks when it is offered. Type `/model` and press Enter to see the agents and pick one.
 
-Inside the sandbox Claude Code can write only to its task's worktree and its own private home, and reach only api.anthropic.com, claude.ai and platform.claude.com. Commands Claude Code itself recognizes as only reading the task's files, such as `ls` or `git status`, run without asking. When it asks for permission, for example to change a file or run another command, the request comes to you as a card. Before each launch IGris checks the task's sandbox with its own probe: if the sandbox can't be set up or the check fails, Claude Code doesn't start and the task says why. A Claude Code task uses your own Claude plan or account.
+Inside the sandbox Claude Code can write only to its task's worktree and its own private home, and reach only api.anthropic.com, claude.ai and platform.claude.com. Within its worktree it works without asking: it edits files, runs commands Claude Code itself recognizes as only reading, such as `ls` or `git status`, and manages files with commands such as `mkdir`, `rm`, `mv`, `cp` and `sed`. All of that is in the diff you review before anything lands. Anything else comes to you as a card: other commands, paths outside the worktree, and files Claude Code protects, such as `.git` and `.claude`. Before each launch IGris checks the task's sandbox with its own probe: if the sandbox can't be set up or the check fails, Claude Code doesn't start and the task says why. A Claude Code task uses your own Claude plan or account.
 
 Claude Code currently runs in Build mode. The fake agent also offers Plan, Ask, and Review for read-only demos.
 
