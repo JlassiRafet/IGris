@@ -1363,6 +1363,10 @@ echo done"#;
             &s.root.join("repo"),
             &["config", "--add", "igris.read", odd],
         );
+        // The user's home may be a link (`/home` to `/var/home`): the folders are still in it.
+        let linked = s.root.join("linked-home");
+        std::os::unix::fs::symlink(&s.host.home, &linked).unwrap();
+        s.host.home = linked;
 
         let (program, lead) = probe();
         let l = launch_for_check(&mut s, "t16-claude");

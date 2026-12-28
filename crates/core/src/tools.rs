@@ -34,6 +34,7 @@ pub(crate) fn tools(
         own.push(dir.canonicalize().map_err(|e| e.to_string())?);
     }
     let top = repo.canonicalize().map_err(|e| e.to_string())?;
+    let user_home = host.home.canonicalize().unwrap_or_default();
     let mut read = Vec::new();
     for (i, folder) in named.iter().enumerate() {
         let at = |e: io::Error| format!("igris.read names {}: {e}", folder.display());
@@ -73,9 +74,16 @@ pub(crate) fn tools(
         if named[..i].contains(folder) || named.iter().any(covered) {
             continue;
         }
-        if let Ok(rel) = folder.strip_prefix(&host.home)
-            && !host.home.as_os_str().is_empty()
-        {
+        // However the home and the folder are spelled: a home can be behind a link.
+        let rel = [
+            (folder, &host.home),
+            (folder, &user_home),
+            (&real, &user_home),
+        ]
+        .into_iter()
+        .filter(|(_, home)| !home.as_os_str().is_empty())
+        .find_map(|(folder, home)| folder.strip_prefix(home).ok());
+        if let Some(rel) = rel {
             if let Some(parent) = rel.parent() {
                 home.create_private_dir_all(parent).map_err(at)?;
             }
