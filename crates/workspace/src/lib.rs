@@ -918,11 +918,7 @@ pub fn user_check(repo: &Path) -> Result<Option<UserCheck>> {
 /// read, their agent and their check. From the user's git config as [`user_check`] is.
 pub fn tool_folders(repo: &Path) -> Result<Vec<PathBuf>> {
     let folders = setting(repo, "igris.read", &["--type=path", "--get-all"])?;
-    Ok(folders
-        .into_iter()
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .collect())
+    Ok(folders.into_iter().map(PathBuf::from).collect())
 }
 
 /// The values of `key` as the user wrote them, to the last space.

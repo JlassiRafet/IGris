@@ -1405,6 +1405,14 @@ echo done"#;
         fs::write(&file, "x").unwrap();
         let why = refused(&file);
         assert!(why.contains("isn't a folder"), "{why}");
+        // A link in the repo is the repo's: a task that lands could lead it anywhere.
+        let private = s.root.join("private");
+        fs::create_dir(&private).unwrap();
+        std::os::unix::fs::symlink(&private, repo.join("link")).unwrap();
+        let why = refused(&repo.join("link"));
+        assert!(why.contains("a link in the repo"), "{why}");
+        let why = refused(Path::new(""));
+        assert!(why.contains("isn't a full path"), "{why}");
     }
 
     #[test]

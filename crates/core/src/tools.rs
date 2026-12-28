@@ -33,16 +33,27 @@ pub(crate) fn tools(
     for dir in [&cfg.paths.data, &cfg.paths.runtime, &repo.join(".igris")] {
         own.push(dir.canonicalize().map_err(|e| e.to_string())?);
     }
+    let top = repo.canonicalize().map_err(|e| e.to_string())?;
     let mut read = Vec::new();
     for (i, folder) in named.iter().enumerate() {
         let at = |e: io::Error| format!("igris.read names {}: {e}", folder.display());
         if !folder.is_absolute() {
             return Err(format!(
-                "igris.read names {}, which isn't a full path",
-                folder.display()
+                "igris.read names {folder:?}, which isn't a full path"
             ));
         }
         let real = folder.canonicalize().map_err(at)?;
+        // The repo's files change with every task that lands, so none of its links names a folder.
+        let inside = [repo, &top]
+            .iter()
+            .find_map(|r| folder.strip_prefix(r).ok());
+        if inside.is_some_and(|rel| real != top.join(rel)) {
+            return Err(format!(
+                "igris.read names {}, which goes through a link in the repo; name the folder \
+                 it leads to",
+                folder.display()
+            ));
+        }
         if !real.is_dir() {
             return Err(format!(
                 "igris.read names {}, which isn't a folder",
