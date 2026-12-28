@@ -13,6 +13,8 @@ use crate::claude::Host;
 /// What a task's sandbox gets for its tools.
 #[derive(Clone, Default)]
 pub(crate) struct Tools {
+    /// Read-only: to be denied writes too, since srt opens some folders in a home for writing
+    /// when they can be read.
     pub(crate) read: Vec<PathBuf>,
     /// The user's own `PATH` entries inside a folder they named, in order.
     pub(crate) path: Vec<PathBuf>,
@@ -22,12 +24,13 @@ pub(crate) struct Tools {
 /// tools look for `~/.cargo/registry` or `~/.rustup`, whichever home that is.
 pub(crate) fn tools(
     named: &[PathBuf],
+    repo: &Path,
     cfg: &Config,
     host: &Host,
     home: &Root,
 ) -> Result<Tools, String> {
     let mut own = Vec::new();
-    for dir in [&cfg.paths.data, &cfg.paths.runtime] {
+    for dir in [&cfg.paths.data, &cfg.paths.runtime, &repo.join(".igris")] {
         own.push(dir.canonicalize().map_err(|e| e.to_string())?);
     }
     let mut read = Vec::new();
@@ -40,6 +43,12 @@ pub(crate) fn tools(
             ));
         }
         let real = folder.canonicalize().map_err(at)?;
+        if !real.is_dir() {
+            return Err(format!(
+                "igris.read names {}, which isn't a folder",
+                folder.display()
+            ));
+        }
         if let Some(own) = own
             .iter()
             .find(|o| o.starts_with(&real) || real.starts_with(o))

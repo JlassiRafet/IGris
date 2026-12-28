@@ -217,8 +217,10 @@ pub(crate) fn prepare(
     // From the user's repo, never through the worktree, which is the agent's.
     let repo = wt.path.ancestors().nth(3).ok_or("the task has no repo")?;
     let named = igris_workspace::tool_folders(repo).map_err(|e| e.to_string())?;
-    let tools = tools(&named, cfg, host, &home_root)?;
+    let tools = tools(&named, repo, cfg, host, &home_root)?;
     read.extend(tools.read.clone());
+    let mut deny_write: Vec<_> = claude::PROTECTED.iter().map(|n| config.join(n)).collect();
+    deny_write.extend(tools.read.clone());
     let policy = Policy {
         os: Os::current(),
         worktree: wt.path.clone(),
@@ -227,7 +229,7 @@ pub(crate) fn prepare(
         srt_vendor: srt.vendor(),
         read,
         path: tools.path.clone(),
-        deny_write: claude::PROTECTED.iter().map(|n| config.join(n)).collect(),
+        deny_write,
         hosts: claude::HOSTS.iter().map(|h| (*h).to_owned()).collect(),
         masked: Vec::new(),
     };
@@ -439,7 +441,8 @@ fn policy_is_the_tasks(l: &Launch, cfg: &Config, task: &str) -> Result<(), Strin
     let mut read = vec![l.program.clone(), l.igris.clone(), l.link_marker.clone()];
     read.extend(l.login_file.clone());
     read.extend(l.tools.read.clone());
-    let deny: Vec<PathBuf> = claude::PROTECTED.iter().map(|n| config.join(n)).collect();
+    let mut deny: Vec<PathBuf> = claude::PROTECTED.iter().map(|n| config.join(n)).collect();
+    deny.extend(l.tools.read.clone());
     let hosts: Vec<String> = claude::HOSTS.iter().map(|h| (*h).to_owned()).collect();
     let wrong = [
         ("system", p.os != Os::current()),
@@ -449,7 +452,7 @@ fn policy_is_the_tasks(l: &Launch, cfg: &Config, task: &str) -> Result<(), Strin
         ("srt", p.srt_vendor != l.srt.vendor()),
         ("read", p.read != read),
         ("PATH", p.path != l.tools.path),
-        ("protected config", p.deny_write != deny),
+        ("read-only files", p.deny_write != deny),
         ("network", p.hosts != hosts),
         ("secrets", !p.masked.is_empty()),
     ];
@@ -1380,20 +1383,28 @@ echo done"#;
         assert_eq!(fs::read_to_string(tools.join("data")).unwrap(), "shared");
     }
 
-    /// Naming a folder never shows a task IGris's own: its database, other tasks' homes and
-    /// mailboxes.
+    /// Naming a folder never shows a task IGris's own: its database, other tasks' homes,
+    /// mailboxes and worktrees. And only a folder can be named.
     #[test]
     fn a_named_folder_that_shows_igriss_own_refuses_the_launch() {
         let Some(s) = setup("t17-claude") else { return };
         let (data, run) = (&s.cfg.paths.data, &s.cfg.paths.runtime);
-        for named in [data, &data.join("srt"), run, &s.root] {
+        let repo = s.root.join("repo");
+        let refused = |named: &Path| {
             let named = named.to_str().unwrap();
-            git(&s.root.join("repo"), &["config", "igris.read", named]);
-            let why = prepare(&s.cfg, &s.host, "t17-claude", &s.wt, None, None)
+            git(&repo, &["config", "igris.read", named]);
+            prepare(&s.cfg, &s.host, "t17-claude", &s.wt, None, None)
                 .err()
-                .expect(named);
-            assert!(why.contains("IGris's own"), "{named}: {why}");
+                .expect(named)
+        };
+        for named in [data, &data.join("srt"), run, &s.root, &repo, &s.wt.path] {
+            let why = refused(named);
+            assert!(why.contains("IGris's own"), "{named:?}: {why}");
         }
+        let file = repo.join("file");
+        fs::write(&file, "x").unwrap();
+        let why = refused(&file);
+        assert!(why.contains("isn't a folder"), "{why}");
     }
 
     #[test]

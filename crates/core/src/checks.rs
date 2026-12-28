@@ -198,8 +198,9 @@ async fn run(
             ));
         }
         srt::prepare_home(&home).map_err(text)?;
-        let mut tools = tools(&user.read, &cfg2, &host, &home)?;
-        tools.read.push(host.igris.clone());
+        let tools = tools(&user.read, &repo, &cfg2, &host, &home)?;
+        let mut read = tools.read.clone();
+        read.push(host.igris.clone());
         // The agent has exited, and with it the use of its mailbox.
         let mailbox = Mailbox::create(&cfg2.paths.runtime, &id).map_err(text)?;
         let policy = Policy {
@@ -208,9 +209,9 @@ async fn run(
             home: home.path().to_owned(),
             mailbox: mailbox.dir().to_owned(),
             srt_vendor: srt.vendor(),
-            read: tools.read,
+            read,
             path: tools.path,
-            deny_write: Vec::new(),
+            deny_write: tools.read,
             hosts: Vec::new(),
             masked: Vec::new(),
         };
