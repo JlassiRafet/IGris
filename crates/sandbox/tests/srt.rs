@@ -849,7 +849,8 @@ async fn a_folder_named_like_a_pattern_opens_only_itself() {
     let out = run(&s, &t, script, &Secrets::default()).await;
     assert!(out.starts_with("tool[1]**\n"), "{out}");
     assert!(!out.contains(CANARY) && !out.contains("tool1\n"), "{out}");
-    assert_eq!(out.matches("No such file").count(), 2, "{out}");
+    // Linux says "No such file", macOS "Operation not permitted".
+    assert_eq!(out.matches("\ncat: ").count(), 2, "{out}");
 }
 
 #[tokio::test]
