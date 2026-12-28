@@ -130,8 +130,12 @@ pub(crate) async fn verify(
 }
 
 /// What a reply's agent is told of the check that hasn't passed on the task's last commit:
-/// IGris runs it outside the agent's sandbox. `None` when there is nothing to tell.
-pub(crate) async fn unpassed(sh: &Shared, rec: &TaskRecord) -> Result<Option<String>, String> {
+/// IGris runs it outside the agent's sandbox. And what the task's log says of that. `None` when
+/// there is nothing to tell.
+pub(crate) async fn unpassed(
+    sh: &Shared,
+    rec: &TaskRecord,
+) -> Result<Option<(String, String)>, String> {
     let (Some(Overall::Failed), Some(last)) = (rec.overall, rec.final_commit.clone()) else {
         return Ok(None);
     };
@@ -156,9 +160,14 @@ pub(crate) async fn unpassed(sh: &Shared, rec: &TaskRecord) -> Result<Option<Str
         if !igris_workspace::is_ancestor(&repo, &last, &on).map_err(|e| e.to_string())? {
             return Err(NO_RESULT.into());
         }
-        let end = Root::open(&cfg.paths.data)
-            .and_then(|d| end_of(d.read(&logs(&id).join(name))?))
-            .unwrap_or_else(|e| format!("(its log can't be read: {e})"));
+        let end = Root::open(&cfg.paths.data).and_then(|d| end_of(d.read(&logs(&id).join(name))?));
+        let (end, note) = match end {
+            Ok(end) => (end, " and the end of its output.".to_owned()),
+            Err(e) => (
+                "(IGris can't read it)".into(),
+                format!(", but not its output: the log can't be read: {e}."),
+            ),
+        };
         let merged = if on == last {
             ""
         } else {
@@ -168,12 +177,14 @@ pub(crate) async fn unpassed(sh: &Shared, rec: &TaskRecord) -> Result<Option<Str
             Some(code) => format!("It failed with exit code {code}."),
             None => "It didn't finish.".into(),
         };
-        Ok::<_, String>(Some(format!(
+        let told = format!(
             "IGris ran the user's check on your last commit{merged}: {}\n{went} The end of its \
              output:\n\n{}",
             ran.check.command,
             if end.is_empty() { "(none)" } else { &end }
-        )))
+        );
+        let note = format!("The agent also gets the result of your check{note}");
+        Ok::<_, String>(Some((told, note)))
     })
     .await
 }
