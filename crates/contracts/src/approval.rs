@@ -58,10 +58,12 @@ pub enum CardKind {
     /// it lands nothing; `Land` is still its own answer.
     Automation {
         task_commit: String,
+        /// The target's commit.
         base_commit: String,
         /// The flagged paths, in the land card's order.
         files: Vec<String>,
-        /// `git diff <base_commit> <task_commit> -- <files>`, cut to `DIFF_MAX` bytes.
+        /// What lands in them: `git diff <base_commit> <merge> -- <files>`, cut to `DIFF_MAX`
+        /// bytes.
         diff: String,
     },
     /// In place of a land card: the task and the branch it would land on changed the same

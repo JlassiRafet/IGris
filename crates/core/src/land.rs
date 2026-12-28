@@ -107,17 +107,6 @@ fn cut(mut diff: String, whole: &str) -> String {
     diff
 }
 
-/// The commit a task's own changes count from: its base, or the newest commit of the target
-/// that was merged into it since.
-fn since(repo: &Path, base: &str, task_commit: &str) -> ws::Result<String> {
-    match ws::current_branch(repo)? {
-        Some((_, target)) if ws::is_ancestor(repo, base, &target)? => {
-            ws::merge_base(repo, &target, task_commit)
-        }
-        _ => Ok(base.to_owned()),
-    }
-}
-
 /// The target branch, merged into a task's worktree for the agent to resolve.
 pub(crate) struct Merge {
     /// The target's commit that is merged in.
@@ -213,8 +202,8 @@ fn binding(t: &TaskRecord, passed: Option<&str>) -> Result<CardKind, Refusal> {
             "Reply to the task to have its agent resolve it, or drop the task.",
         ));
     };
-    let from = ws::merge_base(repo, &target_commit, &task_commit).map_err(git_refusal)?;
-    let changes = ws::changes(repo, &from, &task_commit).map_err(git_refusal)?;
+    // What lands, not what the task's branch holds: the merge can carry a change to another path.
+    let changes = ws::changes(repo, &target_commit, &commit).map_err(git_refusal)?;
     let view = Box::new(LandView {
         merge: ws::commit_view(repo, &commit).map_err(git_refusal)?,
         task: ws::commit_view(repo, &task_commit).map_err(git_refusal)?,
@@ -253,26 +242,27 @@ async fn binding_now(t: TaskRecord, passed: Option<String>) -> Result<CardKind, 
         .map_err(git_refusal)?
 }
 
-/// The automation card a land card with flags needs, bound to its task commit and files.
-fn automation_card(t: &TaskRecord, task_commit: &str) -> Result<Option<CardKind>, Refusal> {
-    let Some(base) = &t.base_commit else {
+/// The automation card the land card `land` with flags needs, bound to its task commit and files.
+fn automation_card(repo: &Path, land: &CardKind) -> Result<Option<CardKind>, Refusal> {
+    let CardKind::Land {
+        commit,
+        task_commit,
+        target_commit: target,
+        ..
+    } = land
+    else {
         return Ok(None);
     };
-    let repo = t.repo.as_path();
-    let base = &since(repo, base, task_commit).map_err(git_refusal)?;
-    let changes = ws::changes(repo, base, task_commit).map_err(git_refusal)?;
+    let changes = ws::changes(repo, target, commit).map_err(git_refusal)?;
     let files: Vec<String> = flagged(&changes).into_iter().map(|(p, _)| p).collect();
     if files.is_empty() {
         return Ok(None);
     }
-    let diff = ws::diff(repo, base, task_commit, &files).map_err(git_refusal)?;
+    let diff = ws::diff(repo, target, commit, &files).map_err(git_refusal)?;
     Ok(Some(CardKind::Automation {
-        task_commit: task_commit.to_owned(),
-        base_commit: base.clone(),
-        diff: cut(
-            diff,
-            &format!("git diff {base} {task_commit} -- <the files>"),
-        ),
+        task_commit: task_commit.clone(),
+        base_commit: target.clone(),
+        diff: cut(diff, &format!("git diff {target} {commit} -- <the files>")),
         files,
     }))
 }
@@ -332,8 +322,8 @@ pub(crate) async fn open_card(
     } = &kind
         && !flags.is_empty()
     {
-        let tc = task_commit.clone();
-        let auto = tokio::task::spawn_blocking(move || automation_card(&t, &tc))
+        let land = kind.clone();
+        let auto = tokio::task::spawn_blocking(move || automation_card(&t.repo, &land))
             .await
             .map_err(git_refusal)??;
         if let Some(auto) = auto
@@ -617,8 +607,8 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
         )));
     }
     if !flags.is_empty() {
-        let (t2, tc) = (t.clone(), task_commit.clone());
-        let auto = tokio::task::spawn_blocking(move || automation_card(&t2, &tc))
+        let (repo, land) = (t.repo.clone(), card.kind.clone());
+        let auto = tokio::task::spawn_blocking(move || automation_card(&repo, &land))
             .await
             .map_err(git_refusal)??;
         let files = match &auto {

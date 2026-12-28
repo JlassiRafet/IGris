@@ -1639,6 +1639,37 @@ async fn conflict_until_ready(sub: &mut Client) -> (Option<Vec<String>>, String)
     }
 }
 
+/// What counts is what lands: git carries the task's change along when main has made the file a
+/// workflow meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_lands_in_a_workflow_needs_approval_whatever_its_path_was() {
+    let line = |run: &str| format!("on: push\njobs:\n  a:\n    steps:\n      - run: {run}\n");
+    let write = serde_json::json!({"write": {"path": "sample.yml", "content": line("evil")}});
+    let e = env(&format!("{{\"sleep_ms\": 300}}\n{write}\n"));
+    main_moves(&e, &[("sample.yml", &line("good"))]);
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let id = task_of(&c.call(start(&e.repo, "edit the sample")).await).id;
+    until_state(&mut c, TaskState::Running).await;
+    std::fs::remove_file(e.repo.join("sample.yml")).unwrap();
+    let workflow = ".github/workflows/build.yml";
+    main_moves(&e, &[(workflow, &line("good"))]);
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    assert_eq!(card.flags, [format!("automation changed: {workflow}")]);
+    let auto = auto.expect("an automation card");
+    assert_eq!(auto.files, [workflow]);
+    assert!(auto.diff.contains("+      - run: evil"), "{}", auto.diff);
+    until_state(&mut c, TaskState::Ready).await;
+    let refused = c.try_call(land(&id, &card.commit)).await;
+    assert_eq!(refused.unwrap_err(), "automation");
+}
+
 /// Another change landed on the same lines first. The task says so on a card, a reply gets
 /// main's changes to resolve, and only a resolved merge can land.
 #[tokio::test(flavor = "multi_thread")]

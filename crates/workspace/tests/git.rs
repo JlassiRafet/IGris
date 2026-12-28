@@ -527,7 +527,6 @@ fn a_merge_into_the_worktree_is_committed_once_its_conflicts_are_resolved() {
     );
     assert_eq!(sh_git(&r, &["show", &format!("{done}:run.sh")]), "main");
     assert!(conflicts(&r, &theirs, &done).unwrap().is_empty());
-    assert_eq!(merge_base(&r, &theirs, &done).unwrap(), theirs);
     assert_eq!(last_merged(&r, &wt.base, &ours).unwrap(), wt.base);
     fs::write(wt.path.join("a.txt"), "and more\n").unwrap();
     let later = commit(&wt.path, "later").unwrap().unwrap();

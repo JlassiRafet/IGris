@@ -1085,11 +1085,6 @@ pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> Result<bool> {
     Ok(git_code(repo, &["merge-base", "--is-ancestor", a, b])?.0 == Some(0))
 }
 
-/// The last commit both `a` and `b` were built on.
-pub fn merge_base(repo: &Path, a: &str, b: &str) -> Result<String> {
-    git(repo, &["merge-base", a, b])
-}
-
 /// The user's commit last merged into a task's branch, whose tip is `tip`; `base` if none was.
 pub fn last_merged(repo: &Path, base: &str, tip: &str) -> Result<String> {
     let range = format!("{base}..{tip}");
