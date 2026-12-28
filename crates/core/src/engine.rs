@@ -416,9 +416,26 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
         l.agent = Some(agent.commands.clone());
         l.messages = Some(VecDeque::new());
     }
+    let mut sent = prompt.to_owned();
+    if reply.is_some() {
+        let note = match crate::checks::unpassed(sh, rec).await {
+            Ok(None) => None,
+            Ok(Some(told)) => {
+                sent.push_str(&format!("\n\n{told}"));
+                Some(
+                    "The agent also gets the result of your check and the end of its output."
+                        .into(),
+                )
+            }
+            Err(why) => Some(format!("The agent wasn't told how your check went: {why}")),
+        };
+        if let Some(note) = note {
+            sh.emit(id, TaskEvent::Note(note))?;
+        }
+    }
     agent
         .commands
-        .send(AgentCommand::Prompt(prompt.to_owned()))
+        .send(AgentCommand::Prompt(sent))
         .await
         .map_err(|e| e.to_string())?;
 

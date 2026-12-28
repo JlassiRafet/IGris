@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use igris_contracts::{Check, CheckResult, CheckState, Overall, Secrets, TaskEven
 use igris_sandbox::paths::Root;
 use igris_sandbox::probe::{self, Canaries};
 use igris_sandbox::srt::{self, Os, Policy};
+use igris_store::TaskRecord;
 use igris_workspace::UserCheck;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
@@ -32,6 +33,8 @@ const LOG_MAX: usize = 64 * 1024 * 1024;
 const LAST: usize = 64 * 1024;
 const SHOW: usize = 20;
 const LINE: usize = 400;
+/// How much of the end of a check's output the agent gets.
+const SENT: u64 = 16 * 1024;
 const CUT: &str = "\n[IGris keeps the first 64 MiB]\n";
 
 /// Runs `check` on `commit` and records how it went. The caller recorded the task as not
@@ -122,6 +125,69 @@ pub(crate) async fn verify(
         },
     )?;
     Ok(())
+}
+
+/// What a reply's agent is told of the check that hasn't passed on the task's last commit:
+/// IGris runs it outside the agent's sandbox. `None` when there is nothing to tell.
+pub(crate) async fn unpassed(sh: &Shared, rec: &TaskRecord) -> Result<Option<String>, String> {
+    let (Some(Overall::Failed), Some(last)) = (rec.overall, rec.final_commit.clone()) else {
+        return Ok(None);
+    };
+    let events = sh.store().events_since(&rec.id, 0);
+    let ran = events.map_err(|e| e.to_string())?.into_iter().rev();
+    let Some(ran) = ran
+        .filter_map(|e| match e.event {
+            TaskEvent::Check { result, .. } => Some(result),
+            _ => None,
+        })
+        .next()
+        .filter(|r| r.state != CheckState::Passed)
+    else {
+        return Ok(None);
+    };
+    let (cfg, repo, id) = (sh.cfg.clone(), rec.repo.clone(), rec.id.clone());
+    blocking(move || {
+        let name = ran.log_path.file_name().unwrap_or_default();
+        let on = Path::new(name).file_stem().unwrap_or_default();
+        let on = on.to_string_lossy();
+        // An earlier commit's check says nothing about this one.
+        if !igris_workspace::is_in(&repo, &last, &on).map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let end = Root::open(&cfg.paths.data)
+            .and_then(|d| end_of(d.read(&logs(&id).join(name))?))
+            .map_err(|e| format!("its log can't be read: {e}"))?;
+        let merged = if on == last {
+            ""
+        } else {
+            ", merged into their branch"
+        };
+        let went = match ran.exit_code {
+            Some(code) => format!("It failed with exit code {code}."),
+            None => "It didn't finish.".into(),
+        };
+        Ok::<_, String>(Some(format!(
+            "IGris ran the user's check on your last commit{merged}: {}\n{went} The end of its \
+             output:\n\n{}",
+            ran.check.command,
+            if end.is_empty() { "(none)" } else { &end }
+        )))
+    })
+    .await
+}
+
+/// The last [`SENT`] bytes of a log, in whole lines unless one line is longer than that.
+fn end_of(mut log: File) -> io::Result<String> {
+    let from = log.metadata()?.len().saturating_sub(SENT);
+    log.seek(SeekFrom::Start(from))?;
+    let mut end = Vec::new();
+    log.take(SENT).read_to_end(&mut end)?;
+    let end = String::from_utf8_lossy(&end);
+    let whole = match end.split_once('\n') {
+        Some((_, rest)) if from > 0 && !rest.is_empty() => rest,
+        _ => &end,
+    };
+    Ok(whole.trim_end().to_owned())
 }
 
 /// Where a check runs, beneath the data folder: its checkout, home and sandbox settings.
