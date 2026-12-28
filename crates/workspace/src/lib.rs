@@ -898,39 +898,39 @@ pub fn tip(repo: &Path, branch: &str) -> Result<String> {
 pub struct UserCheck {
     /// `igris.check`, run with `sh -c`.
     pub command: String,
-    /// `igris.checkRead`, any number of times: what the check may read besides the system.
+    /// What it may read besides the system ([`tool_folders`]).
     pub read: Vec<PathBuf>,
 }
 
 pub fn user_check(repo: &Path) -> Result<Option<UserCheck>> {
-    // Ended by NUL, so the command stays as the user wrote it to the last space.
-    let (_, command) = git_code(
-        repo,
-        &["config", "--no-includes", "-z", "--get", "igris.check"],
-    )?;
-    let command = command.trim_end_matches('\0').to_owned();
+    let command = setting(repo, "igris.check", &["--get"])?.pop();
+    let command = command.unwrap_or_default();
     if command.trim().is_empty() {
         return Ok(None);
     }
-    let (_, read) = git_code(
-        repo,
-        &[
-            "config",
-            "--no-includes",
-            "--type=path",
-            "-z",
-            "--get-all",
-            "igris.checkRead",
-        ],
-    )?;
     Ok(Some(UserCheck {
         command,
-        read: read
-            .split('\0')
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .collect(),
+        read: tool_folders(repo)?,
     }))
+}
+
+/// `igris.read`, any number of times: folders outside the system's own that a repo's tasks may
+/// read, their agent and their check. From the user's git config as [`user_check`] is.
+pub fn tool_folders(repo: &Path) -> Result<Vec<PathBuf>> {
+    let folders = setting(repo, "igris.read", &["--type=path", "--get-all"])?;
+    Ok(folders.into_iter().map(PathBuf::from).collect())
+}
+
+/// The values of `key` as the user wrote them, to the last space.
+fn setting(repo: &Path, key: &str, how: &[&str]) -> Result<Vec<String>> {
+    let args = [&["config", "--no-includes", "-z"], how, &[key]].concat();
+    let out = raw(repo, &args)?;
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(git_error(&args, &out));
+    }
+    let values = String::from_utf8(out.stdout)
+        .map_err(|_| io::Error::other(format!("{key} in your git config is not UTF-8")))?;
+    Ok(values.split_terminator('\0').map(str::to_owned).collect())
 }
 
 /// Checks `commit` out into the empty folder `dir`, with a git store of its own at the new

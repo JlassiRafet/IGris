@@ -21,6 +21,7 @@ use crate::Config;
 use crate::claude::{Host, launch_canaries};
 use crate::engine::{Shared, blocking};
 use crate::mailbox::Mailbox;
+use crate::tools::tools;
 use crate::util::now;
 
 /// A check still running then is stopped, and hasn't passed.
@@ -96,7 +97,7 @@ pub(crate) async fn verify(
         if exit_code == Some(127) {
             note.push_str(
                 "A command wasn't found. The check sees only programs in /usr and in the \
-                 folders `git config igris.checkRead` names.\n",
+                 folders `git config igris.read` names.\n",
             );
         }
     }
@@ -226,61 +227,6 @@ fn remove(cfg: &Config, rel: &Path) -> io::Result<()> {
     }
 }
 
-/// What the check's sandbox gets besides its own checkout and home.
-struct Tools {
-    read: Vec<PathBuf>,
-    /// `PATH` inside: the user's own entries under a folder they named, then the system's.
-    path: OsString,
-}
-
-/// The folders the user named, readable, and linked at the same place under the check's home:
-/// tools look for `~/.cargo/registry` or `~/.rustup`, whichever home that is.
-fn tools(check: &UserCheck, host: &Host, home: &Root) -> Result<Tools, String> {
-    let mut read = Vec::new();
-    for (i, named) in check.read.iter().enumerate() {
-        let at = |e: io::Error| format!("igris.checkRead names {}: {e}", named.display());
-        if !named.is_absolute() {
-            return Err(format!(
-                "igris.checkRead names {}, which isn't a full path",
-                named.display()
-            ));
-        }
-        let real = named.canonicalize().map_err(at)?;
-        read.push(real.clone());
-        // Named twice, or inside another named folder: that one's link leads to it.
-        if check.read[..i].contains(named)
-            || check
-                .read
-                .iter()
-                .any(|o| o != named && named.starts_with(o))
-        {
-            continue;
-        }
-        if let Ok(rel) = named.strip_prefix(&host.home)
-            && !host.home.as_os_str().is_empty()
-        {
-            if let Some(parent) = rel.parent() {
-                home.create_private_dir_all(parent).map_err(at)?;
-            }
-            home.symlink(&real, rel).map_err(at)?;
-        }
-    }
-    let own = srt::absolute_path(host.path.as_deref()).unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(&own)
-        .filter_map(|d| d.canonicalize().ok())
-        .filter(|d| read.iter().any(|r| d.starts_with(r)))
-        .collect();
-    dirs.extend(["/usr/bin".into(), "/bin".into()]);
-    let mut path = OsString::from("PATH=");
-    path.push(std::env::join_paths(dirs).map_err(|e| e.to_string())?);
-    // Debian and Ubuntu name `cc` and others through links here, all to programs in /usr.
-    let links = PathBuf::from("/etc/alternatives");
-    if links.is_dir() {
-        read.push(links);
-    }
-    Ok(Tools { read, path })
-}
-
 /// The command's exit code (`None` when a signal ended it), or why it has none.
 async fn run(
     cfg: &Config,
@@ -309,7 +255,7 @@ async fn run(
         commit.to_owned(),
         check.clone(),
     );
-    let (srt, settings, policy, host, path) = blocking(move || {
+    let (srt, settings, policy, host) = blocking(move || {
         let text = |e: io::Error| e.to_string();
         let srt = srt::installed(&cfg2.paths.srt())
             .map_err(|e| format!("the sandbox isn't ready ({e}); run `igris doctor`"))?;
@@ -332,8 +278,9 @@ async fn run(
             ));
         }
         srt::prepare_home(&home).map_err(text)?;
-        let mut tools = tools(&user, &host, &home)?;
-        tools.read.push(host.igris.clone());
+        let tools = tools(&user.read, &repo, &cfg2, &host, &home)?;
+        let mut read = tools.read.clone();
+        read.push(host.igris.clone());
         // The agent has exited, and with it the use of its mailbox.
         let mailbox = Mailbox::create(&cfg2.paths.runtime, &id).map_err(text)?;
         let policy = Policy {
@@ -342,18 +289,18 @@ async fn run(
             home: home.path().to_owned(),
             mailbox: mailbox.dir().to_owned(),
             srt_vendor: srt.vendor(),
-            read: tools.read,
-            deny_write: Vec::new(),
+            read,
+            path: tools.path,
+            deny_write: tools.read,
             hosts: Vec::new(),
             masked: Vec::new(),
         };
         let settings = policy.write_settings(&dir, "srt.json").map_err(text)?;
-        Ok::<_, String>((srt, settings, policy, host, tools.path))
+        Ok::<_, String>((srt, settings, policy, host))
     })
     .await?;
 
-    // As before an agent's launch: a sandbox that doesn't hold runs nothing. This also refuses
-    // an igris.checkRead that would show IGris's own folders.
+    // As before an agent's launch: a sandbox that doesn't hold runs nothing.
     let canaries = Canaries::plant(&launch_canaries(cfg, task))
         .map_err(|e| format!("the sandbox couldn't be checked ({e})"))?;
     let report = probe::run(
@@ -386,7 +333,6 @@ async fn run(
         "GIT_DIR".into(),
         "-u".into(),
         "GIT_WORK_TREE".into(),
-        path,
         "/bin/sh".into(),
         "-c".into(),
         "exec 2>&1\nexec /bin/sh -c \"$1\"".into(),

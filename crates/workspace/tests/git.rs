@@ -454,8 +454,8 @@ fn the_users_check_is_read_exactly_from_their_git_config() {
     assert_eq!(user_check(&r).unwrap(), None);
     let command = "test 'x\\' = x\\ ";
     sh_git(&r, &["config", "igris.check", command]);
-    sh_git(&r, &["config", "--add", "igris.checkRead", "/opt/a tool "]);
-    sh_git(&r, &["config", "--add", "igris.checkRead", "/opt/b"]);
+    sh_git(&r, &["config", "--add", "igris.read", "/opt/a tool "]);
+    sh_git(&r, &["config", "--add", "igris.read", "/opt/b"]);
     let check = user_check(&r).unwrap().unwrap();
     assert_eq!(check.command, command);
     assert_eq!(check.read, [Path::new("/opt/a tool "), Path::new("/opt/b")]);
@@ -467,7 +467,7 @@ fn a_file_the_git_config_includes_doesnt_set_the_check() {
     let (_t, r, _) = repo();
     fs::write(
         r.join("tools.conf"),
-        "[igris]\n\tcheck = true\n\tcheckRead = /\n",
+        "[igris]\n\tcheck = true\n\tread = /\n",
     )
     .unwrap();
     sh_git(&r, &["config", "include.path", "../tools.conf"]);
@@ -475,4 +475,26 @@ fn a_file_the_git_config_includes_doesnt_set_the_check() {
     sh_git(&r, &["config", "igris.check", "false"]);
     let check = user_check(&r).unwrap().unwrap();
     assert_eq!((check.command.as_str(), check.read.len()), ("false", 0));
+}
+
+/// Bytes that aren't text would be read as other ones: another folder, another command.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_setting_that_isnt_text_is_refused() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    for key in ["igris.check", "igris.read"] {
+        let (_t, r, _) = repo();
+        sh_git(&r, &["config", "igris.check", "true"]);
+        let set = Command::new("git")
+            .arg("-C")
+            .arg(&r)
+            .args(["config", key])
+            .arg(OsStr::from_bytes(b"/opt/bin\xff"))
+            .status()
+            .unwrap();
+        assert!(set.success());
+        let why = user_check(&r).unwrap_err().to_string();
+        assert!(why.contains(key), "{why}");
+    }
 }

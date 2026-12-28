@@ -379,6 +379,7 @@ mod inside_srt {
             read: vec![],
             deny_write: vec![],
             hosts: vec![],
+            path: vec![],
             masked: vec![],
         };
         let settings = policy
