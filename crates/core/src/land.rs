@@ -133,16 +133,24 @@ pub(crate) struct Merge {
 /// Merges the target into a task's worktree when the two conflict, or takes up such a merge an
 /// earlier reply didn't finish. Blocking (git).
 pub(crate) fn merge_target(repo: &Path, wt: &Worktree) -> ws::Result<Option<Merge>> {
-    let Some((branch, target)) = ws::current_branch(repo)? else {
-        return Ok(None);
-    };
-    if !ws::is_merging(&wt.path)?
-        && (!ws::is_ancestor(repo, &wt.base, &target)?
-            || ws::conflicts(repo, &target, &ws::tip(repo, &wt.branch)?)?.is_empty())
-    {
-        return Ok(None);
+    let current = ws::current_branch(repo)?;
+    if !ws::is_merging(&wt.path)? {
+        let Some((_, target)) = &current else {
+            return Ok(None);
+        };
+        if !ws::is_ancestor(repo, &wt.base, target)?
+            || ws::conflicts(repo, target, &ws::tip(repo, &wt.branch)?)?.is_empty()
+        {
+            return Ok(None);
+        }
     }
-    let merge = ws::merge_into(wt, &target)?;
+    let target = current.as_ref().map_or("MERGE_HEAD", |(_, commit)| commit);
+    let merge = ws::merge_into(wt, target)?;
+    // An unfinished merge can be of a branch the user has left since.
+    let branch = match current {
+        Some((branch, target)) if ws::is_ancestor(repo, &merge.theirs, &target)? => branch,
+        _ => "the branch it was to land on".into(),
+    };
     let files: Vec<String> = merge.files.iter().map(|f| crate::text::clean(f)).collect();
     let files = files.join("\n");
     Ok(Some(Merge {

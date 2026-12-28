@@ -1671,6 +1671,14 @@ async fn a_task_that_conflicts_with_main_is_resolved_by_a_reply() {
     let open = cards_in_db(&e.cfg, &id, "conflict");
     assert_eq!((open.len(), &open[0].1), (1, &None));
 
+    // The next reply takes the merge up, whatever the user has checked out by then.
+    git(&e.repo, &["checkout", "-q", "--detach"]);
+    next_run(&e, r#"{"write": {"path": "other.txt", "content": "y\n"}}"#);
+    c.call(reply(&id, "again")).await;
+    let (_, notes) = conflict_until_ready(&mut sub).await;
+    assert!(notes.contains("In conflict:\nout.txt (both"), "{notes}");
+    git(&e.repo, &["checkout", "-q", "main"]);
+
     next_run(
         &e,
         r#"{"write": {"path": "out.txt", "content": "task and main\n"}}"#,

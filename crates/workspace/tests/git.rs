@@ -553,7 +553,12 @@ fn only_this_merges_own_markers_stop_the_commit() {
     merge_into(&wt, &sh_git(&r, &["rev-parse", "HEAD"])).unwrap();
     let why = commit(&wt.path, "too early").unwrap_err().to_string();
     assert!(why.contains("a.txt"), "{why}");
-    // Moving the file resolves nothing.
+    // Neither calling the file binary nor moving it resolves anything.
+    let attributes = fs::read_to_string(wt.path.join(".gitattributes")).unwrap();
+    fs::write(wt.path.join(".gitattributes"), "* binary\n").unwrap();
+    let why = commit(&wt.path, "binary").unwrap_err().to_string();
+    assert!(why.contains("a.txt"), "{why}");
+    fs::write(wt.path.join(".gitattributes"), attributes).unwrap();
     fs::rename(wt.path.join("a.txt"), wt.path.join("moved.txt")).unwrap();
     let why = commit(&wt.path, "moved").unwrap_err().to_string();
     assert!(why.contains("moved.txt"), "{why}");

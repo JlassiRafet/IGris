@@ -393,10 +393,11 @@ fn unmerged(wt: &Path) -> Result<Vec<(String, String)>> {
 
 /// The files that still hold this merge's markers, wherever they are now. They are told by the
 /// names git puts after them, since a repo can choose their length. `HEAD` is a name other text
-/// may use too: a file that had such a line on either side is left out.
+/// may use too: a file that had such a line on either side is left out. Every file is read as
+/// text (`-a`): the agent could call one binary in `.gitattributes`.
 fn unresolved(wt: &Path) -> Result<Vec<String>> {
     let holding = |line: &str, commit: &[&str]| -> Result<Vec<String>> {
-        let args = ["grep", "-lzIE", "-e", line];
+        let args = ["grep", "-lzaE", "-e", line];
         let (_, files) = wt_git(wt, &[&args[..], commit].concat())?;
         let files = files.split('\0').filter(|f| !f.is_empty());
         Ok(files.map(str::to_owned).collect())
