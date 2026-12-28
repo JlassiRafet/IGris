@@ -880,12 +880,6 @@ pub fn current_branch(repo: &Path) -> Result<Option<(String, String)>> {
     )))
 }
 
-/// Whether `commit` is `other` or one of the commits it was built on.
-pub fn is_in(repo: &Path, commit: &str, other: &str) -> Result<bool> {
-    let args = ["merge-base", "--is-ancestor", commit, other];
-    Ok(git_code(repo, &args)?.0 == Some(0))
-}
-
 /// The commit at the tip of local branch `branch`.
 pub fn tip(repo: &Path, branch: &str) -> Result<String> {
     git(

@@ -151,7 +151,7 @@ pub(crate) async fn unpassed(sh: &Shared, rec: &TaskRecord) -> Result<Option<Str
         let on = Path::new(name).file_stem().unwrap_or_default();
         let on = on.to_string_lossy();
         // An earlier commit's check says nothing about this one.
-        if !igris_workspace::is_in(&repo, &last, &on).map_err(|e| e.to_string())? {
+        if !igris_workspace::is_ancestor(&repo, &last, &on).map_err(|e| e.to_string())? {
             return Ok(None);
         }
         let end = Root::open(&cfg.paths.data)
