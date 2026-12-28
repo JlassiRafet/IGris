@@ -35,7 +35,7 @@ const SHOW: usize = 20;
 const LINE: usize = 400;
 /// How much of the end of a check's output the agent gets.
 const SENT: u64 = 16 * 1024;
-const CUT: &str = "\n[IGris keeps the first 64 MiB]\n";
+const CUT: &str = "\n[IGris keeps the first 64 MiB and the end]\n";
 
 /// Runs `check` on `commit` and records how it went. The caller recorded the task as not
 /// passed, so whatever cuts this short leaves it that way; only a pass changes it.
@@ -68,7 +68,8 @@ pub(crate) async fn verify(
     )?;
     let log = Mutex::new(Log::new(file));
     let ran = run(&sh.cfg, task, repo, commit, &check, &log, &mut stop).await;
-    let log = log.into_inner().unwrap_or_else(|p| p.into_inner());
+    let mut log = log.into_inner().unwrap_or_else(|p| p.into_inner());
+    log.finish();
     let (state, exit_code, why) = match ran {
         Ok(Some(0)) => (CheckState::Passed, Some(0), None),
         Ok(code) => (CheckState::Failed, code, None),
@@ -178,13 +179,14 @@ pub(crate) async fn unpassed(sh: &Shared, rec: &TaskRecord) -> Result<Option<Str
 
 /// The last [`SENT`] bytes of a log, in whole lines unless one line is longer than that.
 fn end_of(mut log: File) -> io::Result<String> {
-    let from = log.metadata()?.len().saturating_sub(SENT);
+    // One more byte says whether the first line is whole.
+    let from = log.metadata()?.len().saturating_sub(SENT + 1);
     log.seek(SeekFrom::Start(from))?;
     let mut end = Vec::new();
-    log.take(SENT).read_to_end(&mut end)?;
+    log.take(SENT + 1).read_to_end(&mut end)?;
     let end = String::from_utf8_lossy(&end);
     let whole = match end.split_once('\n') {
-        Some((_, rest)) if from > 0 && !rest.is_empty() => rest,
+        Some((_, rest)) if from > 0 && !rest.trim().is_empty() => rest,
         _ => &end,
     };
     Ok(whole.trim_end().to_owned())
@@ -415,6 +417,8 @@ async fn run(
 struct Log {
     file: File,
     left: usize,
+    /// How much of the output the file doesn't have.
+    cut: usize,
     last: String,
     lost: Option<io::Error>,
 }
@@ -424,6 +428,7 @@ impl Log {
         Log {
             file,
             left: LOG_MAX - CUT.len(),
+            cut: 0,
             last: String::new(),
             lost: None,
         }
@@ -443,6 +448,7 @@ impl Log {
             self.last.drain(..from);
         }
         if self.left == 0 {
+            self.cut += safe.len();
             return;
         }
         let written = if safe.len() <= self.left {
@@ -450,11 +456,21 @@ impl Log {
             self.file.write_all(safe.as_bytes())
         } else {
             self.left = 0;
+            self.cut = safe.len();
             self.file.write_all(CUT.as_bytes())
         };
         if let Err(e) = written {
             self.left = 0;
             self.lost = Some(e);
+        }
+    }
+
+    /// Ends a file that was cut with the end of the output.
+    fn finish(&mut self) {
+        let end = self.last.len().saturating_sub(self.cut.min(LAST));
+        let end = &self.last[self.last.ceil_char_boundary(end)..];
+        if self.lost.is_none() {
+            self.lost = self.file.write_all(end.as_bytes()).err();
         }
     }
 
@@ -536,5 +552,24 @@ mod tests {
             "{last}"
         );
         assert_eq!(last.chars().count(), LINE);
+        log.finish();
+        let sent = end_of(File::open(&path).unwrap()).unwrap();
+        assert!(sent.ends_with("x the end"), "{sent}");
+        assert!(fs::metadata(&path).unwrap().len() <= (LOG_MAX + LAST) as u64);
+    }
+
+    #[test]
+    fn the_agent_gets_the_last_whole_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let sent = |text: &str| {
+            fs::write(&path, text).unwrap();
+            end_of(File::open(&path).unwrap()).unwrap()
+        };
+        assert_eq!(sent("short\n"), "short");
+        let full = "x".repeat(SENT as usize - 4) + "\nend";
+        assert_eq!(sent(&format!("before\n{full}")), full);
+        assert_eq!(sent(&format!("before\nx{full}")), "end");
+        assert!(sent(&"y".repeat(SENT as usize * 2)).len() >= SENT as usize);
     }
 }
