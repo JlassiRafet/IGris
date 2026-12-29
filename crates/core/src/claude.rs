@@ -32,6 +32,10 @@ const GRACE: Duration = Duration::from_secs(2);
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 /// How often the mailbox is scanned when file notifications are missed.
 const POLL: Duration = Duration::from_millis(200);
+/// How long Claude waits on one call to IGris, about 24 days: the most a JavaScript timer
+/// takes. Without it Claude Code gives up a call that says nothing for 30 minutes, and the user
+/// can take longer to answer a permission card.
+const MCP_WAIT_MS: u32 = i32::MAX as u32;
 /// The most of Claude's stderr kept to explain a failure.
 const STDERR_TAIL: usize = 4096;
 
@@ -243,6 +247,7 @@ pub(crate) fn prepare(
         "type": "stdio",
         "command": igris,
         "args": ["mcp-approve", "--mailbox", mailbox.dir()],
+        "timeout": MCP_WAIT_MS,
     }}})
     .to_string();
     let args = claude::args(model, igris_contracts::DEFAULT_MAX_TURNS, &mcp, resume)
@@ -1478,6 +1483,21 @@ echo done"#;
             fs::remove_file(config.join(name)).unwrap();
         }
         assert_eq!(config_intact(&s.cfg, &s.host, "t6-claude"), Ok(()));
+    }
+
+    /// Claude Code gives up a call to a local MCP server that says nothing for 30 minutes, and
+    /// a permission waits for the user in such a call, unless the server's own `timeout` is longer.
+    #[test]
+    fn a_permission_can_wait_for_the_user_for_days() {
+        let Some(s) = setup("t18-claude") else { return };
+        let launch = prepare(&s.cfg, &s.host, "t18-claude", &s.wt, None, None).unwrap();
+        let after = |flag: &str| {
+            let i = launch.args.iter().position(|a| a == flag).unwrap();
+            launch.args[i + 1].to_str().unwrap().to_owned()
+        };
+        let mcp: serde_json::Value = serde_json::from_str(&after("--mcp-config")).unwrap();
+        let wait = mcp["mcpServers"]["igris"]["timeout"].as_u64();
+        assert!(wait.is_some_and(|ms| ms >= 7 * 24 * 3_600_000), "{mcp}");
     }
 
     #[test]
