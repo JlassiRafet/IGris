@@ -153,10 +153,11 @@ impl Mailbox {
     pub fn watch(self, poll: Duration) -> io::Result<Watch> {
         let wake = Arc::new(Notify::new());
         let notified = wake.clone();
-        let mut watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
-            notified.notify_one()
-        })
-        .map_err(io::Error::other)?;
+        // Not on opens, which the default reports too: a scan opens `req/` and would wake itself.
+        let kinds = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
+        let wake_up = move |_: notify::Result<notify::Event>| notified.notify_one();
+        let mut watcher =
+            notify::RecommendedWatcher::new(wake_up, kinds).map_err(io::Error::other)?;
         watcher
             .watch(&self.dir.join("req"), notify::RecursiveMode::NonRecursive)
             .map_err(io::Error::other)?;
