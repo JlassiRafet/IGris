@@ -2,7 +2,7 @@
 source: crates/tui/src/view.rs
 expression: "text(&three_tasks(), 80, 24)"
 ---
-" IGris 0.x   Home  fix-login-redi !  add-csv-export ✓  docs-typos-  1 needs you "
+" IGris 0.x   Home  fix-login-redi !  add-csv-export ✓  1›           1 needs you "
 "────────────────────────────────────────────────────────────────────────────────"
 " Tasks                                                                          "
 " ! fix-login-redirect-9f3c  Build  needs you                        10s    $0.31"

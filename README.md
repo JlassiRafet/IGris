@@ -63,7 +63,7 @@ The agent works in its own git worktree under `.igris/worktrees/` (which IGris a
 
 **Cards.** When IGris needs your answer, a card appears above the input. Nothing is ever approved for you:
 
-1. press Ctrl+N, or click the card, to give it focus (↑/↓ move between cards);
+1. press Ctrl+N, or click the card, to give it focus (↑/↓ move between cards). Ctrl+N again goes on to the next card; in a task's tab it goes on to the next task that has one;
 2. pick a button with ←/→ or its letter. A letter only picks, and nothing is picked at first;
 3. press Enter to confirm. Esc returns to the input and leaves the card open.
 

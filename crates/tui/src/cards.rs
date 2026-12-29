@@ -113,6 +113,11 @@ pub fn open(m: &Model) -> usize {
     shown(m, |_| true).len()
 }
 
+/// Whether this task has a card open, whatever tab is shown.
+pub fn waiting(m: &Model, task: &str) -> bool {
+    !shown(m, |t| t == task).is_empty()
+}
+
 fn shown<'a>(m: &'a Model, here: impl Fn(&str) -> bool) -> Vec<Shown<'a>> {
     let mut v: Vec<Shown> = m
         .cards

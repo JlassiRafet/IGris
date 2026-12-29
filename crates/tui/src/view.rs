@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table};
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{Focus, Hint, Model, QuitButton, Task};
+use crate::app::{Focus, Hint, Model, QuitButton, Task, next_waiting_tab};
 use crate::cards::{self, Shown};
 use crate::log::{Log, Who};
 use crate::wordmark;
@@ -82,14 +82,16 @@ pub fn view(m: &Model, f: &mut Frame) {
     status_line(m, f, status);
     f.render_widget(Line::from(rule.as_str()), rule2);
     let has_cards = !cards::visible(m).is_empty();
+    let others_wait = next_waiting_tab(m).is_some();
     // A task tab offers only what works now (D120): a message needs its running agent, a
     // stop a task that is still going.
     let task_tab = || {
         let parts = [
             (m.can_message(), "↵ message"),
             (has_cards, "ctrl+n go to card"),
+            (!has_cards && others_wait, "ctrl+n next card"),
             (m.can_stop(), "esc twice: stop task"),
-            (!has_cards, "pgup/pgdn scroll"),
+            (!has_cards && !others_wait, "pgup/pgdn scroll"),
             (true, "ctrl+c twice to quit"),
         ];
         let on: Vec<&str> = parts.iter().filter(|p| p.0).map(|p| p.1).collect();
@@ -99,6 +101,9 @@ pub fn view(m: &Model, f: &mut Frame) {
         _ if m.quit.is_some() => " ←/→ or a letter picks · ↵ confirm · esc stays".into(),
         _ if m.picker.is_some() => " ↑/↓ move · ↵ pick · esc close".into(),
         _ if m.overlay.is_some() => " ↑/↓ pgup/pgdn scroll · home/end · esc close".into(),
+        _ if matches!(m.focus, Focus::Card(_)) && others_wait => {
+            " ←/→ or a letter picks · ↵ confirm · ctrl+n next card · esc back to the input".into()
+        }
         _ if matches!(m.focus, Focus::Card(_)) => {
             " ←/→ or a letter picks · ↵ confirm · ↑/↓ other cards · esc back to the input".into()
         }
@@ -393,22 +398,6 @@ fn header(m: &Model, f: &mut Frame, area: Rect) {
         Style::new()
     };
     spans.push(Span::styled("Home", home));
-    for id in &m.tabs {
-        let Some(t) = m.tasks.iter().find(|t| t.s.id == *id) else {
-            continue;
-        };
-        let mut style = if m.active.as_ref() == Some(id) {
-            active
-        } else {
-            Style::new()
-        };
-        if t.s.needs_you {
-            style = style.fg(ATTENTION);
-        }
-        spans.push(Span::raw("  "));
-        let short: String = id.chars().take(14).collect();
-        spans.push(Span::styled(format!("{short} {}", glyph(t.s.state)), style));
-    }
     let n = m.needs_you();
     let right = if n > 0 {
         format!("  {n} needs you ")
@@ -421,8 +410,73 @@ fn header(m: &Model, f: &mut Frame, area: Rect) {
         Constraint::Length(right.chars().count() as u16),
     ])
     .areas(area);
+    let open: Vec<(&Task, String)> = m
+        .tabs
+        .iter()
+        .filter_map(|id| m.tasks.iter().find(|t| t.s.id == *id))
+        .map(|t| {
+            let short: String = t.s.id.chars().take(14).collect();
+            (t, format!("{short} {}", glyph(t.s.state)))
+        })
+        .collect();
+    let is_active = |t: &Task| m.active.as_ref() == Some(&t.s.id);
+    let widths: Vec<usize> = open.iter().map(|(_, label)| 2 + cols(label)).collect();
+    let used: usize = spans.iter().map(Span::width).sum();
+    let (from, to) = tab_window(
+        &widths,
+        open.iter().position(|(t, _)| is_active(t)),
+        usize::from(tabs.width).saturating_sub(used),
+    );
+    spans.extend(left_out(&open[..from], format!("‹{from}")));
+    for (t, label) in &open[from..to] {
+        let mut style = if is_active(t) { active } else { Style::new() };
+        if t.s.needs_you {
+            style = style.fg(ATTENTION);
+        }
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(label.clone(), style));
+    }
+    spans.extend(left_out(&open[to..], format!("{}›", open.len() - to)));
     f.render_widget(Line::from(spans), tabs);
     f.render_widget(Line::styled(right, Style::new().fg(ATTENTION)), count);
+}
+
+/// Columns kept at each end of a cut row of tabs for how many are left out ("  ‹12").
+const LEFT_OUT: usize = 5;
+
+/// The tabs to draw in `room` columns, from the first up to but not including the second: whole
+/// tabs, and always the shown one.
+fn tab_window(widths: &[usize], active: Option<usize>, room: usize) -> (usize, usize) {
+    if widths.iter().sum::<usize>() <= room {
+        return (0, widths.len());
+    }
+    let room = room.saturating_sub(2 * LEFT_OUT);
+    let active = active.unwrap_or(0);
+    let mut used: usize = widths[..=active].iter().sum();
+    let mut from = 0;
+    while from < active && used > room {
+        used -= widths[from];
+        from += 1;
+    }
+    let mut to = active + 1;
+    while to < widths.len() && used + widths[to] <= room {
+        used += widths[to];
+        to += 1;
+    }
+    (from, to)
+}
+
+/// How many tabs are left out at one end, in the attention colour if one of them needs you.
+fn left_out(tabs: &[(&Task, String)], mark: String) -> Vec<Span<'static>> {
+    if tabs.is_empty() {
+        return vec![];
+    }
+    let style = if tabs.iter().any(|(t, _)| t.s.needs_you) {
+        Style::new().fg(ATTENTION)
+    } else {
+        Style::new()
+    };
+    vec![Span::raw("  "), Span::styled(mark, style)]
 }
 
 /// The empty Home's wordmark and tagline. Where it goes depends on the window alone: it is
@@ -901,6 +955,65 @@ mod tests {
             ))),
         );
         assert!(!text(&m, 120, 40).contains("needs you"));
+    }
+
+    #[test]
+    fn the_shown_task_keeps_its_tab_in_a_long_row_of_tabs() {
+        let mut m = model();
+        let ids: Vec<String> = (1..=12).map(|i| format!("task-number-{i:02}")).collect();
+        let tasks = ids.iter().enumerate().map(|(i, id)| {
+            let state = if i == 0 {
+                TaskState::NeedsYou
+            } else {
+                TaskState::Running
+            };
+            summary(id, state, None, 0)
+        });
+        update(&mut m, Msg::Tasks(tasks.collect()));
+        let header = |m: &Model, w: u16| text(m, w, 24).lines().next().unwrap().to_owned();
+        assert!(header(&m, 80).contains("10›"), "{}", header(&m, 80));
+        for (i, id) in ids.iter().enumerate() {
+            m.active = Some(id.clone());
+            for w in [80, 120] {
+                let h = header(&m, w);
+                assert!(h.contains(id.as_str()), "{w}, {id}: {h}");
+                assert!(h.contains("1 needs you"), "{w}, {id}: {h}");
+                // Every tab is either drawn whole or counted at its end.
+                let drawn = h.matches("task-number-").count();
+                let left = |mark: char| -> usize {
+                    h.split_whitespace()
+                        .find(|p| p.contains(mark))
+                        .map_or(0, |p| p.trim_matches(['‹', '›']).parse().unwrap())
+                };
+                assert_eq!(left('‹') + drawn + left('›'), 12, "{w}, {id}: {h}");
+                assert!(left('‹') <= i, "{w}, {id}: {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_task_tab_offers_the_next_card_only_while_another_task_has_one() {
+        let mut m = task_tab();
+        let hint = |m: &Model| text(m, 80, 24).lines().last().unwrap().to_owned();
+        assert!(!hint(&m).contains("ctrl+n"), "{}", hint(&m));
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Card(perm_card("fix-login-redirect-9f3c", 1))),
+        );
+        let h = hint(&m);
+        assert!(h.contains("ctrl+n next card"), "{h}");
+        assert!(h.contains("ctrl+c twice to quit"), "{h}");
+        ctrl_n(&mut m);
+        assert_eq!(m.active.as_deref(), Some("fix-login-redirect-9f3c"));
+        let h = hint(&m);
+        assert!(h.contains("↑/↓ other cards"), "no other task waits: {h}");
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Card(perm_card("docs-typos-77aa", 1))),
+        );
+        let h = hint(&m);
+        assert!(h.contains("ctrl+n next card"), "{h}");
+        assert!(h.contains("esc back to the input"), "{h}");
     }
 
     #[test]
