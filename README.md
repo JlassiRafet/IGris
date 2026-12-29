@@ -21,6 +21,8 @@ IGris runs on Linux (x86_64) and macOS (Apple silicon). Install the latest relea
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/JlassiRafet/IGris/releases/latest/download/igris-installer.sh | sh
 ```
 
+On Linux it picks a build for your system's glibc, or a static one if glibc is too old or missing. It needs `curl`, `tar` and `xz`.
+
 The installer checks the archive's SHA-256, puts `igris` in `$CARGO_HOME/bin` (`~/.cargo/bin` by default) and adds that folder to your `PATH`; set `IGRIS_NO_MODIFY_PATH=1` to leave your shell profile alone. Open a new terminal, then check it:
 
 ```sh
