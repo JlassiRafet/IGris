@@ -197,10 +197,12 @@ pub fn args(
         "--permission-prompt-tool",
         "mcp__igris__approve",
         // Claude edits files of its worktree without asking: a copy nobody else uses, whose
-        // diff the user reviews before it lands. It still asks for its protected paths
-        // (`.git`, `.claude`, …), for anything outside and for other commands.
+        // diff the user reviews before it lands.
         "--permission-mode",
         "acceptEdits",
+        // Its commands need no asking: the task's sandbox, not a card, limits what they reach.
+        "--allowedTools",
+        "Bash",
     ]
     .map(String::from)
     .to_vec();

@@ -191,7 +191,8 @@ mod launch {
             "--permission-prompt-tool mcp__igris__approve",
             // Edits in the worktree need no card: they are the diff the user reviews.
             "--permission-mode acceptEdits",
-            "--model haiku",
+            // Commands need none either: the task's sandbox is what limits them.
+            "--allowedTools Bash --model haiku",
             "--max-turns 7",
         ] {
             assert!(joined.contains(want), "{want:?} missing from {joined}");
