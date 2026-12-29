@@ -5,6 +5,7 @@
 #![deny(clippy::significant_drop_in_scrutinee)]
 
 mod checks;
+mod child;
 mod claude;
 mod conn;
 mod engine;

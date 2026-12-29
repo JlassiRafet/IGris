@@ -59,6 +59,10 @@ When the task is Ready, type a reply in its tab to continue it: answer the agent
 
 The agent works in its own git worktree under `.igris/worktrees/` (which IGris adds to `.git/info/exclude`), and IGris commits its change to a new branch. Your checkout is left as it was until you land.
 
+**Child tasks.** Claude Code can hand separate parts of a task to other agents that work at the same time; ask for it, or let it decide. Each part becomes a child task with its own worktree, sandbox and log, which Home shows as `working · for <parent task>`. A child starts from the commit its parent started from. When it is done, the parent's agent gets its report and a patch, applies what it wants, and answers for the whole: a child never lands by itself, and you review one change, the parent's. Children's permission requests come to you like any other. A task can start up to 8 children, and a child can't start its own. Children still at work when their parent's run ends are stopped, and finished ones close when the parent lands or is dropped.
+
+Two agents work at a time and more wait their turn; one that waits for its child leaves its place to it.
+
 **Don't run git inside a task's worktree.** Its files are the agent's, and an agent can leave a repo there whose settings run commands when you run git in that folder. IGris's own git never reads them, and after each run IGris removes the repos it finds, but that is best effort. Look at a task's changes through IGris (or `git log -p igris/<task>` in your own checkout), and consider `git config --global safe.bareRepository explicit`.
 
 **Cards.** When IGris needs your answer, a card appears above the input. Nothing is ever approved for you:

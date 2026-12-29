@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::{Answer, Mode, PermissionRequest, Role};
+use crate::{Answer, Mode, PermissionRequest, Role, TaskId};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -79,6 +79,17 @@ pub enum AgentEvent {
         output_tokens: Option<u64>,
     },
     Permission(PermissionRequest),
+    /// The agent hands a part of its task to a new child task; answered by a `Reply` with the
+    /// child's id.
+    Delegate {
+        request_id: String,
+        text: String,
+    },
+    /// The agent waits for a child task of its own; answered by a `Reply` once it is done.
+    AwaitChild {
+        request_id: String,
+        child: TaskId,
+    },
     TurnEnded {
         outcome: TurnOutcome,
     },
@@ -122,7 +133,16 @@ pub enum ToolKind {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum AgentCommand {
     Prompt(String),
-    Answer { request_id: String, answer: Answer },
+    Answer {
+        request_id: String,
+        answer: Answer,
+    },
+    /// The answer to a `Delegate` or `AwaitChild`; not `ok` when it couldn't be done.
+    Reply {
+        request_id: String,
+        ok: bool,
+        text: String,
+    },
     Stop,
 }
 

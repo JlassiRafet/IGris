@@ -181,7 +181,7 @@ mod launch {
 
     #[test]
     fn the_guard_flags_are_there_and_the_prompt_is_never_an_argument() {
-        let args = claude::args(Some("haiku"), 7, r#"{"mcpServers":{}}"#, None).unwrap();
+        let args = claude::args(Some("haiku"), 7, r#"{"mcpServers":{}}"#, None, false).unwrap();
         let joined = args.join(" ");
         for want in [
             "-p --output-format stream-json --verbose",
@@ -200,14 +200,24 @@ mod launch {
         // The prompt goes in on stdin: a prompt starting with `--` can't become a flag.
         assert!(!args.iter().any(|a| a.contains("dangerously")));
         assert!(!joined.contains("--resume"));
-        let plain = claude::args(None, 7, "{}", None).unwrap();
+        let plain = claude::args(None, 7, "{}", None, false).unwrap();
         assert!(!plain.contains(&"--model".to_owned()));
         let id = "ee940bc9-25bd-4d9f-ad3d-7d767e417ca6";
-        let resumed = claude::args(None, 7, "{}", Some(id)).unwrap().join(" ");
+        let resumed = claude::args(None, 7, "{}", Some(id), false)
+            .unwrap()
+            .join(" ");
         assert!(resumed.ends_with(&format!("--resume {id}")), "{resumed}");
+        // Only a task that may start child tasks gets the tools for them.
+        assert!(!joined.contains("delegate"));
+        let parent = claude::args(None, 7, "{}", None, true).unwrap().join(" ");
+        let tools = "--allowedTools Bash,mcp__igris__delegate,mcp__igris__child_result";
+        assert!(parent.contains(tools), "{parent}");
         // The id is the agent's own words, so it can't bring a flag or a path along.
         for bad in ["", "--dangerously-skip-permissions", "../../etc/passwd"] {
-            assert!(claude::args(None, 7, "{}", Some(bad)).is_err(), "{bad:?}");
+            assert!(
+                claude::args(None, 7, "{}", Some(bad), false).is_err(),
+                "{bad:?}"
+            );
         }
     }
 

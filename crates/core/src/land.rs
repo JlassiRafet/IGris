@@ -388,6 +388,11 @@ pub(crate) async fn reopen_cards(sh: Arc<Shared>) {
         let _guard = sh.landing.lock().await;
         let task = sh.store().task(&id);
         let Ok(t) = task else { continue };
+        // A child never lands itself; one whose parent ended while no core ran ends now.
+        if let Some(parent) = &t.parent {
+            crate::child::settle(&sh, parent).await;
+            continue;
+        }
         if t.state != TaskState::Ready || !matches!(land_card(&sh, &id), Ok(None)) {
             continue;
         }
@@ -534,6 +539,7 @@ fn stale(why: impl Into<String>) -> Refusal {
 pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: bool) -> Reply {
     // One land at a time: the checks below and the fast-forward must not interleave.
     let _guard = sh.landing.lock().await;
+    crate::engine::not_a_child(sh, task)?;
     let t = sh.store().task(task).map_err(|_| not_found(task))?;
     match t.state {
         TaskState::Ready => {}
@@ -674,6 +680,7 @@ pub(crate) async fn land(sh: &Arc<Shared>, task: &str, commit: &str, anyway: boo
     }
     sh.set_state(task, TaskState::Landed).map_err(store_err)?;
     remove_worktree(sh, &t).await;
+    crate::child::settle(sh, task).await;
     Ok(vec![])
 }
 

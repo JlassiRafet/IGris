@@ -172,13 +172,14 @@ pub fn capabilities() -> Capabilities {
 /// Claude Code's arguments: print mode with `stream-json`, the user's own settings only, hooks
 /// off, IGris's approval tool as the only MCP server (`mcp_config`, inline JSON) and the only
 /// way to ask for a permission. The conversation is saved in the task's private home, and
-/// `resume` continues it; its id came from the agent, so only a plain one is taken. The prompt is not among
-/// them: it goes in on stdin, so no prompt can turn into a flag.
+/// `resume` continues it; its id came from the agent, so only a plain one is taken. `delegate`
+/// lets it use the server's tools for child tasks. The prompt is not among them: it goes in on stdin, so no prompt can turn into a flag.
 pub fn args(
     model: Option<&str>,
     max_turns: u32,
     mcp_config: &str,
     resume: Option<&str>,
+    delegate: bool,
 ) -> Result<Vec<String>, AgentError> {
     let mut a: Vec<String> = [
         "-p",
@@ -202,7 +203,12 @@ pub fn args(
         "acceptEdits",
         // Its commands need no asking: the task's sandbox, not a card, limits what they reach.
         "--allowedTools",
-        "Bash",
+        // A child task runs in a sandbox like this one, so starting one asks for nothing more.
+        if delegate {
+            "Bash,mcp__igris__delegate,mcp__igris__child_result"
+        } else {
+            "Bash"
+        },
     ]
     .map(String::from)
     .to_vec();

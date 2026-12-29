@@ -38,6 +38,9 @@ enum Command {
         /// The task's mailbox folder, holding req/ and ans/
         #[arg(long)]
         mailbox: std::path::PathBuf,
+        /// Also offer the tools that start child tasks and wait for them
+        #[arg(long)]
+        delegate: bool,
     },
 }
 
@@ -63,7 +66,7 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Some(Command::McpApprove { mailbox }) => approve::main(&mailbox),
+        Some(Command::McpApprove { mailbox, delegate }) => approve::main(&mailbox, delegate),
         None => tui(),
     }
 }
