@@ -456,20 +456,15 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
         return None;
     }
     if let Focus::Card(id) = m.focus.clone()
-        && !(ctrl && matches!(k.code, KeyCode::Char('c' | 'z')))
+        && !(ctrl && matches!(k.code, KeyCode::Char('c' | 'n' | 'z')))
     {
         m.hint = None;
         return card_key(m, &id, k);
     }
     let prev = m.hint.take();
     match k.code {
-        // Ctrl+N: focus the first card; letters typed in the input never answer one.
-        KeyCode::Char('n') if ctrl => {
-            if let Some(first) = cards::visible(m).first() {
-                m.focus = Focus::Card(first.id());
-                m.pick = None;
-            }
-        }
+        // Ctrl+N: focus the next card; letters typed in the input never answer one.
+        KeyCode::Char('n') if ctrl => return next_card(m),
         KeyCode::Char('c') if ctrl => {
             if !m.input.is_empty() {
                 m.input = new_input(m.placeholder());
@@ -718,6 +713,42 @@ fn show(m: &mut Model, tab: Option<TaskId>) -> Option<Cmd> {
         task: Some(task),
         since_seq: log.last_seq,
     }))
+}
+
+/// The next tab after the shown task's, going round, whose task has a card open.
+pub fn next_waiting_tab(m: &Model) -> Option<TaskId> {
+    let active = m.active.as_ref()?;
+    let at = m.tabs.iter().position(|t| t == active)?;
+    let (before, after) = m.tabs.split_at(at);
+    after
+        .iter()
+        .skip(1)
+        .chain(before)
+        .find(|t| cards::waiting(m, t))
+        .cloned()
+}
+
+/// Focuses the shown tab's next card. After a task's last one it goes on to the next task that
+/// has a card, and with none elsewhere back to the first. It picks nothing.
+fn next_card(m: &mut Model) -> Option<Cmd> {
+    let ids: Vec<String> = cards::visible(m).iter().map(|c| c.id()).collect();
+    let next = match &m.focus {
+        Focus::Card(id) => ids.iter().position(|i| i == id).map_or(0, |i| i + 1),
+        Focus::Input => 0,
+    };
+    let (to, cmd) = match (ids.get(next), next_waiting_tab(m)) {
+        (Some(id), _) => (Some(id.clone()), None),
+        (None, Some(task)) => {
+            let cmd = show(m, Some(task));
+            (cards::visible(m).first().map(|c| c.id()), cmd)
+        }
+        (None, None) => (ids.first().cloned(), None),
+    };
+    if let Some(id) = to {
+        m.focus = Focus::Card(id);
+        m.pick = None;
+    }
+    cmd
 }
 
 fn scroll(m: &mut Model, by: isize) {
@@ -1281,6 +1312,59 @@ pub mod tests {
         );
         // The pick is used up: a second Enter sends nothing more.
         assert_eq!(key(&mut m, KeyCode::Enter), None);
+    }
+
+    #[test]
+    fn ctrl_n_goes_from_card_to_card_across_tasks_and_picks_nothing() {
+        let mut m = model();
+        update(
+            &mut m,
+            Msg::Tasks(vec![
+                summary("a-1", TaskState::NeedsYou, None, 0),
+                summary("b-2", TaskState::Running, None, 0),
+                summary("c-3", TaskState::NeedsYou, None, 0),
+            ]),
+        );
+        for c in [
+            perm_card("a-1", 1),
+            perm_card("a-1", 2),
+            perm_card("c-3", 1),
+        ] {
+            update(&mut m, Msg::from(CoreMsg::Card(c)));
+        }
+        let focus = |id: &str| Focus::Card(id.into());
+        // From a tab without a card, on to the next task with one; its log is asked for.
+        press(&mut m, KeyCode::Char('3'), KeyModifiers::ALT);
+        assert_eq!(m.active.as_deref(), Some("b-2"));
+        assert_eq!(
+            ctrl(&mut m, 'n'),
+            Some(Cmd::Send(ClientMsg::Subscribe {
+                task: Some("c-3".into()),
+                since_seq: 0,
+            }))
+        );
+        assert_eq!(m.active.as_deref(), Some("c-3"));
+        assert_eq!(m.focus, focus("c-3:1"));
+        // A pick stays behind with its card: Enter on the next card answers nothing.
+        key(&mut m, KeyCode::Char('a'));
+        ctrl(&mut m, 'n');
+        assert_eq!(m.active.as_deref(), Some("a-1"), "goes round");
+        assert_eq!(m.focus, focus("a-1:1"));
+        assert_eq!(m.pick, None);
+        assert_eq!(key(&mut m, KeyCode::Enter), None);
+        // A task's own cards come before the next task's.
+        assert_eq!(ctrl(&mut m, 'n'), None);
+        assert_eq!(m.focus, focus("a-1:2"));
+        ctrl(&mut m, 'n');
+        assert_eq!(m.focus, focus("c-3:1"));
+        // Home lists every card already, so there it stays on Home.
+        key(&mut m, KeyCode::Esc);
+        press(&mut m, KeyCode::Char('1'), KeyModifiers::ALT);
+        for id in ["a-1:1", "a-1:2", "c-3:1", "a-1:1"] {
+            assert_eq!(ctrl(&mut m, 'n'), None);
+            assert_eq!(m.focus, focus(id));
+            assert_eq!(m.active, None);
+        }
     }
 
     #[test]
