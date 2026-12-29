@@ -145,6 +145,8 @@ pub struct Model {
     pub active: Option<TaskId>,
     /// The task chosen in Home's list; see `selected_task`.
     pub selected: Option<TaskId>,
+    /// The first task on the screen in Home's list, so a selection moves it only when it must.
+    pub list_top: usize,
     /// Each task's log, from its events.
     pub logs: HashMap<TaskId, Log>,
     /// Open cards from the core, oldest first.
@@ -194,6 +196,7 @@ impl Model {
             tabs: Vec::new(),
             active: None,
             selected: None,
+            list_top: 0,
             logs: HashMap::new(),
             cards: Vec::new(),
             focus: Focus::Input,
@@ -337,6 +340,9 @@ pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
     if m.focus != before {
         m.card_top = 0;
     }
+    if let Some((_, from)) = view::list_rows(m) {
+        m.list_top = from;
+    }
     cmd
 }
 
@@ -363,13 +369,28 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
             fill_log(m);
         }
         Msg::Term(Event::Mouse(e)) => match e.kind {
-            MouseEventKind::ScrollUp => scroll(m, -3),
-            MouseEventKind::ScrollDown => scroll(m, 3),
-            // A click focuses a card; like a letter, it never answers.
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = e.kind == MouseEventKind::ScrollUp;
+                // Over the list it moves the selection, but never takes focus from a card.
+                if !matches!(m.focus, Focus::Card(_))
+                    && view::task_at(m, e.column, e.row).is_some()
+                {
+                    m.hint = None;
+                    return move_selection(m, if up { KeyCode::Up } else { KeyCode::Down });
+                }
+                scroll(m, if up { -3 } else { 3 });
+            }
+            // A click focuses a card or selects a task; like a letter, it never answers.
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(id) = view::card_at(m, e.row) {
                     m.focus = Focus::Card(id);
                     m.pick = None;
+                } else if let Some(at) = view::task_at(m, e.column, e.row)
+                    && let Some(t) = m.tasks.get(at)
+                {
+                    let id = t.s.id.clone();
+                    m.hint = None;
+                    return select(m, id);
                 }
             }
             _ => {}
@@ -822,7 +843,14 @@ fn to_list(m: &mut Model) -> Option<Cmd> {
         m.selected = Some(id);
     }
     let id = m.selected_task()?.s.id.clone();
+    select(m, id)
+}
+
+/// Selects a task in Home's list, which takes focus (a pick on a card is let go), and loads
+/// its log.
+fn select(m: &mut Model, id: TaskId) -> Option<Cmd> {
     m.focus = Focus::Tasks;
+    m.pick = None;
     m.selected = Some(id.clone());
     subscribe(m, &id)
 }
@@ -839,8 +867,7 @@ fn move_selection(m: &mut Model, code: KeyCode) -> Option<Cmd> {
         _ => last,
     };
     let id = m.tasks[to].s.id.clone();
-    m.selected = Some(id.clone());
-    subscribe(m, &id)
+    select(m, id)
 }
 
 /// Redraws the open log overlay's lines, if there is one; at its end, it follows new lines.
@@ -1771,16 +1798,20 @@ pub mod tests {
         assert_eq!(m.focus, Focus::Card("t-1:9".into()));
     }
 
-    fn click(m: &mut Model, row: u16) -> Option<Cmd> {
+    fn mouse(m: &mut Model, kind: MouseEventKind, column: u16, row: u16) -> Option<Cmd> {
         update(
             m,
             Msg::Term(Event::Mouse(crossterm::event::MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 10,
+                kind,
+                column,
                 row,
                 modifiers: KeyModifiers::NONE,
             })),
         )
+    }
+
+    fn click(m: &mut Model, row: u16) -> Option<Cmd> {
+        mouse(m, MouseEventKind::Down(MouseButton::Left), 10, row)
     }
 
     #[test]
@@ -2167,6 +2198,114 @@ pub mod tests {
             assert_eq!(m.logs["a-1"].top.is_some(), scrolls, "{size:?}");
             assert_eq!(m.focus, Focus::Tasks);
         }
+    }
+
+    // On Home the list's rows start at row 3, below the header, its rule and the title.
+    #[test]
+    fn a_click_on_a_task_row_selects_it_and_enter_opens_it() {
+        let mut m = home_with(&["a-1", "b-2"]);
+        for row in [2, 5] {
+            assert_eq!(click(&mut m, row), None, "row {row} holds no task");
+            assert_eq!(m.focus, Focus::Input);
+        }
+        assert_eq!(click(&mut m, 4), subscribe_to("b-2"));
+        assert_eq!(m.focus, Focus::Tasks);
+        assert_eq!(m.selected.as_deref(), Some("b-2"));
+        assert_eq!(m.active, None, "a click selects, it doesn't open");
+        key(&mut m, KeyCode::Up);
+        assert_eq!(m.selected.as_deref(), Some("a-1"), "arrows go on from it");
+        click(&mut m, 4);
+        key(&mut m, KeyCode::Enter);
+        assert_eq!(m.active.as_deref(), Some("b-2"));
+        click(&mut m, 3);
+        assert_eq!(m.active.as_deref(), Some("b-2"), "a task's tab has no list");
+    }
+
+    #[test]
+    fn clicks_in_a_scrolled_list_take_the_row_under_the_pointer_and_dont_move_it() {
+        let ids: Vec<String> = (1..=50).map(|i| format!("t-{i:02}")).collect();
+        let mut m = home_with(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        key(&mut m, KeyCode::Tab);
+        key(&mut m, KeyCode::End);
+        // 80×24 shows 17 tasks: 34 to 50.
+        for (row, id) in [(3, "t-34"), (4, "t-35"), (19, "t-50"), (3, "t-34")] {
+            click(&mut m, row);
+            assert_eq!(m.selected.as_deref(), Some(id), "row {row}");
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_task_row_drops_a_cards_pick_and_answers_nothing() {
+        let mut m = home_with(&["a-1", "b-2"]);
+        update(&mut m, Msg::from(CoreMsg::Card(perm_card("a-1", 1))));
+        ctrl(&mut m, 'n');
+        key(&mut m, KeyCode::Char('a'));
+        assert_eq!(click(&mut m, 4), subscribe_to("b-2"));
+        assert_eq!(m.focus, Focus::Tasks);
+        assert_eq!(m.pick, None);
+        assert_eq!(key(&mut m, KeyCode::Enter), None, "opens b-2, no answer");
+        assert_eq!(m.active.as_deref(), Some("b-2"));
+        assert_eq!(m.cards.len(), 1, "the card stays open");
+    }
+
+    #[test]
+    fn the_wheel_over_the_list_moves_the_selection_and_typing_or_pasting_still_works() {
+        let mut m = home_with(&["a-1", "b-2"]);
+        assert_eq!(
+            mouse(&mut m, MouseEventKind::ScrollDown, 10, 3),
+            subscribe_to("b-2")
+        );
+        assert_eq!(m.focus, Focus::Tasks);
+        mouse(&mut m, MouseEventKind::ScrollDown, 10, 3);
+        assert_eq!(m.selected.as_deref(), Some("b-2"), "stays on the last");
+        mouse(&mut m, MouseEventKind::ScrollUp, 10, 3);
+        mouse(&mut m, MouseEventKind::ScrollUp, 10, 3);
+        assert_eq!(m.selected.as_deref(), Some("a-1"), "stays on the first");
+        typed(&mut m, "x");
+        mouse(&mut m, MouseEventKind::ScrollDown, 10, 3);
+        update(&mut m, Msg::Term(Event::Paste("y".into())));
+        assert_eq!(m.focus, Focus::Input);
+        assert_eq!(text(&m), "xy");
+        // Row 20 is the input.
+        mouse(&mut m, MouseEventKind::ScrollUp, 10, 20);
+        assert_eq!(m.focus, Focus::Input);
+        assert_eq!(m.selected.as_deref(), Some("b-2"));
+    }
+
+    #[test]
+    fn beside_the_list_the_wheel_scrolls_the_log_and_a_click_selects_nothing() {
+        let mut m = home_with(&["a-1", "b-2"]);
+        update(&mut m, Msg::Term(Event::Resize(120, 40)));
+        key(&mut m, KeyCode::Tab);
+        for i in 1..=90 {
+            note(&mut m, "a-1", i);
+        }
+        mouse(&mut m, MouseEventKind::ScrollUp, 80, 4);
+        assert!(m.logs["a-1"].top.is_some());
+        mouse(&mut m, MouseEventKind::Down(MouseButton::Left), 80, 4);
+        assert_eq!(m.selected.as_deref(), Some("a-1"));
+        mouse(&mut m, MouseEventKind::ScrollDown, 10, 4);
+        assert_eq!(m.selected.as_deref(), Some("b-2"));
+    }
+
+    #[test]
+    fn the_wheel_never_takes_focus_from_a_card_or_reaches_the_list_under_a_dialog() {
+        let mut m = home_with(&["a-1", "b-2"]);
+        update(&mut m, Msg::from(CoreMsg::Card(long_card("a-1"))));
+        ctrl(&mut m, 'n');
+        key(&mut m, KeyCode::Char('d'));
+        // Focused, a long card leaves the list its title and one row.
+        assert_eq!(mouse(&mut m, MouseEventKind::ScrollDown, 10, 3), None);
+        assert_eq!(m.focus, Focus::Card("a-1:1".into()));
+        assert_eq!(m.pick, Some(Button::Deny));
+        assert_eq!(m.card_top, 3, "it scrolls the card being read");
+
+        let mut m = home_with(&["a-1", "b-2"]);
+        ctrl_c_twice(&mut m);
+        assert_eq!(click(&mut m, 4), None);
+        assert_eq!(mouse(&mut m, MouseEventKind::ScrollDown, 10, 3), None);
+        assert_eq!(m.selected, None);
+        assert!(m.quit.is_some());
     }
 
     pub fn long_card(task: &str) -> Card {

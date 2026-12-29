@@ -53,7 +53,7 @@ $ igris
 
 `igris` opens a full-screen terminal interface and starts IGris's background core if it isn't running. Type what the agent should do in the input line and press Enter. The task runs Claude Code once it is set up (see [Running Claude Code](#running-claude-code)); otherwise it runs the built-in fake agent, which spends no tokens. Home lists every task with its state; each task also gets a tab with its live log (Ctrl+←/→ or Alt+1…9 switch tabs).
 
-On Home, Tab moves between the input and the task list. In the list, ↑/↓ (or Home/End) select a task and Enter opens it; Tab in a task goes back to the list. In a window at least 110 columns wide, the selected task's details and log show beside the list, and PgUp/PgDn scroll that log. Typing in the list goes to the input, so you can always start a new task.
+On Home, Tab moves between the input and the task list. In the list, ↑/↓ (or Home/End) select a task and Enter opens it; Tab in a task goes back to the list. Clicking a task selects it too, and the mouse wheel over the list moves the selection. In a window at least 110 columns wide, the selected task's details and log show beside the list, and PgUp/PgDn scroll that log. Typing in the list goes to the input, so you can always start a new task.
 
 In a running task's tab, type a follow-up and press Enter. The core queues up to 16 messages in order. Each starts a new turn in the same session after the previous turn succeeds. The task log records when a message is queued and when its turn starts. Stopping the task discards any waiting messages.
 

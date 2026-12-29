@@ -3,7 +3,7 @@
 use igris_contracts::{AgentKind, Mode, Overall, TaskState};
 use igris_core::text::clean;
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Flex, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table};
@@ -346,6 +346,50 @@ pub fn card_at(m: &Model, row: u16) -> Option<String> {
     (at.y..at.bottom()).contains(&row).then_some(card.id)
 }
 
+/// Home's list as drawn, below its title, and the first task in it; `None` while it isn't on
+/// the screen or something is over it.
+pub fn list_rows(m: &Model) -> Option<(Rect, usize)> {
+    let area = Rect::new(0, 0, m.size.0, m.size.1);
+    let covered = m.overlay.is_some() || m.quit.is_some() || m.picker.is_some();
+    if area.width < MIN.0 || area.height < MIN.1 || covered {
+        return None;
+    }
+    if m.active.is_some() || m.tasks.is_empty() {
+        return None;
+    }
+    let body = rows(m, area, card_box(m, area).as_ref())[2];
+    let beside = area.width >= WIDE;
+    let list = Rect {
+        y: body.y + 1,
+        width: if beside { LIST_WIDTH } else { body.width },
+        height: body.height.saturating_sub(1),
+        ..body
+    };
+    Some((list, list_from(m, list.height, beside)))
+}
+
+/// The place in Home's list at this point of the screen; past the last task, one that is empty.
+pub fn task_at(m: &Model, column: u16, row: u16) -> Option<usize> {
+    let (list, from) = list_rows(m)?;
+    list.contains(Position::new(column, row))
+        .then(|| from + usize::from(row - list.y))
+}
+
+/// The first task to draw in a list this high: as before, unless the selected one would be off
+/// the screen or rows would be left empty.
+fn list_from(m: &Model, height: u16, beside: bool) -> usize {
+    let height = usize::from(height);
+    let at = m
+        .selected_task()
+        .filter(|_| beside || m.focus == Focus::Tasks)
+        .and_then(|s| m.tasks.iter().position(|t| t.s.id == s.s.id))
+        .unwrap_or(0);
+    m.list_top
+        .min(m.tasks.len().saturating_sub(height))
+        .max((at + 1).saturating_sub(height))
+        .min(at)
+}
+
 /// Rows of the card's text on the screen, and rows it has: what scrolling it needs.
 pub fn card_rows(m: &Model) -> Option<(usize, usize)> {
     let c = card_box(m, Rect::new(0, 0, m.size.0, m.size.1))?;
@@ -614,12 +658,7 @@ fn task_list(m: &Model, f: &mut Frame, area: Rect, beside: bool) {
         .selected_task()
         .filter(|_| beside || m.focus == Focus::Tasks)
         .map(|t| t.s.id.as_str());
-    let at = m
-        .tasks
-        .iter()
-        .position(|t| Some(t.s.id.as_str()) == selected)
-        .unwrap_or(0);
-    let from = (at + 1).saturating_sub(usize::from(list.height));
+    let from = list_from(m, list.height, beside);
     let tasks: Vec<&Task> = m.tasks.iter().skip(from).collect();
     task_rows(m, f, list, &tasks, beside, selected);
 }
