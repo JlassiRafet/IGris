@@ -47,6 +47,10 @@ pub enum WorkspaceError {
     NotAFile { path: PathBuf, kind: &'static str },
     #[error("the task's base has submodule links, which agents can't be given yet: {0}")]
     Submodules(String),
+    #[error("the agent left conflict markers in {0}")]
+    Unresolved(String),
+    #[error("the merge would overwrite files that are in no commit: {0}")]
+    InTheWay(String),
 }
 
 pub type Result<T> = std::result::Result<T, WorkspaceError>;
@@ -105,13 +109,16 @@ fn base_command(dir: &Path) -> Command {
 
 /// git for a task worktree through the host's own records of it, never through the
 /// worktree's `.git`, which the agent can write.
-fn wt_output(wt: &Path, args: &[&str]) -> Result<std::process::Output> {
+fn wt_command(wt: &Path) -> Result<Command> {
     let admin = admin_dir(wt)?;
-    Ok(base_command(wt)
-        .arg(format!("--git-dir={}", admin.display()))
-        .arg(format!("--work-tree={}", wt.display()))
-        .args(args)
-        .output()?)
+    let mut c = base_command(wt);
+    c.arg(format!("--git-dir={}", admin.display()))
+        .arg(format!("--work-tree={}", wt.display()));
+    Ok(c)
+}
+
+fn wt_output(wt: &Path, args: &[&str]) -> Result<std::process::Output> {
+    Ok(wt_command(wt)?.args(args).output()?)
 }
 
 fn wt_git(wt: &Path, args: &[&str]) -> Result<(Option<i32>, String)> {
@@ -315,17 +322,194 @@ pub fn single_links(wt: &Path) -> Result<Vec<PathBuf>> {
     Ok(fixed)
 }
 
+/// A merge in a task's worktree that waits for its agent.
+#[derive(Clone, Debug)]
+pub struct Merging {
+    /// A commit of the worktree as git left it, conflict markers included, which no branch
+    /// points to: what the agent starts from.
+    pub start: String,
+    /// The commit that is being merged into the task's.
+    pub theirs: String,
+    /// The files in conflict, each with how.
+    pub files: Vec<String>,
+}
+
+/// Whether a merge is under way in the worktree.
+pub fn is_merging(wt: &Path) -> Result<bool> {
+    Ok(admin_dir(wt)?.join("MERGE_HEAD").exists())
+}
+
+/// Merges `commit` into the task's worktree, leaving the conflicts in its files for the agent;
+/// a merge already under way there is taken up as it is. The next [`commit`] ends it.
+pub fn merge_into(wt: &Worktree, commit: &str) -> Result<Merging> {
+    if !is_merging(&wt.path)? {
+        let in_the_way = overwritten(&wt.path, commit)?;
+        if !in_the_way.is_empty() {
+            return Err(WorkspaceError::InTheWay(in_the_way.join(", ")));
+        }
+        let args = [
+            "-c",
+            "rerere.enabled=false",
+            "-c",
+            "merge.autoStash=false",
+            "-c",
+            "merge.conflictStyle=merge",
+            "merge",
+            "--no-commit",
+            "--no-ff",
+            commit,
+        ];
+        let out = wt_output(&wt.path, &args)?;
+        if !is_merging(&wt.path)? {
+            return Err(git_error(&args, &out));
+        }
+    }
+    let tree = wt_git_ok(&wt.path, &["rev-parse", "--verify", "AUTO_MERGE^{tree}"])?;
+    let args = ["commit-tree", &tree, "-p", "HEAD", "-p", "MERGE_HEAD", "-m"];
+    let start = wt_git_ok(&wt.path, &[&args[..], &["merge with conflicts"]].concat())?;
+    let files = unmerged(&wt.path)?
+        .into_iter()
+        .map(|(how, file)| match how.as_str() {
+            "DU" => format!("{file} (you deleted it, they changed it)"),
+            "UD" => format!("{file} (you changed it, they deleted it)"),
+            "AU" | "UA" | "DD" => format!("{file} (renamed or added on one side)"),
+            _ => format!("{file} (both changed it)"),
+        })
+        .collect();
+    let theirs = wt_git_ok(&wt.path, &["rev-parse", "MERGE_HEAD"])?;
+    Ok(Merging {
+        start,
+        theirs,
+        files,
+    })
+}
+
+/// The ignored files a merge of `commit` would overwrite: git keeps every other file that is in
+/// no commit.
+fn overwritten(wt: &Path, commit: &str) -> Result<Vec<String>> {
+    let list = |args: &[&str]| -> Result<Vec<String>> {
+        let files = wt_git_ok(wt, args)?;
+        let files = files.split('\0').filter(|f| !f.is_empty());
+        Ok(files.map(|f| f.trim_end_matches('/').to_owned()).collect())
+    };
+    let mut args = vec!["ls-files", "-z", "--others", "--ignored"];
+    // A folder with nothing else in it is one entry.
+    args.extend(["--exclude-standard", "--directory"]);
+    let ignored = list(&args)?;
+    // What git would write, wherever it puts it: a file can follow a folder one side renamed.
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "HEAD",
+        commit,
+    ];
+    let (_, merged) = wt_git(wt, &args)?;
+    let merged = merged.lines().next().unwrap_or_default();
+    let mut args = vec!["diff", "--name-only", "--no-renames", "--diff-filter=A"];
+    args.extend(["-z", "HEAD", merged]);
+    let mut added = list(&args)?;
+    added.retain(|new| {
+        ignored.iter().any(|old| {
+            let (new, old) = (Path::new(new), Path::new(old));
+            // Beneath an ignored folder only what is there already counts, or a file on the way.
+            let taken = |p: &Path| match wt.join(p).symlink_metadata() {
+                Ok(m) => p == new || !m.is_dir(),
+                Err(_) => false,
+            };
+            old.starts_with(new)
+                || new
+                    .ancestors()
+                    .take_while(|p| p.starts_with(old))
+                    .any(taken)
+        })
+    });
+    Ok(added)
+}
+
+/// The files a merge under way left in conflict, with git's two letters for how.
+fn unmerged(wt: &Path) -> Result<Vec<(String, String)>> {
+    let args = [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=no",
+        "--ignore-submodules=all",
+    ];
+    Ok(wt_git_ok(wt, &args)?
+        .split('\0')
+        .filter_map(|e| e.split_at_checked(2))
+        .filter(|(how, _)| how.contains('U') || matches!(*how, "AA" | "DD"))
+        .map(|(how, file)| (how.to_owned(), file[1..].to_owned()))
+        .collect())
+}
+
+/// The files that a commit of the worktree would hold with this merge's markers still in them.
+/// They are told by the names git puts after them, since a repo can choose their length. `HEAD`
+/// is a name other text may use too: a file that had such a line on either side is left out.
+fn unresolved(wt: &Path) -> Result<Vec<String>> {
+    // Staged in a copy of the index, so exactly what would be committed is searched, and the
+    // merge stays unfinished in the real one.
+    let admin = admin_dir(wt)?;
+    let index = admin.join("igris-index");
+    fs::copy(admin.join("index"), &index)?;
+    let git = |args: &[&str]| -> Result<String> {
+        let out = wt_command(wt)?
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .output()?;
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Err(git_error(args, &out));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    // Every file is read as text (`-a`): the agent could call one binary in `.gitattributes`.
+    let holding = |line: &str, place: &str| -> Result<Vec<String>> {
+        let files = git(&["grep", "-lzaE", "-e", line, place])?;
+        let files = files.split('\0').filter(|f| !f.is_empty());
+        Ok(files.map(str::to_owned).collect())
+    };
+    let find = || -> Result<Vec<String>> {
+        git(&["-c", "diff.ignoreSubmodules=all", "add", "-A"])?;
+        let theirs = wt_git_ok(wt, &["rev-parse", "MERGE_HEAD"])?;
+        let mut left = holding(&format!("^>+ {theirs}"), "--cached")?;
+        let ours = "^<{3,} HEAD(:.*)?[[:space:]]*$";
+        let mut before = Vec::new();
+        for commit in ["HEAD", "MERGE_HEAD"] {
+            let files = holding(ours, commit)?;
+            let names = files.iter().filter_map(|f| f.split_once(':'));
+            before.extend(names.map(|(_, f)| f.to_owned()));
+        }
+        let now = holding(ours, "--cached")?;
+        left.extend(now.into_iter().filter(|f| !before.contains(f)));
+        left.sort();
+        left.dedup();
+        Ok(left)
+    };
+    let left = find();
+    fs::remove_file(&index)?;
+    left
+}
+
 /// Commits everything in the worktree with hooks off. Returns the new commit, or `None` when
-/// nothing changed.
+/// nothing changed. Ends a merge under way there, unless conflict markers are left.
 pub fn commit(wt: &Path, message: &str) -> Result<Option<String>> {
     // No repo of the agent's survives below the root: not committed as a submodule link, and
     // never stepped into by plain git a person runs in the worktree. First, so a folder the
     // agent made unlistable doesn't stop it.
     remove_nested_git(wt)?;
     single_links(wt)?;
+    let merging = is_merging(wt)?;
+    if merging {
+        let left = unresolved(wt)?;
+        if !left.is_empty() {
+            return Err(WorkspaceError::Unresolved(left.join(", ")));
+        }
+    }
     // Never step into a nested repo: its config is the agent's.
     wt_git_ok(wt, &["-c", "diff.ignoreSubmodules=all", "add", "-A"])?;
-    if wt_git(wt, &["diff", "--cached", "--quiet"])?.0 == Some(0) {
+    if !merging && wt_git(wt, &["diff", "--cached", "--quiet"])?.0 == Some(0) {
         return Ok(None);
     }
     wt_git_ok(
@@ -412,7 +596,9 @@ pub fn agent_store(wt: &Worktree, store: &Path) -> Result<()> {
     let refspec = format!("{}:refs/heads/{}", wt.base, wt.branch);
     in_store(&["config", "core.bare", "false"], false)?;
     in_store(&["config", "core.worktree", &wt_arg], false)?;
-    in_store(&["fetch", "-q", "--no-tags", &top_arg, &refspec], false)?;
+    // Version 2 gives any commit asked for; the base need not be a branch's.
+    let fetch = ["-c", "protocol.version=2", "fetch", "-q", "--no-tags"];
+    in_store(&[&fetch[..], &[&top_arg, &refspec]].concat(), false)?;
     in_store(
         &["symbolic-ref", "HEAD", &format!("refs/heads/{}", wt.branch)],
         false,
@@ -971,6 +1157,32 @@ pub fn tree(repo: &Path, commit: &str) -> Result<String> {
 /// Whether commit `a` is an ancestor of (or equal to) commit `b`.
 pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> Result<bool> {
     Ok(git_code(repo, &["merge-base", "--is-ancestor", a, b])?.0 == Some(0))
+}
+
+/// The user's commit last merged into a task's branch, whose tip is `tip`; `base` if none was.
+pub fn last_merged(repo: &Path, base: &str, tip: &str) -> Result<String> {
+    let range = format!("{base}..{tip}");
+    let args = ["log", "-1", "--merges", "--first-parent", "--format=%P"];
+    let parents = git(repo, &[&args[..], &[&range]].concat())?;
+    let merged = parents.split(' ').next_back().filter(|p| !p.is_empty());
+    Ok(merged.unwrap_or(base).to_owned())
+}
+
+/// The files that stop a merge of `task` into `target`; none when git can merge them.
+pub fn conflicts(repo: &Path, target: &str, task: &str) -> Result<Vec<String>> {
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        target,
+        task,
+    ];
+    let (_, out) = git_code(repo, &args)?;
+    // First the id of the tree.
+    let files = out.split('\0').skip(1).filter(|f| !f.is_empty());
+    Ok(files.map(str::to_owned).collect())
 }
 
 /// Builds the merge of `task` into `target` as a commit with parents `target` then `task`,

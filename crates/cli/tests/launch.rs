@@ -673,3 +673,59 @@ echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
     }
     assert_eq!(received[3], "one more thing", "the check passed by then");
 }
+
+/// The agent finds the merge in its worktree and is told what to resolve; its own git starts
+/// from there and shows what landed meanwhile.
+#[test]
+fn a_reply_gives_the_agent_its_conflicts_to_resolve() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let script = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+say() { printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$1"; }
+IFS= read -r frame || exit 3
+echo '{"type":"system","subtype":"init","session_id":"ee940bc9-25bd-4d9f-ad3d-7d767e417ca6","model":"stand-in"}'
+case "$frame" in
+  *"README (both changed it)"*)
+    say "unsaved: $(git status --short | wc -l), main's: $(git log --format=%s | grep -c 'main moves')"
+    say "markers: $(grep -c '^[<=>]\{7\}' README), main: $(grep -c main README)"
+    echo both > README ;;
+  *) echo task > README ;;
+esac
+echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
+"#;
+    let mut task = None;
+    let mut card = None;
+    let seen = observe_claude_runs(
+        &env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        script,
+        2,
+        |msg, s| match msg {
+            CoreMsg::Event {
+                task: id,
+                event: TaskEvent::State(TaskState::Ready),
+                ..
+            } if task.is_none() => {
+                task = Some(id.clone());
+                fs::write(env.repo.join("README"), "main\n").unwrap();
+                common::git(&env.repo, &["commit", "-qam", "main moves"]);
+                let (task, text) = (id.clone(), "resolve it".into());
+                send(s, 10, ClientMsg::Message { task, text });
+            }
+            CoreMsg::Card(c) => card = Some(c.kind.clone()),
+            _ => {}
+        },
+    );
+    at(&seen, "text: unsaved: 0, main's: 1");
+    at(&seen, "text: markers: 3, main: 1");
+    let Some(CardKind::Land { commit, .. }) = card else {
+        panic!("{card:?} {seen:#?}");
+    };
+    assert_eq!(
+        common::git(&env.repo, &["show", &format!("{commit}:README")]),
+        "both"
+    );
+}

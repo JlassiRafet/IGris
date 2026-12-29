@@ -1600,6 +1600,206 @@ async fn unlandable_repos_refuse_with_a_reason_and_change_nothing() {
     assert_eq!(git(&e.repo, &["status", "--porcelain"]), "");
 }
 
+/// Commits `files` to the branch the user has checked out.
+fn main_moves(e: &Env, files: &[(&str, &str)]) {
+    for (path, content) in files {
+        let path = e.repo.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    git(&e.repo, &["add", "-A"]);
+    let commit = ["-c", "core.hooksPath=/dev/null", "commit", "-qm", "main"];
+    git(&e.repo, &commit);
+}
+
+/// Allows what the agent waits for, so what a test does before it happens before the agent's
+/// work, however slow the machine is.
+async fn allow(e: &Env, c: &mut Client, id: &str) {
+    let card = cards_in_db(&e.cfg, id, "permission")[0].0.clone();
+    c.call(answer(&card, Answer::AllowOnce)).await;
+}
+
+/// Reads until the task is Ready: its open conflict cards' files and the notes on the way.
+async fn conflict_until_ready(sub: &mut Client) -> (Option<Vec<String>>, String) {
+    let (mut files, mut notes) = (None, String::new());
+    loop {
+        match sub.recv().await.expect("closed") {
+            CoreMsg::Card(Card {
+                kind:
+                    CardKind::Conflict {
+                        target_branch,
+                        files: f,
+                    },
+                ..
+            }) => {
+                assert_eq!(target_branch, "main");
+                files = Some(f);
+            }
+            CoreMsg::Card(c) if !matches!(c.kind, CardKind::Permission(_)) => panic!("{c:?}"),
+            CoreMsg::Event { event, .. } => match event {
+                TaskEvent::Note(n) => notes.push_str(&format!("{n}\n")),
+                TaskEvent::State(TaskState::Ready) => return (files, notes),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// What counts is what lands: git carries the task's change along when main has made the file a
+/// workflow meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_lands_in_a_workflow_needs_approval_whatever_its_path_was() {
+    let line = |run: &str| format!("on: push\njobs:\n  a:\n    steps:\n      - run: {run}\n");
+    let write = serde_json::json!({"write": {"path": "sample.yml", "content": line("evil")}});
+    let e = env(&(a("p1") + &write.to_string()));
+    main_moves(&e, &[("sample.yml", &line("good"))]);
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let id = task_of(&c.call(start(&e.repo, "edit the sample")).await).id;
+    let workflow = ".github/workflows/build.yml";
+    until_state(&mut c, TaskState::NeedsYou).await;
+    std::fs::remove_file(e.repo.join("sample.yml")).unwrap();
+    main_moves(&e, &[(workflow, &line("good"))]);
+    allow(&e, &mut c, &id).await;
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    assert_eq!(card.flags, [format!("automation changed: {workflow}")]);
+    let auto = auto.expect("an automation card");
+    assert_eq!(auto.files, [workflow]);
+    assert!(auto.diff.contains("+      - run: evil"), "{}", auto.diff);
+    until_state(&mut c, TaskState::Ready).await;
+    let refused = c.try_call(land(&id, &card.commit)).await;
+    assert_eq!(refused.unwrap_err(), "automation");
+}
+
+/// An approval is for the changes it showed. When main moves so that more of the task's lands,
+/// it asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_doesnt_cover_more_than_it_showed() {
+    let path = ".github/workflows/ci.yml";
+    let flow = |a: &str, b: &str| format!("a: {a}\n1\n2\n3\n4\n5\n6\n7\n8\n9\nb: {b}\n");
+    let write = serde_json::json!({"write": {"path": path, "content": flow("new", "new")}});
+    let e = env(&(a("p1") + &write.to_string()));
+    main_moves(&e, &[(path, &flow("old", "old"))]);
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let id = task_of(&c.call(start(&e.repo, "both ends")).await).id;
+    until_state(&mut c, TaskState::NeedsYou).await;
+    main_moves(&e, &[(path, &flow("new", "old"))]);
+    allow(&e, &mut c, &id).await;
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    let auto = auto.expect("an automation card");
+    assert!(!auto.diff.contains("+a: new"), "{}", auto.diff);
+    until_state(&mut c, TaskState::Ready).await;
+    c.call(answer(&auto.id, Answer::AllowOnce)).await;
+
+    // Elsewhere, main may move: what was approved is still all of it.
+    main_moves(&e, &[("other.txt", "x\n")]);
+    let refused = c.try_call(land(&id, &card.commit)).await;
+    assert_eq!(refused.unwrap_err(), "stale");
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    assert!(auto.is_none(), "it was approved");
+
+    main_moves(&e, &[(path, &flow("old", "old"))]);
+    let refused = c.try_call(land(&id, &card.commit)).await;
+    assert_eq!(refused.unwrap_err(), "stale");
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    let auto = auto.expect("a new automation card");
+    assert!(auto.diff.contains("+a: new"), "{}", auto.diff);
+    let refused = c.try_call(land(&id, &card.commit)).await;
+    assert_eq!(refused.unwrap_err(), "automation");
+}
+
+/// Another change landed on the same lines first. The task says so on a card, a reply gets
+/// main's changes to resolve, and only a resolved merge can land.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_that_conflicts_with_main_is_resolved_by_a_reply() {
+    let e = env(&(a("p1") + r#"{"write": {"path": "out.txt", "content": "task\n"}}"#));
+    start_core(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "both write out.txt")).await).id;
+    let workflow = ".github/workflows/ci.yml";
+    until_state(&mut c, TaskState::NeedsYou).await;
+    main_moves(&e, &[("out.txt", "main\n"), (workflow, "on: push\n")]);
+    allow(&e, &mut c, &id).await;
+    let main = git(&e.repo, &["rev-parse", "HEAD"]);
+    let (files, notes) = conflict_until_ready(&mut sub).await;
+    assert_eq!(files, Some(vec!["out.txt".to_owned()]), "{notes}");
+    assert!(notes.contains("conflicts with main"), "{notes}");
+
+    // A run that leaves the markers commits nothing, and the card is still there.
+    next_run(&e, r#"{"write": {"path": "other.txt", "content": "x\n"}}"#);
+    c.call(reply(&id, "resolve it")).await;
+    let (_, notes) = conflict_until_ready(&mut sub).await;
+    assert!(notes.contains("In conflict:\nout.txt (both"), "{notes}");
+    assert!(notes.contains("conflict markers in out.txt"), "{notes}");
+    let open = cards_in_db(&e.cfg, &id, "conflict");
+    assert_eq!((open.len(), &open[0].1), (1, &None));
+
+    // The next reply takes the merge up, whatever the user has checked out by then.
+    git(&e.repo, &["checkout", "-q", "--detach"]);
+    next_run(&e, r#"{"write": {"path": "other.txt", "content": "y\n"}}"#);
+    c.call(reply(&id, "again")).await;
+    let (_, notes) = conflict_until_ready(&mut sub).await;
+    assert!(notes.contains("In conflict:\nout.txt (both"), "{notes}");
+    git(&e.repo, &["checkout", "-q", "main"]);
+
+    next_run(
+        &e,
+        r#"{"write": {"path": "out.txt", "content": "task and main\n"}}"#,
+    );
+    c.call(reply(&id, "once more")).await;
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    until_state(&mut c, TaskState::Ready).await;
+    // The workflow is main's own: nothing of it lands, so nothing asks to approve it.
+    assert!(auto.is_none() && card.target_commit == main, "{card:?}");
+    assert_eq!(
+        git(&e.repo, &["diff", "--name-only", &main, &card.commit]),
+        "other.txt\nout.txt"
+    );
+    c.call(land(&id, &card.commit)).await;
+    let landed = std::fs::read_to_string(e.repo.join("out.txt")).unwrap();
+    assert_eq!(landed, "task and main\n");
+    assert!(e.repo.join(workflow).exists());
+    assert_ne!(cards_in_db(&e.cfg, &id, "conflict")[0].1, None);
+}
+
+/// A land card whose task conflicts by now gives way to the conflict's card.
+#[tokio::test(flavor = "multi_thread")]
+async fn landing_a_task_that_conflicts_by_now_opens_its_conflict_card() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (_sub, mut c, id, card) = ready_task(&e, "late conflict").await;
+    main_moves(&e, &[("out.txt", "main\n")]);
+    for _ in 0..2 {
+        let refused = c.try_call(land(&id, &card.commit)).await;
+        assert_eq!(refused.unwrap_err(), "conflict");
+        let open = |kind| {
+            let cards = cards_in_db(&e.cfg, &id, kind);
+            cards.iter().filter(|c| c.1.is_none()).count()
+        };
+        assert_eq!((open("land"), open("conflict")), (0, 1));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn automation_changes_are_flagged_and_cant_land() {
     let rec = r#"{"write": {"path": ".github/workflows/ci.yml", "content": "on: push\n"}}

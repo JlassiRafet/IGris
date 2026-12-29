@@ -88,6 +88,8 @@ It also gives the size of the change. The short ids are only for reading: IGris 
 - **Drop** drops the task: nothing lands, and its branch stays;
 - **View diff** shows what git recorded for each commit (full ids, parents, author, committer, dates and full messages; git records these as given, so they don't prove who did the work), then `git diff` from the target commit to the proposed merge, which is exactly what lands. Esc closes it.
 
+**When your branch has changed the same lines**, git can't merge the task by itself, and a card names the files. **Have it resolved** (or any reply) merges your branch into the task's worktree and gives the agent the conflicts to resolve. IGris commits the result as a merge once no conflict markers are left; your check runs on it, and you review it on a new land card.
+
 To decide later, leave the card open. IGris lands only onto a branch (not a detached `HEAD`) that contains the commit the task started from, and only when git can fast-forward to the merge without touching your uncommitted changes. A task that changed nothing shows "nothing to land" with Drop.
 
 **Your check.** Name the command that must pass before a task lands, once per repo:

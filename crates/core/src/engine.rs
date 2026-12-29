@@ -344,6 +344,29 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
             .map_err(|e| e.to_string())?;
         wt
     };
+    let (mut merge, mut unmerged) = (None, None);
+    if reply.is_some() {
+        let (repo, w) = (rec.repo.clone(), wt.clone());
+        let note = match blocking(move || crate::land::merge_target(&repo, &w)).await {
+            Ok(m) => {
+                merge = m;
+                merge.as_ref().map(|m| m.note.clone())
+            }
+            // What an earlier reply left unfinished can be in the way: this one finishes that, and
+            // the conflict's card is there again after it.
+            Err(why) => {
+                unmerged = Some(format!(
+                    "The task conflicts with the branch it lands on, which couldn't be merged \
+                     into its worktree for this reply: {}",
+                    crate::text::clean(&why)
+                ));
+                unmerged.clone()
+            }
+        };
+        if let Some(note) = note {
+            sh.emit(id, TaskEvent::Note(note))?;
+        }
+    }
     sh.set_state(id, TaskState::Running)?;
 
     let (etx, mut erx) = mpsc::channel(256);
@@ -373,8 +396,11 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
         AgentKind::Claude => {
             // The agent's own git starts from what IGris committed, so a reply's agent doesn't
             // see its earlier work as unsaved, or undo it with a restore.
+            let merged = merge.as_ref().map(|m| m.start.clone());
             let start = Worktree {
-                base: rec.final_commit.clone().unwrap_or_else(|| wt.base.clone()),
+                base: merged
+                    .or_else(|| rec.final_commit.clone())
+                    .unwrap_or_else(|| wt.base.clone()),
                 ..wt.clone()
             };
             let (cfg, task, w, model) = (sh.cfg.clone(), rec.id.clone(), start, rec.model.clone());
@@ -420,6 +446,15 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
         l.messages = Some(VecDeque::new());
     }
     let mut sent = prompt.to_owned();
+    if let Some(m) = &merge {
+        sent.push_str(&format!("\n\n{}", m.told));
+    }
+    if let Some(why) = unmerged {
+        sent.push_str(&format!(
+            "\n\n{why}\nIGris tries again on the next reply. Finish what you left undone in those \
+             files; move or remove an ignored file that is in the way if it isn't needed."
+        ));
+    }
     if reply.is_some() {
         let note = match crate::checks::unpassed(sh, rec).await {
             Ok(None) => None,
@@ -537,10 +572,20 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
     };
     // After every run, failed ones too: nothing the agent left may lead a person's git into
     // its repos. If that can't be done, nothing is committed.
-    let path = wt.clone();
-    let removed = blocking(move || igris_workspace::clean_after_run(&path))
-        .await
-        .map_err(|e| format!("the cleanup after the run failed: {e}"))?;
+    let (mut path, repo) = (wt.clone(), rec.repo.clone());
+    let removed = blocking(move || {
+        // The links kept are the user's: those of their commit the task was last built on.
+        path.base = match merge {
+            Some(m) => m.theirs,
+            None => {
+                let tip = igris_workspace::tip(&repo, &path.branch)?;
+                igris_workspace::last_merged(&repo, &path.base, &tip)?
+            }
+        };
+        igris_workspace::clean_after_run(&path)
+    })
+    .await
+    .map_err(|e| format!("the cleanup after the run failed: {e}"))?;
     for p in removed {
         sh.emit(
             id,
@@ -631,7 +676,10 @@ async fn show_land_card(
     task: &str,
     passed: Option<String>,
 ) -> Result<(), String> {
-    if let Err((_, p)) = crate::land::open_card(sh, task, passed).await {
+    if let Err((code, p)) = crate::land::open_card(sh, task, passed).await
+        // A conflict has its own card and note.
+        && code != crate::land::CONFLICT
+    {
         sh.emit(
             task,
             TaskEvent::Note(format!("No land card yet: {} {}", p.what, p.why)),

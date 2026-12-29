@@ -1356,6 +1356,51 @@ pub mod tests {
     }
 
     #[test]
+    fn a_conflict_goes_back_to_the_agent_from_its_card() {
+        let id = "fix-login-9f3c";
+        let mut m = on_task_tab();
+        let ready = summary(id, TaskState::Ready, None, 0);
+        update(&mut m, Msg::from(CoreMsg::Task(ready)));
+        let kind = CardKind::Conflict {
+            target_branch: "main".into(),
+            files: vec!["src/a.rs".into(), "b\u{1b}[2J.rs".into()],
+        };
+        let (task, card) = (id.into(), format!("{id}:9"));
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Card(Card {
+                id: card,
+                task,
+                kind,
+            })),
+        );
+        let shown = crate::cards::visible(&m);
+        let (title, lines) = crate::cards::content(&m, &shown[0]);
+        assert!(title.contains("conflicts with main"), "{title}");
+        assert!(lines.contains(&"  src/a.rs".into()), "{lines:?}");
+        assert!(lines.contains(&"  b\\u{1b}[2J.rs".into()), "{lines:?}");
+        assert_eq!(
+            crate::cards::buttons(&m, &shown[0]),
+            [Button::Resolve, Button::Drop]
+        );
+        ctrl(&mut m, 'n');
+        assert_eq!(key(&mut m, KeyCode::Char('r')), None, "a letter only picks");
+        let text = "Resolve the conflicts with main.";
+        assert_eq!(
+            key(&mut m, KeyCode::Enter),
+            Some(Cmd::Send(ClientMsg::Message {
+                task: id.into(),
+                text: text.into(),
+            }))
+        );
+        assert_eq!(m.logs[id].entries.last().unwrap().text, text);
+        // Out of the way while the agent works on it.
+        let running = summary(id, TaskState::Running, None, 0);
+        update(&mut m, Msg::from(CoreMsg::Task(running)));
+        assert!(crate::cards::visible(&m).is_empty());
+    }
+
+    #[test]
     fn arrows_pick_and_cancel_answers_deny_and_cancel() {
         let mut m = with_cards(vec![perm_card("t-1", 1)]);
         ctrl(&mut m, 'n');

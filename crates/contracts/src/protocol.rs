@@ -10,9 +10,10 @@ use crate::{
     TaskState,
 };
 
-/// 3 since 0.3.0: the `Automation` card, the land card's diff and `TaskSummary.final_commit`.
+/// 4 since 0.5.0: the `Conflict` card.
+/// 3 (0.3.0): the `Automation` card, the land card's diff and `TaskSummary.final_commit`.
 /// 2 (0.2.0): the `Land` card names both sides of the merge.
-pub const PROTO: u32 = 3;
+pub const PROTO: u32 = 4;
 
 /// On the wire the `id` sits beside the message's own fields: `{"id":1,"type":"hello",...}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

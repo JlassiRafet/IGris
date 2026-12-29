@@ -54,15 +54,23 @@ pub enum CardKind {
         view: Box<LandView>,
     },
     /// The separate approval automation changes need before they land (D112). Bound to the
-    /// exact task commit and file list: a different commit or list needs a new card. Approving
+    /// exact task commit, file list and diff: anything else needs a new card. Approving
     /// it lands nothing; `Land` is still its own answer.
     Automation {
         task_commit: String,
+        /// The target's commit.
         base_commit: String,
         /// The flagged paths, in the land card's order.
         files: Vec<String>,
-        /// `git diff <base_commit> <task_commit> -- <files>`, cut to `DIFF_MAX` bytes.
+        /// What lands in them: `git diff <base_commit> <merge> -- <files>`, cut to `DIFF_MAX`
+        /// bytes.
         diff: String,
+    },
+    /// In place of a land card: the task and the branch it would land on changed the same
+    /// things. It takes no answer; a reply to the task has its agent resolve them.
+    Conflict {
+        target_branch: String,
+        files: Vec<String>,
     },
 }
 
