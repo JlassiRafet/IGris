@@ -208,6 +208,7 @@ fn diff_overlay(title: String, diff: &str) -> Overlay {
         title,
         lines: diff.lines().map(clean).collect(),
         top: 0,
+        log: None,
     }
 }
 

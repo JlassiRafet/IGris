@@ -507,3 +507,36 @@ fn a_permission_and_the_land_are_answered_from_their_cards() {
         "approved\n"
     );
 }
+
+/// A command longer than the screen: its actions stay visible, its end can be reached, its log
+/// opens over it, and only a pick and Enter answer it.
+#[test]
+fn a_long_permission_command_is_reviewed_and_denied_in_a_small_terminal() {
+    let command = format!("echo {}THE-END", "x ".repeat(1500));
+    let rec = format!(
+        r#"{{"event": {{"type": "text", "delta": "about to ask\n"}}}}
+{{"event": {{"type": "permission", "id": "p1", "kind": "execute", "command": "{command}", "paths": [], "cwd": ".", "network_hosts": [], "raw": {{}}}}}}
+"#
+    );
+    let mut p = Pty::start(&rec, &[], (ROWS, COLS), false);
+    p.wait_for("ctrl+c twice to quit");
+    p.keys(b"run it\r");
+    p.wait_for("[c] Cancel task");
+    assert!(!p.screen().contains("THE-END"), "{}", p.screen());
+    // Ctrl+N focuses the card; End shows the last line.
+    p.keys(b"\x0e");
+    p.wait_for("tab: log");
+    p.keys(b"\x1b[F");
+    p.wait_for("THE-END");
+    assert!(p.screen().contains("[a] Allow once"), "{}", p.screen());
+    p.keys(b"\t");
+    p.wait_for("about to ask");
+    p.keys(b"\x1b");
+    p.wait_for("wants to run a command");
+    p.keys(b"d\r");
+    let t = Instant::now();
+    while p.screen().contains("wants to run a command") {
+        assert!(t.elapsed() < Duration::from_secs(10), "{}", p.screen());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

@@ -13,7 +13,7 @@ use std::io;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use crossterm::event::Event;
+use crossterm::event::{Event, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
@@ -70,7 +70,12 @@ fn run_loop(version: &'static str, tx: Sender<Msg>, rx: &Receiver<Msg>) -> io::R
         let Ok(msg) = rx.recv() else {
             return Ok(Exit::InputLost);
         };
-        let redraw = !matches!(msg, Msg::Term(Event::Mouse(_)));
+        // Moving the pointer changes nothing; a scroll or a click must show at once.
+        let redraw = !matches!(
+            &msg,
+            Msg::Term(Event::Mouse(e))
+                if matches!(e.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
+        );
         match update(&mut m, msg) {
             Some(Cmd::Exit(e)) => return Ok(e),
             // If the link is gone, it has said so with `CoreGone`.

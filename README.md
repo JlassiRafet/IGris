@@ -53,6 +53,8 @@ $ igris
 
 `igris` opens a full-screen terminal interface and starts IGris's background core if it isn't running. Type what the agent should do in the input line and press Enter. The task runs Claude Code once it is set up (see [Running Claude Code](#running-claude-code)); otherwise it runs the built-in fake agent, which spends no tokens. Home lists every task with its state; each task also gets a tab with its live log (Ctrl+←/→ or Alt+1…9 switch tabs).
 
+On Home, Tab moves between the input and the task list. In the list, ↑/↓ (or Home/End) select a task and Enter opens it; Tab in a task goes back to the list. In a window at least 110 columns wide, the selected task's details and log show beside the list, and PgUp/PgDn scroll that log. Typing in the list goes to the input, so you can always start a new task.
+
 In a running task's tab, type a follow-up and press Enter. The core queues up to 16 messages in order. Each starts a new turn in the same session after the previous turn succeeds. The task log records when a message is queued and when its turn starts. Stopping the task discards any waiting messages.
 
 When the task is Ready, type a reply in its tab to continue it: answer the agent's question, or ask for a change after reading the diff. Claude Code picks up the same conversation in the same worktree, and a new land card shows the whole change. If the reply fails or you stop it, the task is Ready again with the commit it had.
@@ -66,6 +68,8 @@ The agent works in its own git worktree under `.igris/worktrees/` (which IGris a
 1. press Ctrl+N, or click the card, to give it focus (↑/↓ move between cards). Ctrl+N again goes on to the next card; in a task's tab it goes on to the next task that has one;
 2. pick a button with ←/→ or its letter. A letter only picks, and nothing is picked at first;
 3. press Enter to confirm. Esc returns to the input and leaves the card open.
+
+A request too long for the window is cut, and the card's lower border says which lines show. With the card in focus, PgUp/PgDn, Home/End or the mouse wheel scroll it; its buttons always stay on screen. Tab opens the task's log over the screen without answering, and Esc returns to the card.
 
 **Permissions.** When the agent asks before acting, the card shows the request whole: the command or paths, the folder and any network hosts. Its buttons:
 

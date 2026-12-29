@@ -38,7 +38,7 @@ expression: s
 "┃"for this task": this exact request, in this folder, for this task only.                                              ┃"
 "┃                                                                                                                      ┃"
 "┃[a] Allow once  [t] Allow this command for this task  [d] Deny  [c] Cancel task                                       ┃"
-"┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛"
+"┗ tab: log ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛"
 " ▎  Describe a task…                                                                                                    "
 " ▎ Build · fake                                                            repo: /home/me/code/app · host, no isolation "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
