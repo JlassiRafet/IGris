@@ -345,6 +345,17 @@ pub fn installed(dir: &Path) -> io::Result<Srt> {
     if tree_sha256(&modules)? != TREE_SHA256 {
         // Another version names the problem best.
         Srt::at(&modules.join(".bin/srt"))?;
+        // After an upgrade that moves the pin, nobody touched the files.
+        let lock = dir.join("package-lock.json");
+        if fs::symlink_metadata(&lock).is_ok_and(|m| m.is_file())
+            && fs::read(&lock)? != PACKAGE_LOCK.as_bytes()
+        {
+            return Err(refused(format!(
+                "another version of IGris installed the srt in {}, and this one needs newer or \
+                 other packages",
+                dir.display()
+            )));
+        }
         return Err(refused(format!(
             "the files in {} aren't the files npm installs for srt {VERSION}: something \
              changed, removed or added them",
