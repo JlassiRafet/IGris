@@ -2516,6 +2516,9 @@ async fn stopping_a_waiting_parent_stops_its_child() {
     c.call(ClientMsg::Stop { task: id.clone() }).await;
     until_task(&mut c, &id, TaskState::Stopped).await;
     until_task(&mut c, &child, TaskState::Stopped).await;
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    // Nobody decided on the parent yet, so unfinished work stays, as its own does.
+    assert!(store.task(&child).unwrap().worktree.unwrap().exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2564,6 +2567,32 @@ async fn a_failed_or_stopped_child_is_reported_as_such() {
     let events = events_until(&mut sub, |t, ev| t == id && *ev == ready).await;
     let told = said(&events, &id).concat();
     assert!(told.contains("stopped"), "{told}");
+}
+
+/// A stopped child keeps its unfinished files, as any stopped task does, until its parent is
+/// dropped or landed: nobody could remove them after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_childs_files_go_when_its_parent_is_dropped() {
+    let e = env(&parent(&format!("{DELEGATE}\n{AWAIT}")));
+    let (mut sub, mut c, id) = start_parent(&e, "{\"sleep_ms\": 60000}\n").await;
+    let running = TaskEvent::State(TaskState::Running);
+    let events = events_until(&mut sub, |t, ev| t != id && *ev == running).await;
+    let child = events.last().unwrap().0.clone();
+    c.call(ClientMsg::Stop {
+        task: child.clone(),
+    })
+    .await;
+    let ready = TaskEvent::State(TaskState::Ready);
+    events_until(&mut sub, |t, ev| t == id && *ev == ready).await;
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    let files = store.task(&child).unwrap().worktree.unwrap();
+    assert!(files.exists());
+
+    c.call(ClientMsg::Drop { task: id.clone() }).await;
+    until_task(&mut c, &id, TaskState::Dropped).await;
+    assert!(!files.exists(), "the stopped child's worktree is left");
+    // How it ended stays on record.
+    until_task(&mut c, &child, TaskState::Stopped).await;
 }
 
 /// The last core died after the parent ended and before its child did.
