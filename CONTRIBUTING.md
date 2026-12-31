@@ -18,5 +18,7 @@ cargo test --workspace --locked
 
 The sandbox tests need the pinned sandbox runtime: run `npm ci --ignore-scripts` in `crates/sandbox/srt` first.
 
+[RELEASING.md](RELEASING.md) describes how a release is made.
+
 ## License
 IGris is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
