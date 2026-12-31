@@ -146,7 +146,8 @@ pub(crate) async fn stop_all(sh: &Arc<Shared>, parent: &str) {
 }
 
 /// Once a task has ended, its finished children end too: Landed with a parent that landed, else
-/// Dropped. The caller holds `landing`.
+/// Dropped. The files of one that was stopped or failed go when you land or drop the parent;
+/// while it is only stopped, they stay like its own. The caller holds `landing`.
 pub(crate) async fn settle(sh: &Arc<Shared>, parent: &str) {
     let state = sh.store().task(parent).map(|t| t.state);
     let Ok(state) = state else { return };
@@ -157,14 +158,23 @@ pub(crate) async fn settle(sh: &Arc<Shared>, parent: &str) {
         TaskState::Landed => (TaskState::Landed, "landed"),
         _ => (TaskState::Dropped, "ended without landing"),
     };
+    let decided = matches!(state, TaskState::Landed | TaskState::Dropped);
     let children = sh.store().children(parent).unwrap_or_default();
-    for c in children.iter().filter(|c| c.state == TaskState::Ready) {
-        let mut note = format!("Closed: its parent task {parent} {how}.");
+    for c in &children {
+        let ready = c.state == TaskState::Ready;
+        let left = is_end_state(c.state) && c.worktree.as_ref().is_some_and(|w| w.exists());
+        if !ready && !(decided && left) {
+            continue;
+        }
+        let what = if ready { "Closed" } else { "Files removed" };
+        let mut note = format!("{what}: its parent task {parent} {how}.");
         if let Err(why) = crate::engine::clean_up(sh, c).await {
             note.push_str(&format!(" Its files couldn't all be removed: {why}"));
         }
         let _ = sh.emit(&c.id, TaskEvent::Note(note));
-        let _ = sh.set_state(&c.id, to);
+        if ready {
+            let _ = sh.set_state(&c.id, to);
+        }
     }
 }
 
