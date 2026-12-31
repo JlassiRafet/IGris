@@ -4,7 +4,7 @@
 
 IGris is a local-first command center for coding agents, written in Rust. It runs, watches and reviews agents such as Claude Code, Codex and ACP-compatible agents from one terminal interface.
 
-> **Status: pre-alpha.** Version 0.4.0 runs Claude Code on Linux inside each task's sandbox, brings its permission requests to you as cards, and lands its work locally on your yes. A built-in fake agent still runs anywhere, without tokens.
+> **Status: pre-alpha.** Version 0.5.0 runs Claude Code on Linux inside each task's sandbox, lets it hand parts of a task to child tasks, runs your own check on the merge, and lands its work locally on your yes. A built-in fake agent still runs anywhere, without tokens.
 
 ## What it aims to do
 - **Run each task in its own boundary.** Every agent gets its own git worktree and a per-task sandbox: a private home and temp directories, its task workspace and the system resources it is allowed, and network only to the hosts it needs. Unrelated files, credentials and processes on your machine, and other tasks, are restricted.
@@ -33,13 +33,13 @@ If it doesn't print the version you installed, another `igris` comes earlier on 
 
 `igris doctor` checks what IGris needs to run agents and prints each ✗ with its fix. In a terminal it offers to install the sandbox runtime (srt) with npm; it installs nothing unless you answer y.
 
-**Upgrading from 0.3.0.** A 0.3.0 core still running would keep running your tasks, and it can't run Claude Code. Stop it before you start the new `igris` (its running tasks stop too; finished tasks, cards and their branches are kept):
+**Upgrading from 0.4.0 or older.** An older core and this version refuse each other. Stop the old core first (its running tasks stop too; finished tasks, cards and their branches are kept):
 
 ```sh
 pkill -f "igris core"
 ```
 
-then run `igris` again, and it starts a 0.4.0 core. Coming from 0.2.0, do the same: a 0.2.0 core and a newer `igris` refuse each other.
+Then run `igris doctor` and answer y to update the sandbox runtime, and start `igris` again. The new core upgrades IGris's database, which older versions then can't open; copy `~/.local/share/igris` first if you may want to go back.
 
 To install by hand instead, download your platform's archive and `sha256.sum` from the [releases page](https://github.com/JlassiRafet/IGris/releases), check the archive against `sha256.sum`, and put the `igris` binary from the archive on your `PATH`.
 
