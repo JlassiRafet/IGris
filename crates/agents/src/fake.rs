@@ -7,6 +7,8 @@
 //! - Replay starts at the first `Prompt`.
 //! - A `Permission` event waits for the matching `Answer`. Allow continues; Deny emits a
 //!   `Text` saying so and skips the step after the permission (the action it guarded).
+//! - A `Delegate` or `AwaitChild` event waits for its `Reply` and says it as `Text`. The `child` of
+//!   an `AwaitChild` can be `1`, `2`, …: the children this replay started, in order.
 //! - `Stop` during a turn gives `TurnEnded { Interrupted }`, then `Exited`.
 //! - A recording that doesn't end its turn gets `TurnEnded { Completed }`.
 
@@ -137,7 +139,7 @@ async fn wait_prompt(rx: &mut Receiver<AgentCommand>) -> Option<()> {
         match rx.recv().await? {
             AgentCommand::Prompt(_) => return Some(()),
             AgentCommand::Stop => return None,
-            AgentCommand::Answer { .. } => {}
+            AgentCommand::Answer { .. } | AgentCommand::Reply { .. } => {}
         }
     }
 }
@@ -153,6 +155,7 @@ async fn replay(
     let send = |e: AgentEvent| async { tx.send(e).await.map_err(|_| Halt::Gone) };
     let mut ended = false;
     let mut skip_next = false;
+    let mut children = Vec::new();
     for step in steps {
         if let Ok(cmd) = rx.try_recv() {
             during_replay(Some(cmd), &mut pending)?;
@@ -194,6 +197,29 @@ async fn replay(
                     }
                 }
             }
+            Step::Event(AgentEvent::Delegate { request_id, text }) => {
+                send(AgentEvent::Delegate {
+                    request_id: request_id.clone(),
+                    text: text.clone(),
+                })
+                .await?;
+                let (ok, delta) = wait_reply(rx, request_id, &mut pending).await?;
+                if ok {
+                    children.push(delta.clone());
+                }
+                send(AgentEvent::Text { delta }).await?;
+            }
+            Step::Event(AgentEvent::AwaitChild { request_id, child }) => {
+                let nth = child.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                let child = nth.and_then(|n| children.get(n)).unwrap_or(child);
+                send(AgentEvent::AwaitChild {
+                    request_id: request_id.clone(),
+                    child: child.clone(),
+                })
+                .await?;
+                let (_, delta) = wait_reply(rx, request_id, &mut pending).await?;
+                send(AgentEvent::Text { delta }).await?;
+            }
             Step::Event(AgentEvent::Exited { code }) => return Err(Halt::Exited(*code)),
             Step::Event(e) => {
                 ended |= matches!(e, AgentEvent::TurnEnded { .. });
@@ -222,9 +248,26 @@ fn during_replay(cmd: Option<AgentCommand>, pending: &mut usize) -> Result<(), H
     match cmd {
         Some(AgentCommand::Stop) | None => return Err(Halt::Stopped),
         Some(AgentCommand::Prompt(_)) => *pending += 1,
-        Some(AgentCommand::Answer { .. }) => {}
+        Some(AgentCommand::Answer { .. } | AgentCommand::Reply { .. }) => {}
     }
     Ok(())
+}
+
+async fn wait_reply(
+    rx: &mut Receiver<AgentCommand>,
+    id: &str,
+    pending: &mut usize,
+) -> Result<(bool, String), Halt> {
+    loop {
+        match rx.recv().await {
+            Some(AgentCommand::Reply {
+                request_id,
+                ok,
+                text,
+            }) if request_id == id => return Ok((ok, text)),
+            cmd => during_replay(cmd, pending)?,
+        }
+    }
 }
 
 async fn wait_answer(
@@ -253,7 +296,7 @@ async fn idle(rx: &mut Receiver<AgentCommand>, tx: &Sender<AgentEvent>) -> Optio
                     })
                     .await;
             }
-            Some(AgentCommand::Answer { .. }) => {}
+            Some(AgentCommand::Answer { .. } | AgentCommand::Reply { .. }) => {}
             Some(AgentCommand::Stop) | None => return Some(0),
         }
     }

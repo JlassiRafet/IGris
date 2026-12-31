@@ -17,6 +17,7 @@ fn new_task(id: &str, agent: AgentKind) -> NewTask {
         model: Some("haiku".into()),
         tier: Some(Tier::Light),
         created_at: T0.into(),
+        parent: None,
     }
 }
 
@@ -313,7 +314,7 @@ fn unknown_user_version_is_an_error() {
     match Store::open(&db(&dir)) {
         Err(StoreError::UnknownVersion {
             found: 99,
-            known: 1,
+            known: 2,
         }) => {}
         Err(e) => panic!("wrong error: {e}"),
         Ok(_) => panic!("opened a database from a newer IGris"),
@@ -384,4 +385,32 @@ fn database_files_are_owner_only() {
             .mode();
         assert_eq!(mode & 0o777, 0o600, "{f}");
     }
+}
+
+#[test]
+fn a_database_from_before_child_tasks_keeps_its_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db(&dir);
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(include_str!("../migrations/0001.sql"))
+        .unwrap();
+    old.execute_batch(
+        r#"INSERT INTO repos (id, path) VALUES (1, '/r/app');
+           INSERT INTO tasks (id, repo_id, text, mode_sent, agent, state, created_at, updated_at)
+           VALUES ('old-0001', 1, 'Old', 'build', '{"type":"fake"}', 'ready', 'T', 'T');
+           PRAGMA user_version = 1;"#,
+    )
+    .unwrap();
+    drop(old);
+
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.task("old-0001").unwrap().parent, None);
+    let mut child = new_task("child-0002", AgentKind::Fake);
+    child.parent = Some(("old-0001".into(), "c0ffee".into()));
+    s.insert_task(&child).unwrap();
+    let children = s.children("old-0001").unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].parent.as_deref(), Some("old-0001"));
+    assert_eq!(children[0].base_commit.as_deref(), Some("c0ffee"));
+    assert!(s.children("child-0002").unwrap().is_empty());
 }
