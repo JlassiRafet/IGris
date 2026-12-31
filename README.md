@@ -8,7 +8,7 @@ IGris is a local-first command center for coding agents, written in Rust. It run
 
 ## What it aims to do
 - **Run each task in its own boundary.** Every agent gets its own git worktree and a per-task sandbox: a private home and temp directories, its task workspace and the system resources it is allowed, and network only to the hosts it needs. Unrelated files, credentials and processes on your machine, and other tasks, are restricted.
-- **Keep you in charge.** An agent edits and manages files in its own copy of your repo, and asks before it runs any other command that does more than read; IGris shows you the exact action. An agent never lands its own work: you review the whole change first.
+- **Keep you in charge.** An agent works in its own copy of your repo: it edits files and runs commands there without asking, and the sandbox limits what they can reach. Anything else it asks for comes to you with the exact action. An agent never lands its own work: you review the whole change first.
 - **Check claims against facts.** IGris runs the check you name on each task's commit and reports what it verified itself, separately from what the agent says.
 - **Stay on your machine.** IGris runs locally and collects no telemetry; it sends nothing off the machine unless you turn it on. Agents talk to the providers you configure, limited by the task's network policy.
 
@@ -20,6 +20,8 @@ IGris runs on Linux (x86_64) and macOS (Apple silicon). Install the latest relea
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/JlassiRafet/IGris/releases/latest/download/igris-installer.sh | sh
 ```
+
+On Linux it picks a build for your system's glibc, or a static one if glibc is too old or missing. It needs `curl`, `tar` and `xz`.
 
 The installer checks the archive's SHA-256, puts `igris` in `$CARGO_HOME/bin` (`~/.cargo/bin` by default) and adds that folder to your `PATH`; set `IGRIS_NO_MODIFY_PATH=1` to leave your shell profile alone. Open a new terminal, then check it:
 
@@ -58,6 +60,10 @@ In a running task's tab, type a follow-up and press Enter. The core queues up to
 When the task is Ready, type a reply in its tab to continue it: answer the agent's question, or ask for a change after reading the diff. Claude Code picks up the same conversation in the same worktree, and a new land card shows the whole change. If the reply fails or you stop it, the task is Ready again with the commit it had.
 
 The agent works in its own git worktree under `.igris/worktrees/` (which IGris adds to `.git/info/exclude`), and IGris commits its change to a new branch. Your checkout is left as it was until you land.
+
+**Child tasks.** Claude Code can hand separate parts of a task to other agents that work at the same time; ask for it, or let it decide. Each part becomes a child task with its own worktree, sandbox and log, which Home shows as `working · for <parent task>`. A child starts from the commit its parent started from. When it is done, the parent's agent gets its report and a patch, applies what it wants, and answers for the whole: a child never lands by itself, and you review one change, the parent's. Children's permission requests come to you like any other. A task can start up to 8 children, and a child can't start its own. Children still at work when their parent's run ends are stopped, and finished ones close when the parent lands or is dropped.
+
+Two agents work at a time and more wait their turn; one that waits for its child leaves its place to it.
 
 **Don't run git inside a task's worktree.** Its files are the agent's, and an agent can leave a repo there whose settings run commands when you run git in that folder. IGris's own git never reads them, and after each run IGris removes the repos it finds, but that is best effort. Look at a task's changes through IGris (or `git log -p igris/<task>` in your own checkout), and consider `git config --global safe.bareRepository explicit`.
 
@@ -140,7 +146,7 @@ Anywhere else, `/model` says why Claude Code isn't offered, and new tasks run th
 2. **Run `igris doctor` in a terminal.** It checks bubblewrap, socat, ripgrep, bash, which, Node.js, git, user namespaces, the runtime folder, Claude Code and its version, and the sign-in. It offers to install srt 0.0.83 into IGris's data folder with `npm ci` from the lockfile built into `igris`; answer y.
 3. **Open `igris` in your repo.** Claude Code is the agent for new tasks when it is offered. Type `/model` and press Enter to see the agents and pick one.
 
-Inside the sandbox Claude Code can write only to its task's worktree and its own private home, and reach only api.anthropic.com, claude.ai and platform.claude.com. Within its worktree it works without asking: it edits files, runs commands Claude Code itself recognizes as only reading, such as `ls` or `git status`, and manages files with commands such as `mkdir`, `rm`, `mv`, `cp` and `sed`. All of that is in the diff you review before anything lands. Anything else comes to you as a card: other commands, paths outside the worktree, and files Claude Code protects, such as `.git` and `.claude`. Before each launch IGris checks the task's sandbox with its own probe: if the sandbox can't be set up or the check fails, Claude Code doesn't start and the task says why. A Claude Code task uses your own Claude plan or account.
+Inside the sandbox Claude Code can write only to its task's worktree and its own private home, and reach only api.anthropic.com, claude.ai and platform.claude.com. It edits files in its worktree and runs commands, such as your build and tests, without asking: the sandbox, not a card, limits what a command can reach, and the diff you review before anything lands shows what changed in the worktree. The rest comes to you as a card, such as editing a file outside the worktree, or changing files Claude Code protects, such as `.git` and `.claude`. The sandbox's own limits hold even after you allow one: a repo's `.claude` folder stays read-only. Before each launch IGris checks the task's sandbox with its own probe: if the sandbox can't be set up or the check fails, Claude Code doesn't start and the task says why. A Claude Code task uses your own Claude plan or account.
 
 Claude Code currently runs in Build mode. The fake agent also offers Plan, Ask, and Review for read-only demos.
 

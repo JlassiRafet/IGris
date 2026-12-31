@@ -1,7 +1,9 @@
 //! A task's live log, built from its events. Every agent or repo string goes through
 //! `igris_core::text::clean`, the one sanitizer, before it is stored.
 
-use igris_contracts::{AgentEvent, CheckState, TaskEvent, TaskState, ToolKind, TurnOutcome};
+use igris_contracts::{
+    AgentEvent, CheckState, TaskEvent, TaskState, TaskSummary, ToolKind, TurnOutcome,
+};
 use igris_core::text::clean;
 
 use crate::view::{overall_words, words};
@@ -94,12 +96,12 @@ impl Log {
 
     /// Words the Ready step as the row does, from the task's latest summary, whichever of the
     /// two arrives first.
-    pub fn ready_commit(&mut self, has_commit: bool) {
+    pub fn ready_as(&mut self, s: &TaskSummary) {
         if let Some(e) = self.ready.and_then(|i| self.entries.get_mut(i)) {
-            e.text = if has_commit {
-                "── ready to land ──"
-            } else {
-                "── ready · nothing to land ──"
+            e.text = match (&s.parent, &s.final_commit) {
+                (Some(_), _) => "── done · back to its parent ──",
+                (None, Some(_)) => "── ready to land ──",
+                (None, None) => "── ready · nothing to land ──",
             }
             .into();
         }
@@ -155,6 +157,9 @@ impl Log {
             AgentEvent::Started { .. }
             | AgentEvent::Usage { .. }
             | AgentEvent::Permission(_)
+            // The core's own notes say which child task it is.
+            | AgentEvent::Delegate { .. }
+            | AgentEvent::AwaitChild { .. }
             | AgentEvent::Text { .. } => {}
         }
     }

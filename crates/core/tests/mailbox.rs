@@ -15,6 +15,7 @@ use igris_core::mailbox::{Incoming, Mailbox, REQUEST_MAX};
 fn request(id: &str) -> String {
     serde_json::to_string(&MailRequest {
         id: id.into(),
+        ask: Default::default(),
         tool_name: "Bash".into(),
         input: serde_json::json!({"command": "ls"}),
         created_at: "2026-12-19T00:00:00.000Z".into(),

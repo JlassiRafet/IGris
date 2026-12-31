@@ -692,3 +692,34 @@ fn a_merge_that_keeps_the_tasks_side_is_still_committed() {
     assert_eq!(tree(&r, &done).unwrap(), tree(&r, &ours).unwrap());
     assert!(is_ancestor(&r, &theirs, &done).unwrap());
 }
+
+/// What a parent task's agent gets of its child's work.
+#[test]
+fn a_patch_carries_any_change_whatever_the_users_diff_settings() {
+    let (t, r, _) = repo();
+    fs::write(r.join("old name.txt"), "same\n".repeat(20)).unwrap();
+    let base = commit_main(&r, "crlf.txt", "one\r\ntwo\r\n");
+    fs::write(r.join("bin"), [0u8, 159, 146, 150, 10, 0]).unwrap();
+    fs::write(r.join("latin.txt"), b"caf\xe9\n").unwrap();
+    fs::write(r.join("no-newline"), "end").unwrap();
+    fs::rename(r.join("old name.txt"), r.join("new name.txt")).unwrap();
+    fs::set_permissions(r.join("a.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    let to = commit_main(&r, "crlf.txt", "one\r\nthree\r\n");
+    for (key, value) in [
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("color.ui", "always"),
+        ("diff.external", "false"),
+        ("diff.context", "0"),
+    ] {
+        sh_git(&r, &["config", key, value]);
+    }
+    let file = t.path().join("child.patch");
+    fs::write(&file, patch(&r, &base, &to).unwrap()).unwrap();
+
+    let wt = create_at(&r, "t-0001", &base).unwrap();
+    assert_eq!(wt.base, base);
+    sh_git(&wt.path, &["apply", "--index", file.to_str().unwrap()]);
+    let tree = sh_git(&wt.path, &["write-tree"]);
+    assert_eq!(tree, sh_git(&r, &["rev-parse", &format!("{to}^{{tree}}")]));
+}

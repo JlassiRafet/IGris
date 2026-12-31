@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use igris_agents::claude;
 use igris_contracts::{
-    AgentCommand, AgentError, AgentEvent, AgentHandle, Answer, Problem, Secrets, TurnOutcome,
-    Worktree,
+    AgentCommand, AgentError, AgentEvent, AgentHandle, Answer, MailAsk, MailRequest, Problem,
+    Secrets, TurnOutcome, Worktree,
 };
 use igris_sandbox::paths::Root;
 use igris_sandbox::probe::{self, Canaries, Outcome, Report};
@@ -32,6 +32,10 @@ const GRACE: Duration = Duration::from_secs(2);
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 /// How often the mailbox is scanned when file notifications are missed.
 const POLL: Duration = Duration::from_millis(200);
+/// How long Claude waits on one call to IGris, about 24 days: the most a JavaScript timer
+/// takes. Without it Claude Code gives up a call that says nothing for 30 minutes, and the user
+/// or a child task can take longer.
+const MCP_WAIT_MS: u32 = i32::MAX as u32;
 /// The most of Claude's stderr kept to explain a failure.
 const STDERR_TAIL: usize = 4096;
 
@@ -140,6 +144,7 @@ pub(crate) fn prepare(
     wt: &Worktree,
     model: Option<&str>,
     resume: Option<&str>,
+    delegate: bool,
 ) -> Result<Launch, String> {
     os_supported(Os::current())?;
     cfg.paths.srt_sockets_fit(task.len()).map_err(|len| {
@@ -239,17 +244,32 @@ pub(crate) fn prepare(
             "srt.json",
         )
         .map_err(io("the sandbox settings"))?;
+    let mut serve = vec![
+        "mcp-approve".into(),
+        "--mailbox".into(),
+        json!(mailbox.dir()),
+    ];
+    if delegate {
+        serve.push("--delegate".into());
+    }
     let mcp = json!({"mcpServers": {"igris": {
         "type": "stdio",
         "command": igris,
-        "args": ["mcp-approve", "--mailbox", mailbox.dir()],
+        "args": serve,
+        "timeout": MCP_WAIT_MS,
     }}})
     .to_string();
-    let args = claude::args(model, igris_contracts::DEFAULT_MAX_TURNS, &mcp, resume)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(OsString::from)
-        .collect();
+    let args = claude::args(
+        model,
+        igris_contracts::DEFAULT_MAX_TURNS,
+        &mcp,
+        resume,
+        delegate,
+    )
+    .map_err(|e| e.to_string())?
+    .into_iter()
+    .map(OsString::from)
+    .collect();
     let backend = match policy.os {
         Os::Linux => "bubblewrap, Linux",
         Os::Macos => "Seatbelt, macOS",
@@ -493,6 +513,24 @@ pub(crate) fn spawn(
     AgentHandle { commands }
 }
 
+/// What a request in the mailbox asks the engine for.
+fn asked(r: MailRequest, worktree: &Path) -> AgentEvent {
+    let field = |name: &str| r.input[name].as_str().unwrap_or_default().to_owned();
+    match r.ask {
+        MailAsk::Permission => {
+            AgentEvent::Permission(claude::request(&r.id, &r.tool_name, &r.input, worktree))
+        }
+        MailAsk::Delegate => AgentEvent::Delegate {
+            text: field("task"),
+            request_id: r.id,
+        },
+        MailAsk::ChildResult => AgentEvent::AwaitChild {
+            child: field("child"),
+            request_id: r.id,
+        },
+    }
+}
+
 async fn write_prompt(
     stdin: &mut Option<tokio::process::ChildStdin>,
     text: &str,
@@ -521,7 +559,7 @@ async fn run(
     let prompt = loop {
         match rx.recv().await {
             Some(AgentCommand::Prompt(p)) => break p,
-            Some(AgentCommand::Answer { .. }) => {}
+            Some(AgentCommand::Answer { .. } | AgentCommand::Reply { .. }) => {}
             Some(AgentCommand::Stop) | None => {
                 let _ = tx.send(AgentEvent::Exited { code: None }).await;
                 return;
@@ -640,8 +678,7 @@ async fn run(
             }
             Some(inc) = watch.incoming.recv() => {
                 if let Incoming::Request { request, .. } = inc {
-                    let req = claude::request(&request.id, &request.tool_name, &request.input, &l.worktree);
-                    let _ = tx.send(AgentEvent::Permission(req)).await;
+                    let _ = tx.send(asked(request, &l.worktree)).await;
                 }
             }
             cmd = rx.recv() => match cmd {
@@ -654,6 +691,9 @@ async fn run(
                         }
                     };
                     let _ = watch.answer(&request_id, allow, message);
+                }
+                Some(AgentCommand::Reply { request_id, ok, text }) => {
+                    let _ = watch.answer(&request_id, ok, Some(text));
                 }
                 Some(AgentCommand::Prompt(_)) => break Some("unexpected prompt outside the task queue".into()),
                 Some(AgentCommand::Stop) | None => {
@@ -1077,7 +1117,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
     /// Runs one turn, answering the request with `answer`; returns the agent's text and how
     /// the turn ended.
     async fn turn(s: &Setup, task: &str, answer: Answer) -> (String, Vec<AgentEvent>) {
-        let mut launch = prepare(&s.cfg, &s.host, task, &s.wt, None, None).unwrap();
+        let mut launch = prepare(&s.cfg, &s.host, task, &s.wt, None, None, false).unwrap();
         launch
             .env
             .push(("OUTSIDE_TARGET".into(), s.root.join("repo/README").into()));
@@ -1122,6 +1162,38 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
             }
         }
         (text, events)
+    }
+
+    #[test]
+    fn only_a_permission_request_becomes_a_card() {
+        let ask = |ask, input| {
+            let r = MailRequest {
+                id: "r1".into(),
+                ask,
+                tool_name: "Bash".into(),
+                input,
+                created_at: String::new(),
+            };
+            asked(r, Path::new("/w"))
+        };
+        let AgentEvent::Permission(p) = ask(MailAsk::Permission, json!({"command": "ls"})) else {
+            panic!("a permission must ask the user")
+        };
+        assert_eq!(p.command.as_deref(), Some("ls"));
+        assert_eq!(
+            ask(MailAsk::Delegate, json!({"task": "Write it"})),
+            AgentEvent::Delegate {
+                request_id: "r1".into(),
+                text: "Write it".into()
+            }
+        );
+        assert_eq!(
+            ask(MailAsk::ChildResult, json!({"child": "c-1"})),
+            AgentEvent::AwaitChild {
+                request_id: "r1".into(),
+                child: "c-1".into()
+            }
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1178,7 +1250,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
         let Some(s) = setup("t3-claude") else { return };
         let login = PathBuf::from(s.host.claude_config_dir.clone().unwrap());
         fs::write(login.join("CLAUDE.md"), "# memory\n").unwrap();
-        let launch = prepare(&s.cfg, &s.host, "t3-claude", &s.wt, None, None).unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t3-claude", &s.wt, None, None, false).unwrap();
         let cfg = launch.policy.home.join(claude::CONFIG);
         let before = |n: &str| {
             fs::symlink_metadata(cfg.join(n))
@@ -1263,7 +1335,7 @@ echo done"#;
     #[tokio::test(flavor = "multi_thread")]
     async fn the_worktrees_git_link_resolves_and_the_users_repo_stays_hidden() {
         let Some(s) = setup("t5-claude") else { return };
-        let launch = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None, None).unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None, None, false).unwrap();
         let host_git = s.root.join("repo/.git");
         let record = host_git.join("worktrees/t5-claude");
         let script = r#"link=$(sed 's/^gitdir: //' .git)
@@ -1397,7 +1469,7 @@ echo done"#;
         let refused = |named: &Path| {
             let named = named.to_str().unwrap();
             git(&repo, &["config", "igris.read", named]);
-            prepare(&s.cfg, &s.host, "t17-claude", &s.wt, None, None)
+            prepare(&s.cfg, &s.host, "t17-claude", &s.wt, None, None, false)
                 .err()
                 .expect(named)
         };
@@ -1432,7 +1504,7 @@ echo done"#;
         let Some(mut s) = setup("t4-claude") else {
             return;
         };
-        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None, None).unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None, None, false).unwrap();
         assert!(
             launch
                 .record
@@ -1446,7 +1518,7 @@ echo done"#;
         fs::write(&newer, "#!/bin/bash\necho '2.1.400 (Claude Code)'\n").unwrap();
         fs::set_permissions(&newer, fs::Permissions::from_mode(0o755)).unwrap();
         s.host.claude = Some(newer);
-        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None, None).unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None, None, false).unwrap();
         assert!(
             launch
                 .record
@@ -1466,7 +1538,7 @@ echo done"#;
     #[test]
     fn another_settings_file_in_the_config_folder_fails_the_run() {
         let Some(s) = setup("t6-claude") else { return };
-        prepare(&s.cfg, &s.host, "t6-claude", &s.wt, None, None).unwrap();
+        prepare(&s.cfg, &s.host, "t6-claude", &s.wt, None, None, false).unwrap();
         let config = task_dir(&s.cfg, "t6-claude")
             .join("home")
             .join(claude::CONFIG);
@@ -1480,11 +1552,26 @@ echo done"#;
         assert_eq!(config_intact(&s.cfg, &s.host, "t6-claude"), Ok(()));
     }
 
+    /// Claude Code gives up a call to a local MCP server that says nothing for 30 minutes, and
+    /// a permission waits for the user in such a call, unless the server's own `timeout` is longer.
+    #[test]
+    fn a_permission_can_wait_for_the_user_for_days() {
+        let Some(s) = setup("t18-claude") else { return };
+        let launch = prepare(&s.cfg, &s.host, "t18-claude", &s.wt, None, None, false).unwrap();
+        let after = |flag: &str| {
+            let i = launch.args.iter().position(|a| a == flag).unwrap();
+            launch.args[i + 1].to_str().unwrap().to_owned()
+        };
+        let mcp: serde_json::Value = serde_json::from_str(&after("--mcp-config")).unwrap();
+        let wait = mcp["mcpServers"]["igris"]["timeout"].as_u64();
+        assert!(wait.is_some_and(|ms| ms >= 7 * 24 * 3_600_000), "{mcp}");
+    }
+
     #[test]
     fn a_task_folder_the_agent_locked_is_still_removed_and_prepared_again() {
         use std::os::unix::fs::PermissionsExt;
         let Some(s) = setup("t7-claude") else { return };
-        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None, None).unwrap();
+        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None, None, false).unwrap();
         let home = task_dir(&s.cfg, "t7-claude").join("home");
         // What an agent can do to its own home: lock a folder in it, its config, the home.
         fs::create_dir_all(home.join("junk/x")).unwrap();
@@ -1492,7 +1579,7 @@ echo done"#;
             fs::set_permissions(&d, fs::Permissions::from_mode(0o0)).unwrap();
         }
         // The next launch starts from a fresh home.
-        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None, None).unwrap();
+        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None, None, false).unwrap();
         assert!(home.join(claude::CONFIG).join("settings.json").is_file());
         assert!(!home.join("junk").exists());
         // And a drop or land removes it all.
@@ -1523,7 +1610,7 @@ echo done"#;
             .unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
             s.host.claude = Some(bin);
-            let _ = prepare(&s.cfg, &s.host, "t16-claude", &s.wt, None, None);
+            let _ = prepare(&s.cfg, &s.host, "t16-claude", &s.wt, None, None, false);
             let pid = fs::read_to_string(&pid).unwrap();
             let pid = pid.trim();
             let t = std::time::Instant::now();
@@ -1552,7 +1639,7 @@ echo done"#;
             fs::write(&older, format!("#!/bin/bash\necho '{v} (Claude Code)'\n")).unwrap();
             fs::set_permissions(&older, fs::Permissions::from_mode(0o755)).unwrap();
             s.host.claude = Some(older);
-            let Err(e) = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None, None) else {
+            let Err(e) = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None, None, false) else {
                 panic!("launched Claude Code {v}");
             };
             assert!(e.contains(why), "{v}: {e}");
@@ -1604,7 +1691,7 @@ echo done"#;
     /// A prepared launch whose `igris` is this test binary, so the policy lets it run inside.
     fn launch_for_check(s: &mut Setup, task: &str) -> Launch {
         s.host.igris = probe().0;
-        prepare(&s.cfg, &s.host, task, &s.wt, None, None).unwrap()
+        prepare(&s.cfg, &s.host, task, &s.wt, None, None, false).unwrap()
     }
 
     /// The check's canaries, as files that may be left on the host.
@@ -1852,13 +1939,13 @@ echo done"#;
             .join("node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js");
         let text = fs::read_to_string(&cli).unwrap();
         fs::write(&cli, format!("{text}\n// changed\n")).unwrap();
-        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None, None) else {
+        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None, None, false) else {
             panic!("launched a changed srt");
         };
         assert!(why.contains("igris doctor"), "{why}");
 
         fs::remove_dir_all(s.cfg.paths.srt()).unwrap();
-        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None, None) else {
+        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None, None, false) else {
             panic!("launched without srt");
         };
         assert!(why.contains("igris doctor"), "{why}");
