@@ -35,8 +35,9 @@ fn installed() -> Option<Srt> {
         eprintln!("skipped: the pinned srt is not installed (npm ci in crates/sandbox/srt)");
         return None;
     }
-    if fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-        .is_ok_and(|v| v.trim() == "1")
+    if std::env::var_os("IGRIS_TEST_SANDBOX").is_none()
+        && fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .is_ok_and(|v| v.trim() == "1")
     {
         eprintln!("skipped: AppArmor limits user namespaces here, so srt can't run");
         return None;

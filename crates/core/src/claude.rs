@@ -1048,8 +1048,9 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
             );
             return None;
         }
-        if fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-            .is_ok_and(|v| v.trim() == "1")
+        if std::env::var_os("IGRIS_TEST_SANDBOX").is_none()
+            && fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+                .is_ok_and(|v| v.trim() == "1")
         {
             return None;
         }

@@ -26,15 +26,33 @@ jobs:
           node-version: 24
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: crates/sandbox/srt
-      # srt's Linux tools. Changes nothing about AppArmor: on ubuntu-latest the system's
-      # user-namespace limit stays on and the tests check that srt then refuses and runs
-      # nothing; ubuntu-22.04 has no such limit and runs every test inside srt.
+      # srt's Linux tools. ubuntu-22.04 has no AppArmor limit on user namespaces; ubuntu-latest
+      # has it, see below.
       - name: srt's Linux tools
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -q && sudo apt-get install -yq bubblewrap socat ripgrep
           echo "bwrap $(bwrap --version); apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
       - run: cargo build --workspace --locked
+      # ubuntu-latest: first check that srt refuses to run under Ubuntu's limit, then do what the
+      # README tells users to do, taken from the README itself, so every test runs inside srt.
+      # With IGRIS_TEST_SANDBOX set they fail instead of skipping if that step stops working.
+      - name: srt refuses under Ubuntu's user-namespace limit
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+          cargo test -p igris-sandbox --locked --test srt under_apparmors
+      - name: The README's AppArmor step
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sed '/^### Ubuntu 24.04/,/^## /!d' README.md | sed -n '/^```sh$/,/^```$/{//!p}' > "$RUNNER_TEMP/apparmor.sh"
+          cat "$RUNNER_TEMP/apparmor.sh"
+          bash -e "$RUNNER_TEMP/apparmor.sh"
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+          target/debug/igris doctor > "$RUNNER_TEMP/doctor.txt" || true # no Claude Code here
+          cat "$RUNNER_TEMP/doctor.txt"
+          grep -F '✓ user namespaces: allowed for bubblewrap by an AppArmor profile' "$RUNNER_TEMP/doctor.txt"
+          echo IGRIS_TEST_SANDBOX=1 >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo fmt --all --check

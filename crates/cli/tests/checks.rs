@@ -49,8 +49,9 @@ fn sandbox() -> bool {
         eprintln!("skipped: the pinned srt is not installed");
         return false;
     }
-    if fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-        .is_ok_and(|v| v.trim() == "1")
+    if std::env::var_os("IGRIS_TEST_SANDBOX").is_none()
+        && fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .is_ok_and(|v| v.trim() == "1")
     {
         eprintln!("skipped: AppArmor limits user namespaces");
         return false;

@@ -719,8 +719,9 @@ fn installed() -> Option<Srt> {
 /// Ubuntu 24.04 and later: programs get user namespaces without capabilities, and srt's
 /// seccomp helper needs a nested one with them.
 fn userns_limited() -> bool {
-    fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-        .is_ok_and(|v| v.trim() == "1")
+    std::env::var_os("IGRIS_TEST_SANDBOX").is_none()
+        && fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .is_ok_and(|v| v.trim() == "1")
 }
 
 #[cfg(target_os = "linux")]

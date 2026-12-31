@@ -38,4 +38,4 @@ IGris is a local-first, pure-Rust command center that runs, watches and reviews 
 - `cargo clippy --workspace --all-targets --locked -- -D warnings` · `cargo fmt --all --check`
 - TUI snapshots: `cargo insta test`, `cargo insta review`. Live agent tests: `IGRIS_LIVE=1`, by hand, never in CI.
 - Codex's own sandbox refuses Unix sockets, so the core and CLI socket tests fail there with `Operation not permitted`: run them outside it.
-- Sandbox tests need the pinned srt: `npm ci --ignore-scripts` in `crates/sandbox/srt`; without it they skip locally and fail under `CI`. On Ubuntu 24.04+ with AppArmor's user-namespace limit they check that srt refuses instead.
+- Sandbox tests need the pinned srt: `npm ci --ignore-scripts` in `crates/sandbox/srt`; without it they skip locally and fail under `CI`. On Ubuntu 24.04+ with AppArmor's user-namespace limit they check that srt refuses instead; after the README's AppArmor step, set `IGRIS_TEST_SANDBOX=1` to run them.
