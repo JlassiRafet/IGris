@@ -135,7 +135,7 @@ IGris runs Claude Code inside each task's sandbox. It offers Claude Code on the 
 
 | | Tested |
 |---|---|
-| System | Linux (x86_64) with unprivileged user namespaces |
+| System | Linux (x86_64) with unprivileged user namespaces ([Ubuntu 24.04 and later](#ubuntu-2404-and-later) need one step first) |
 | Sandbox | srt 0.0.83 (bubblewrap) |
 | Claude Code | 2.1.355; a newer version runs, marked "tested with 2.1.355" |
 | Node.js (runs srt) | 22.12.0 or newer |
@@ -143,14 +143,37 @@ IGris runs Claude Code inside each task's sandbox. It offers Claude Code on the 
 Anywhere else, `/model` says why Claude Code isn't offered, and new tasks run the fake agent. macOS runs IGris's sandbox tests in CI, but not Claude Code yet.
 
 1. **Install Claude Code and sign in with its own login**: run `claude`, then `/login`. This version uses Claude's own login only; using your own API key instead comes later. IGris uses the login Claude keeps in `$CLAUDE_CONFIG_DIR`, or `~/.claude` by default. IGris never opens that file; the task's sandbox can read it but not change it. IGris looks for `claude` at `$IGRIS_CLAUDE`, then `~/.local/bin/claude`, then on your `PATH`.
-2. **Run `igris doctor` in a terminal.** It checks bubblewrap, socat, ripgrep, Node.js, git, user namespaces, the runtime folder, Claude Code and its version, and the sign-in. It offers to install srt 0.0.83 into IGris's data folder with `npm ci` from the lockfile built into `igris`; answer y.
+2. **Run `igris doctor` in a terminal.** It checks bubblewrap, socat, ripgrep, bash, which, Node.js, git, user namespaces, the runtime folder, Claude Code and its version, and the sign-in. It offers to install srt 0.0.83 into IGris's data folder with `npm ci` from the lockfile built into `igris`; answer y.
 3. **Open `igris` in your repo.** Claude Code is the agent for new tasks when it is offered. Type `/model` and press Enter to see the agents and pick one.
 
 Inside the sandbox Claude Code can write only to its task's worktree and its own private home, and reach only api.anthropic.com, claude.ai and platform.claude.com. It edits files in its worktree and runs commands, such as your build and tests, without asking: the sandbox, not a card, limits what a command can reach, and the diff you review before anything lands shows what changed in the worktree. The rest comes to you as a card, such as editing a file outside the worktree, or changing files Claude Code protects, such as `.git` and `.claude`. The sandbox's own limits hold even after you allow one: a repo's `.claude` folder stays read-only. Before each launch IGris checks the task's sandbox with its own probe: if the sandbox can't be set up or the check fails, Claude Code doesn't start and the task says why. A Claude Code task uses your own Claude plan or account.
 
 Claude Code currently runs in Build mode. The fake agent also offers Plan, Ask, and Review for read-only demos.
 
-On Ubuntu 24.04 and later, AppArmor's limit on user namespaces stops the sandbox: `igris doctor` explains it, and IGris won't launch agents there. IGris changes nothing on your system.
+### Ubuntu 24.04 and later
+Ubuntu limits user namespaces through AppArmor, which stops the sandbox until you allow them for bubblewrap. IGris changes nothing on your system, so this step is yours:
+
+```sh
+sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+EOF
+# Newer releases ship a stricter profile for bwrap, which would win over this one.
+if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+  sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+  sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+fi
+sudo systemctl reload apparmor
+```
+
+The profile is the one [Claude Code's own docs](https://code.claude.com/docs/en/sandbox-troubleshooting) give. Ubuntu's limit stays on for every other program, but any program you run can then use `bwrap` to get a user namespace, and what Flatpak and others run through `bwrap` loses that stricter profile. `igris doctor` tells you whether it worked.
+
+To undo it, delete `/etc/apparmor.d/bwrap` and `/etc/apparmor.d/disable/bwrap-userns-restrict`, then restart.
 
 ## Contributing
 Bug reports and ideas are welcome as issues; pull requests aren't accepted yet. See [CONTRIBUTING.md](CONTRIBUTING.md). [PROJECT.md](PROJECT.md) describes where IGris is headed. [AGENTS.md](AGENTS.md) describes how the project is built and the rules for anyone (human or agent) working on it.
