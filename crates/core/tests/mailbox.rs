@@ -5,6 +5,8 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use igris_contracts::{MailAnswer, MailRequest};
@@ -13,6 +15,7 @@ use igris_core::mailbox::{Incoming, Mailbox, REQUEST_MAX};
 fn request(id: &str) -> String {
     serde_json::to_string(&MailRequest {
         id: id.into(),
+        ask: Default::default(),
         tool_name: "Bash".into(),
         input: serde_json::json!({"command": "ls"}),
         created_at: "2026-12-19T00:00:00.000Z".into(),
@@ -371,4 +374,36 @@ async fn a_cancelled_watcher_never_answers() {
     fs::write(dir.join("req/c3.json"), request("other")).unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(fs::read_dir(dir.join("ans")).unwrap().count(), 0);
+}
+
+/// A scan opens `req/`; if that woke the watch, an idle task would scan without a pause.
+#[tokio::test]
+async fn an_idle_watch_rests_between_polls() {
+    use notify::Watcher;
+    let rt = tempfile::tempdir().unwrap();
+    let mb = Mailbox::create(rt.path(), "t1").unwrap();
+    let req = mb.dir().join("req");
+    let opens = Arc::new(AtomicUsize::new(0));
+    let seen = opens.clone();
+    let mut outside = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
+        if e.is_ok_and(|e| e.kind.is_access()) {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+    })
+    .unwrap();
+    outside
+        .watch(&req, notify::RecursiveMode::NonRecursive)
+        .unwrap();
+    let mut w = mb.watch(Duration::from_secs(60)).unwrap();
+    // A request makes it scan; after that nothing happens.
+    fs::write(req.join("i1.json"), request("i1")).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), w.incoming.recv())
+        .await
+        .expect("a request within 5 s")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = opens.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let idle = opens.load(Ordering::Relaxed) - before;
+    assert_eq!(idle, 0, "an idle mailbox was opened {idle} times");
 }

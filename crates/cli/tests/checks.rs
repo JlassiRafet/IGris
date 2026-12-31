@@ -307,7 +307,7 @@ fn a_check_that_cant_run_doesnt_let_the_task_land() {
         let missing = env.dir.path().join("missing");
         common::git(
             &env.repo,
-            &["config", "igris.checkRead", missing.to_str().unwrap()],
+            &["config", "igris.read", missing.to_str().unwrap()],
         );
     }) else {
         return;
@@ -351,6 +351,9 @@ fn a_check_uses_the_tool_folders_the_user_names() {
         fs::create_dir_all(tools.join("bin")).unwrap();
         fs::write(tools.join("data"), "shared").unwrap();
         fs::write(env.dir.path().join("home/private"), "x").unwrap();
+        // srt opens this one for writing by itself when it can be read.
+        let npm = env.dir.path().join("home/.npm/_logs");
+        fs::create_dir_all(&npm).unwrap();
         let tool = tools.join("bin/mytool");
         fs::write(&tool, "#!/bin/sh\ncat ~/tools/data\n").unwrap();
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
@@ -358,20 +361,21 @@ fn a_check_uses_the_tool_folders_the_user_names() {
             env,
             &format!(
                 "test \"$(mytool)\" = shared && ! (echo x > ~/tools/data) \
-                 && test ! -e {}/home/private",
+                 && test -d ~/.npm/_logs && ! touch ~/.npm/_logs/x && test ! -e {}/home/private",
                 env.dir.path().display()
             ),
         );
         // One inside another, in either order, and one twice.
-        for named in [tools.join("bin"), tools.clone(), tools.join("bin"), tools] {
+        for named in [
+            tools.join("bin"),
+            tools.clone(),
+            tools.join("bin"),
+            tools,
+            npm,
+        ] {
             common::git(
                 &env.repo,
-                &[
-                    "config",
-                    "--add",
-                    "igris.checkRead",
-                    named.to_str().unwrap(),
-                ],
+                &["config", "--add", "igris.read", named.to_str().unwrap()],
             );
         }
     }) else {

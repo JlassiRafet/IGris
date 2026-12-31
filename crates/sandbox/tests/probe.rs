@@ -17,6 +17,7 @@ fn policy(root: &Path) -> Policy {
         read: vec![],
         deny_write: vec![],
         hosts: vec![],
+        path: vec![],
         masked: Vec::<Masked>::new(),
     }
 }

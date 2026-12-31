@@ -1,5 +1,5 @@
 //! `igris mcp-approve --mailbox <dir>`: the MCP stdio server Claude asks for permission
-//! (`--permission-prompt-tool mcp__<server>__approve`). It runs inside the task's sandbox,
+//! (`--permission-prompt-tool mcp__<server>__approve`), and with `--delegate` for child tasks. It runs inside the task's sandbox,
 //! where only the mailbox's `req/` is writable and `ans/` is read-only.
 //!
 //! Each call writes one request, `req/<random id>.json` (tmp, fsync, rename), then waits for
@@ -16,10 +16,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use igris_contracts::{MailAnswer, MailRequest};
+use igris_contracts::{MailAnswer, MailAsk, MailRequest};
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
-use rmcp::{ServiceExt, schemars, tool, tool_router};
+use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -35,25 +36,92 @@ pub struct Ask {
     input: Map<String, Value>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct Delegate {
+    /// What the child does, in 2 to 5 words, such as "Write CSV parser": the user sees the child
+    /// under this name.
+    title: String,
+    /// Everything the child needs: what to do, what is out of its scope, and how to check it.
+    task: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct Child {
+    /// The child task's id, from `delegate`.
+    child: String,
+}
+
 #[derive(Clone)]
 struct Approve {
     mailbox: PathBuf,
+    router: ToolRouter<Self>,
 }
 
-#[tool_router(server_handler)]
+/// The tools only a task that may delegate gets.
+const DELEGATION: [&str; 2] = ["delegate", "child_result"];
+
+#[tool_handler(router = self.router)]
+impl ServerHandler for Approve {}
+
+#[tool_router]
 impl Approve {
     /// Asks IGris whether Claude may use a tool; waits for the user's answer.
     #[tool(name = "approve")]
     async fn approve(&self, Parameters(ask): Parameters<Ask>) -> CallToolResult {
-        let decision = match ask_core(&self.mailbox, ask).await {
-            Ok(d) => d,
-            Err(e) => deny(&format!("IGris couldn't ask for permission: {e}.")),
-        };
+        let input = Value::Object(ask.input);
+        let decision =
+            match ask_core(&self.mailbox, MailAsk::Permission, ask.tool_name, input).await {
+                Ok(Answered::Yes(_)) => json!({"behavior": "allow"}),
+                Ok(Answered::No(why)) => deny(&why),
+                Err(e) => deny(&format!("IGris couldn't ask for permission: {e}.")),
+            };
         CallToolResult::success(vec![ContentBlock::text(decision.to_string())])
+    }
+
+    /// Hands one self-contained part of your task to a new agent, which works on it at the same
+    /// time in a separate copy of the repo. Returns the child task's id at once. Use it when parts
+    /// can be done independently, or when the user asks for it; at most 8 per task. The child sees
+    /// only the text you give it and the repo as it was when your task started, not your changes.
+    /// Get what it did with child_result before you finish: children still working then are stopped.
+    /// You stay responsible for the whole result.
+    #[tool(name = "delegate")]
+    async fn delegate(&self, Parameters(d): Parameters<Delegate>) -> CallToolResult {
+        // The core names a task after its first line.
+        let task = format!("{}\n\n{}", d.title.trim(), d.task);
+        self.relay(MailAsk::Delegate, json!({"task": task}), |id| {
+            format!("Child task {id} is started. Call child_result with this id to get its work.")
+        })
+        .await
+    }
+
+    /// Waits until a child task you started with delegate is done, then returns its report and a
+    /// patch of its changes. Nothing is applied for you: review the patch and apply what you want.
+    #[tool(name = "child_result")]
+    async fn child_result(&self, Parameters(c): Parameters<Child>) -> CallToolResult {
+        self.relay(MailAsk::ChildResult, json!({"child": c.child}), |text| text)
+            .await
     }
 }
 
-pub fn main(mailbox: &Path) -> ExitCode {
+impl Approve {
+    async fn relay(
+        &self,
+        ask: MailAsk,
+        input: Value,
+        say: impl FnOnce(String) -> String,
+    ) -> CallToolResult {
+        let failed = |why: String| CallToolResult::error(vec![ContentBlock::text(why)]);
+        match ask_core(&self.mailbox, ask, String::new(), input).await {
+            Ok(Answered::Yes(text)) => {
+                CallToolResult::success(vec![ContentBlock::text(say(text.unwrap_or_default()))])
+            }
+            Ok(Answered::No(why)) => failed(why),
+            Err(e) => failed(format!("IGris couldn't be asked: {e}.")),
+        }
+    }
+}
+
+pub fn main(mailbox: &Path, delegate: bool) -> ExitCode {
     for sub in ["req", "ans"] {
         if !mailbox.join(sub).is_dir() {
             eprintln!(
@@ -74,8 +142,15 @@ pub fn main(mailbox: &Path) -> ExitCode {
         }
     };
     let served = rt.block_on(async {
+        let mut router = Approve::tool_router();
+        if !delegate {
+            for tool in DELEGATION {
+                router.remove_route(tool);
+            }
+        }
         let server = Approve {
             mailbox: mailbox.to_owned(),
+            router,
         };
         server
             .serve(rmcp::transport::stdio())
@@ -97,12 +172,24 @@ pub fn main(mailbox: &Path) -> ExitCode {
     }
 }
 
-async fn ask_core(mailbox: &Path, ask: Ask) -> io::Result<Value> {
+/// The core's answer, once it is known to be for this very request.
+enum Answered {
+    Yes(Option<String>),
+    No(String),
+}
+
+async fn ask_core(
+    mailbox: &Path,
+    ask: MailAsk,
+    tool_name: String,
+    input: Value,
+) -> io::Result<Answered> {
     let id = random_id()?;
     let request = serde_json::to_string(&MailRequest {
         id: id.clone(),
-        tool_name: ask.tool_name,
-        input: Value::Object(ask.input),
+        ask,
+        tool_name,
+        input,
         created_at: unix_millis(),
     })?;
     let ans = mailbox.join("ans");
@@ -118,16 +205,16 @@ async fn ask_core(mailbox: &Path, ask: Ask) -> io::Result<Value> {
     }
 }
 
-fn decide(answer: &[u8], id: &str, request: &str) -> Value {
-    match serde_json::from_slice::<MailAnswer>(answer) {
+fn decide(answer: &[u8], id: &str, request: &str) -> Answered {
+    Answered::No(match serde_json::from_slice::<MailAnswer>(answer) {
         Ok(a) if a.id == id && a.request_bytes == request => match (a.allow, a.message) {
-            (true, _) => json!({"behavior": "allow"}),
-            (false, Some(m)) if !m.is_empty() => deny(&m),
-            (false, _) => deny("IGris denied this."),
+            (true, m) => return Answered::Yes(m),
+            (false, Some(m)) if !m.is_empty() => m,
+            (false, _) => "IGris denied this.".into(),
         },
-        Ok(_) => deny("IGris denied this: the answer was for a different request."),
-        Err(_) => deny("IGris denied this: its answer couldn't be read."),
-    }
+        Ok(_) => "IGris denied this: the answer was for a different request.".into(),
+        Err(_) => "IGris denied this: its answer couldn't be read.".into(),
+    })
 }
 
 fn deny(message: &str) -> Value {

@@ -10,9 +10,10 @@ use crate::{
     TaskState,
 };
 
-/// 3 since 0.3.0: the `Automation` card, the land card's diff and `TaskSummary.final_commit`.
+/// 4 since 0.5.0: the `Conflict` card; child tasks (`TaskSummary.parent`).
+/// 3 (0.3.0): the `Automation` card, the land card's diff and `TaskSummary.final_commit`.
 /// 2 (0.2.0): the `Land` card names both sides of the merge.
-pub const PROTO: u32 = 3;
+pub const PROTO: u32 = 4;
 
 /// On the wire the `id` sits beside the message's own fields: `{"id":1,"type":"hello",...}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -143,6 +144,10 @@ pub struct TaskSummary {
     pub needs_you: bool,
     /// The task's commit once it has one; a Ready task without one has nothing to land.
     pub final_commit: Option<String>,
+    /// The task whose agent started this one. Its change goes to that agent and never lands by
+    /// itself; it ends when its parent does.
+    #[serde(default)]
+    pub parent: Option<TaskId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

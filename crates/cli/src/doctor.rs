@@ -130,6 +130,8 @@ fn checks(h: &Host) -> Vec<Check> {
                 "ripgrep",
                 "srt finds the paths the sandbox must hide with it.",
             ),
+            tool(h, "bash", "bash", "srt starts each task with it."),
+            tool(h, "which", "which", "srt finds the programs above with it."),
             userns(h),
         ]);
     }
@@ -397,14 +399,14 @@ fn userns(h: &Host) -> Check {
     let outcome = match host::userns(&h.proc_sys) {
         Userns::Allowed => match find(h, "bwrap") {
             None => Outcome::Pass("allowed by the settings (no bwrap to try them)".to_owned()),
-            Some(bwrap) => match bwrap_makes_one(h, &bwrap) {
+            Some(bwrap) => match bwrap_makes_two(h, &bwrap) {
                 Ok(()) => Outcome::Pass("allowed".to_owned()),
                 Err(said) => Outcome::Fail(problem_of(
                     "This system can't make the user namespaces the sandbox needs, so IGris \
                      won't launch agents here.",
                     format!(
-                        "The settings in {} allow them, but `bwrap --unshare-user` failed: \
-                         {said}",
+                        "The settings in {} allow them, but bwrap couldn't make one inside \
+                         another: {said}",
                         h.proc_sys.display()
                     ),
                     "IGris changes nothing on your system. If IGris runs inside a container or \
@@ -424,19 +426,30 @@ fn userns(h: &Host) -> Check {
             "IGris changes nothing on your system. Allowing user namespaces is your or your \
              administrator's choice; otherwise run IGris on a machine that allows them.",
         )),
-        Userns::AppArmorLimit => Outcome::Fail(problem_of(
-            "Ubuntu's AppArmor limit on user namespaces is on, so IGris won't launch agents \
-             here.",
-            format!(
-                "{} is 1. Under this limit the sandbox can't set up the inner namespace it \
-                 needs, and IGris never runs an agent outside the sandbox.",
-                h.proc_sys
-                    .join("kernel/apparmor_restrict_unprivileged_userns")
-                    .display()
-            ),
-            "IGris changes nothing on your system. To run agents, use a machine or virtual \
-             machine without this limit; turning Ubuntu's protection off is your own decision.",
-        )),
+        // An AppArmor profile can let bwrap through the limit, so only trying it tells.
+        Userns::AppArmorLimit => match find(h, "bwrap")
+            .ok_or_else(|| "there is no bwrap to try".to_owned())
+            .and_then(|bwrap| bwrap_makes_two(h, &bwrap))
+        {
+            Ok(()) => Outcome::Pass("allowed for bubblewrap by an AppArmor profile".to_owned()),
+            Err(said) => Outcome::Fail(problem_of(
+                "Ubuntu's AppArmor limit on user namespaces stops the sandbox, so IGris won't \
+                 launch agents here.",
+                format!(
+                    "{} is 1, and no AppArmor profile lets bubblewrap make one namespace inside \
+                     another: {said}",
+                    h.proc_sys
+                        .join("kernel/apparmor_restrict_unprivileged_userns")
+                        .display()
+                ),
+                concat!(
+                    "IGris changes nothing on your system. You can allow them for bubblewrap \
+                     alone, leaving the limit on for everything else: ",
+                    env!("CARGO_PKG_REPOSITORY"),
+                    "#ubuntu-2404-and-later has the steps. Then run `igris doctor` again."
+                ),
+            )),
+        },
     };
     Check {
         name: "user namespaces",
@@ -444,13 +457,18 @@ fn userns(h: &Host) -> Check {
     }
 }
 
-/// `bwrap --unshare-user --ro-bind / / <igris> version`: the settings can allow user
-/// namespaces while a limit higher up (a container's) leaves none to make. Runs igris itself
-/// inside, so nothing else need be on `PATH`. Changes nothing.
-fn bwrap_makes_one(h: &Host, bwrap: &Path) -> Result<(), String> {
+/// Runs `igris version` in a bwrap inside a bwrap: srt's seccomp helper makes a namespace of
+/// its own inside the first one. The settings can allow user namespaces while a limit higher
+/// up (a container's) leaves none to make, and Ubuntu's own profile for bwrap allows only the
+/// first. Runs igris itself inside, so nothing else need be on `PATH`. Changes nothing.
+fn bwrap_makes_two(h: &Host, bwrap: &Path) -> Result<(), String> {
     let igris = std::env::current_exe().map_err(|e| format!("igris can't find itself ({e})"))?;
     let mut cmd = Command::new(bwrap);
-    cmd.args(["--unshare-user", "--ro-bind", "/", "/", "--"])
+    cmd.args(["--unshare-user", "--ro-bind", "/", "/"])
+        .args(["--dev", "/dev", "--proc", "/proc", "--"])
+        .arg(bwrap)
+        .args(["--unshare-user", "--unshare-pid"])
+        .args(["--ro-bind", "/", "/", "--"])
         .arg(igris)
         .arg("version")
         .env_clear();
@@ -908,6 +926,69 @@ mod tests {
         );
     }
 
+    /// Writes a program at `p`. `cp` does it, not this process: another test's child could be
+    /// holding the file open for writing, and Linux won't run it then ("Text file busy").
+    fn script(p: &Path, text: &str) {
+        let draft = p.with_extension("draft");
+        fs::write(&draft, text).unwrap();
+        fs::set_permissions(&draft, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            Command::new("cp")
+                .arg(&draft)
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    /// A `/proc/sys` with Ubuntu's limit on, and `bwrap` as the only bwrap.
+    fn limited_host(d: &Path, bwrap: &str) -> Host {
+        for (rel, v) in [
+            ("sys/user/max_user_namespaces", "63413"),
+            ("sys/kernel/apparmor_restrict_unprivileged_userns", "1"),
+        ] {
+            let p = d.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, v).unwrap();
+        }
+        fs::create_dir(d.join("bin")).unwrap();
+        script(&d.join("bin/bwrap"), bwrap);
+        let mut h = host(&d.join("sys"));
+        h.path = Some(d.join("bin").into_os_string());
+        h
+    }
+
+    #[test]
+    fn an_apparmor_profile_that_lets_bwrap_through_the_limit_passes() {
+        let d = tempfile::tempdir().unwrap();
+        let h = limited_host(d.path(), "#!/bin/sh\nexit 0\n");
+        let said = match userns(&h).outcome {
+            Outcome::Pass(said) => said,
+            Outcome::Fail(p) => panic!("{p:?}"),
+            Outcome::NotChecked(why) => panic!("{why}"),
+        };
+        assert_eq!(said, "allowed for bubblewrap by an AppArmor profile");
+    }
+
+    /// Ubuntu's own `bwrap-userns-restrict` profile does this: the first namespace works, and
+    /// the one srt makes inside it doesn't.
+    #[test]
+    fn a_namespace_inside_the_first_one_is_needed_too() {
+        let d = tempfile::tempdir().unwrap();
+        let h = limited_host(
+            d.path(),
+            "#!/bin/sh\ncase \"$*\" in *bin/bwrap*)\n\
+             echo 'bwrap: No permissions to create a new namespace' >&2; exit 1;;\nesac\n",
+        );
+        let Outcome::Fail(p) = userns(&h).outcome else {
+            panic!("a host without the inner namespace passed");
+        };
+        assert!(p.what.contains("AppArmor"), "{p:?}");
+        assert!(p.why.contains("No permissions to create"), "{p:?}");
+        assert!(p.fix.contains("#ubuntu-2404-and-later"), "{p:?}");
+    }
+
     #[test]
     fn user_namespaces_turned_off_are_a_cross_naming_the_setting() {
         let d = tempfile::tempdir().unwrap();
@@ -929,12 +1010,10 @@ mod tests {
         let mut h = host(&d.path().join("sys"));
         h.path = Some(d.path().join("bin").into_os_string());
 
-        fs::write(
+        script(
             &bwrap,
             "#!/bin/sh\necho 'bwrap: Creating new namespace failed: No space left on device' >&2\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let Outcome::Fail(p) = userns(&h).outcome else {
             panic!("namespaces bwrap can't make passed");
         };
@@ -944,7 +1023,7 @@ mod tests {
             "{p:?}"
         );
 
-        fs::write(&bwrap, "#!/bin/sh\nexit 0\n").unwrap();
+        script(&bwrap, "#!/bin/sh\nexit 0\n");
         assert!(matches!(userns(&h).outcome, Outcome::Pass(_)));
     }
 

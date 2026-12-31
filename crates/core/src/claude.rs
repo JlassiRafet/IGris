@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use igris_agents::claude;
 use igris_contracts::{
-    AgentCommand, AgentError, AgentEvent, AgentHandle, Answer, Problem, Secrets, TurnOutcome,
-    Worktree,
+    AgentCommand, AgentError, AgentEvent, AgentHandle, Answer, MailAsk, MailRequest, Problem,
+    Secrets, TurnOutcome, Worktree,
 };
 use igris_sandbox::paths::Root;
 use igris_sandbox::probe::{self, Canaries, Outcome, Report};
@@ -25,12 +25,17 @@ use tokio::sync::mpsc;
 
 use crate::Config;
 use crate::mailbox::{Incoming, Mailbox};
+use crate::tools::{Tools, tools};
 
 /// How long Claude gets to end once stopped before its process group is killed.
 const GRACE: Duration = Duration::from_secs(2);
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 /// How often the mailbox is scanned when file notifications are missed.
 const POLL: Duration = Duration::from_millis(200);
+/// How long Claude waits on one call to IGris, about 24 days: the most a JavaScript timer
+/// takes. Without it Claude Code gives up a call that says nothing for 30 minutes, and the user
+/// or a child task can take longer.
+const MCP_WAIT_MS: u32 = i32::MAX as u32;
 /// The most of Claude's stderr kept to explain a failure.
 const STDERR_TAIL: usize = 4096;
 
@@ -47,12 +52,13 @@ pub(crate) struct Launch {
     /// IGris's own binary: its hidden `sandbox-probe` command checks the sandbox before the
     /// launch.
     igris: PathBuf,
-    /// Claude's login file. The task may read it, the programs and `link_marker`, and no
-    /// other file of the host's.
+    /// Claude's login file. The task may read it, the programs, `link_marker` and what the
+    /// user named (`tools`), and no other file of the host's.
     login_file: Option<PathBuf>,
     /// Without it the worktree's `.git` leads nowhere inside, and Claude Code asks before
     /// every git command, `git status` too.
     link_marker: PathBuf,
+    tools: Tools,
     /// What runs where, for the task's log: OS, sandbox, srt and Claude versions, login folder.
     pub(crate) record: String,
 }
@@ -138,6 +144,7 @@ pub(crate) fn prepare(
     wt: &Worktree,
     model: Option<&str>,
     resume: Option<&str>,
+    delegate: bool,
 ) -> Result<Launch, String> {
     os_supported(Os::current())?;
     cfg.paths.srt_sockets_fit(task.len()).map_err(|len| {
@@ -212,6 +219,13 @@ pub(crate) fn prepare(
     let link_marker = igris_workspace::link_marker(wt).map_err(|e| e.to_string())?;
     let mut read = vec![program.clone(), igris.clone(), link_marker.clone()];
     read.extend(login_file.clone());
+    // From the user's repo, never through the worktree, which is the agent's.
+    let repo = wt.path.ancestors().nth(3).ok_or("the task has no repo")?;
+    let named = igris_workspace::tool_folders(repo).map_err(|e| e.to_string())?;
+    let tools = tools(&named, repo, cfg, host, &home_root)?;
+    read.extend(tools.read.clone());
+    let mut deny_write: Vec<_> = claude::PROTECTED.iter().map(|n| config.join(n)).collect();
+    deny_write.extend(tools.read.clone());
     let policy = Policy {
         os: Os::current(),
         worktree: wt.path.clone(),
@@ -219,7 +233,8 @@ pub(crate) fn prepare(
         mailbox: mailbox.dir().to_owned(),
         srt_vendor: srt.vendor(),
         read,
-        deny_write: claude::PROTECTED.iter().map(|n| config.join(n)).collect(),
+        path: tools.path.clone(),
+        deny_write,
         hosts: claude::HOSTS.iter().map(|h| (*h).to_owned()).collect(),
         masked: Vec::new(),
     };
@@ -229,17 +244,32 @@ pub(crate) fn prepare(
             "srt.json",
         )
         .map_err(io("the sandbox settings"))?;
+    let mut serve = vec![
+        "mcp-approve".into(),
+        "--mailbox".into(),
+        json!(mailbox.dir()),
+    ];
+    if delegate {
+        serve.push("--delegate".into());
+    }
     let mcp = json!({"mcpServers": {"igris": {
         "type": "stdio",
         "command": igris,
-        "args": ["mcp-approve", "--mailbox", mailbox.dir()],
+        "args": serve,
+        "timeout": MCP_WAIT_MS,
     }}})
     .to_string();
-    let args = claude::args(model, igris_contracts::DEFAULT_MAX_TURNS, &mcp, resume)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(OsString::from)
-        .collect();
+    let args = claude::args(
+        model,
+        igris_contracts::DEFAULT_MAX_TURNS,
+        &mcp,
+        resume,
+        delegate,
+    )
+    .map_err(|e| e.to_string())?
+    .into_iter()
+    .map(OsString::from)
+    .collect();
     let backend = match policy.os {
         Os::Linux => "bubblewrap, Linux",
         Os::Macos => "Seatbelt, macOS",
@@ -272,6 +302,7 @@ pub(crate) fn prepare(
         igris: host.igris.clone(),
         login_file,
         link_marker,
+        tools,
     })
 }
 
@@ -429,7 +460,9 @@ fn policy_is_the_tasks(l: &Launch, cfg: &Config, task: &str) -> Result<(), Strin
     let config = home.join(claude::CONFIG);
     let mut read = vec![l.program.clone(), l.igris.clone(), l.link_marker.clone()];
     read.extend(l.login_file.clone());
-    let deny: Vec<PathBuf> = claude::PROTECTED.iter().map(|n| config.join(n)).collect();
+    read.extend(l.tools.read.clone());
+    let mut deny: Vec<PathBuf> = claude::PROTECTED.iter().map(|n| config.join(n)).collect();
+    deny.extend(l.tools.read.clone());
     let hosts: Vec<String> = claude::HOSTS.iter().map(|h| (*h).to_owned()).collect();
     let wrong = [
         ("system", p.os != Os::current()),
@@ -438,7 +471,8 @@ fn policy_is_the_tasks(l: &Launch, cfg: &Config, task: &str) -> Result<(), Strin
         ("mailbox", p.mailbox != l.mailbox.dir()),
         ("srt", p.srt_vendor != l.srt.vendor()),
         ("read", p.read != read),
-        ("protected config", p.deny_write != deny),
+        ("PATH", p.path != l.tools.path),
+        ("read-only files", p.deny_write != deny),
         ("network", p.hosts != hosts),
         ("secrets", !p.masked.is_empty()),
     ];
@@ -479,6 +513,24 @@ pub(crate) fn spawn(
     AgentHandle { commands }
 }
 
+/// What a request in the mailbox asks the engine for.
+fn asked(r: MailRequest, worktree: &Path) -> AgentEvent {
+    let field = |name: &str| r.input[name].as_str().unwrap_or_default().to_owned();
+    match r.ask {
+        MailAsk::Permission => {
+            AgentEvent::Permission(claude::request(&r.id, &r.tool_name, &r.input, worktree))
+        }
+        MailAsk::Delegate => AgentEvent::Delegate {
+            text: field("task"),
+            request_id: r.id,
+        },
+        MailAsk::ChildResult => AgentEvent::AwaitChild {
+            child: field("child"),
+            request_id: r.id,
+        },
+    }
+}
+
 async fn write_prompt(
     stdin: &mut Option<tokio::process::ChildStdin>,
     text: &str,
@@ -507,7 +559,7 @@ async fn run(
     let prompt = loop {
         match rx.recv().await {
             Some(AgentCommand::Prompt(p)) => break p,
-            Some(AgentCommand::Answer { .. }) => {}
+            Some(AgentCommand::Answer { .. } | AgentCommand::Reply { .. }) => {}
             Some(AgentCommand::Stop) | None => {
                 let _ = tx.send(AgentEvent::Exited { code: None }).await;
                 return;
@@ -626,8 +678,7 @@ async fn run(
             }
             Some(inc) = watch.incoming.recv() => {
                 if let Incoming::Request { request, .. } = inc {
-                    let req = claude::request(&request.id, &request.tool_name, &request.input, &l.worktree);
-                    let _ = tx.send(AgentEvent::Permission(req)).await;
+                    let _ = tx.send(asked(request, &l.worktree)).await;
                 }
             }
             cmd = rx.recv() => match cmd {
@@ -640,6 +691,9 @@ async fn run(
                         }
                     };
                     let _ = watch.answer(&request_id, allow, message);
+                }
+                Some(AgentCommand::Reply { request_id, ok, text }) => {
+                    let _ = watch.answer(&request_id, ok, Some(text));
                 }
                 Some(AgentCommand::Prompt(_)) => break Some("unexpected prompt outside the task queue".into()),
                 Some(AgentCommand::Stop) | None => {
@@ -1063,7 +1117,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
     /// Runs one turn, answering the request with `answer`; returns the agent's text and how
     /// the turn ended.
     async fn turn(s: &Setup, task: &str, answer: Answer) -> (String, Vec<AgentEvent>) {
-        let mut launch = prepare(&s.cfg, &s.host, task, &s.wt, None, None).unwrap();
+        let mut launch = prepare(&s.cfg, &s.host, task, &s.wt, None, None, false).unwrap();
         launch
             .env
             .push(("OUTSIDE_TARGET".into(), s.root.join("repo/README").into()));
@@ -1108,6 +1162,38 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
             }
         }
         (text, events)
+    }
+
+    #[test]
+    fn only_a_permission_request_becomes_a_card() {
+        let ask = |ask, input| {
+            let r = MailRequest {
+                id: "r1".into(),
+                ask,
+                tool_name: "Bash".into(),
+                input,
+                created_at: String::new(),
+            };
+            asked(r, Path::new("/w"))
+        };
+        let AgentEvent::Permission(p) = ask(MailAsk::Permission, json!({"command": "ls"})) else {
+            panic!("a permission must ask the user")
+        };
+        assert_eq!(p.command.as_deref(), Some("ls"));
+        assert_eq!(
+            ask(MailAsk::Delegate, json!({"task": "Write it"})),
+            AgentEvent::Delegate {
+                request_id: "r1".into(),
+                text: "Write it".into()
+            }
+        );
+        assert_eq!(
+            ask(MailAsk::ChildResult, json!({"child": "c-1"})),
+            AgentEvent::AwaitChild {
+                request_id: "r1".into(),
+                child: "c-1".into()
+            }
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1164,7 +1250,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0
         let Some(s) = setup("t3-claude") else { return };
         let login = PathBuf::from(s.host.claude_config_dir.clone().unwrap());
         fs::write(login.join("CLAUDE.md"), "# memory\n").unwrap();
-        let launch = prepare(&s.cfg, &s.host, "t3-claude", &s.wt, None, None).unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t3-claude", &s.wt, None, None, false).unwrap();
         let cfg = launch.policy.home.join(claude::CONFIG);
         let before = |n: &str| {
             fs::symlink_metadata(cfg.join(n))
@@ -1249,7 +1335,7 @@ echo done"#;
     #[tokio::test(flavor = "multi_thread")]
     async fn the_worktrees_git_link_resolves_and_the_users_repo_stays_hidden() {
         let Some(s) = setup("t5-claude") else { return };
-        let launch = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None, None).unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None, None, false).unwrap();
         let host_git = s.root.join("repo/.git");
         let record = host_git.join("worktrees/t5-claude");
         let script = r#"link=$(sed 's/^gitdir: //' .git)
@@ -1300,12 +1386,125 @@ echo done"#;
         assert!(!record.join("planted").exists());
     }
 
+    /// Runs `script` as the agent would run it and returns what it printed.
+    async fn as_the_agent(launch: &Launch, script: &str) -> String {
+        let mut g = launch
+            .srt
+            .spawn_with_env(
+                &launch.settings,
+                &launch.policy,
+                &launch.env,
+                Path::new("/bin/bash"),
+                &["-c".into(), script.into()],
+                &Secrets::default(),
+                GRACE,
+            )
+            .unwrap();
+        drop(g.child().stdin.take());
+        let mut out = String::new();
+        let mut pipe = g.child().stdout.take().unwrap();
+        pipe.read_to_string(&mut out).await.unwrap();
+        g.wait(Duration::from_secs(60)).await.unwrap().unwrap();
+        out
+    }
+
+    /// A folder the user names is on the agent's `PATH` and under its `~`, read-only; the rest
+    /// of the user's home stays hidden, and the launch check still passes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_agent_uses_the_tool_folders_the_user_names() {
+        let Some(mut s) = setup("t16-claude") else {
+            return;
+        };
+        let tools = s.host.home.join("tools");
+        fs::create_dir_all(tools.join("bin")).unwrap();
+        fs::write(tools.join("data"), "shared").unwrap();
+        fs::write(s.host.home.join("private"), "x").unwrap();
+        let tool = tools.join("bin/mytool");
+        fs::write(&tool, "#!/bin/sh\ncat ~/tools/data; echo\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let named = tools.to_str().unwrap();
+        git(&s.root.join("repo"), &["config", "igris.read", named]);
+        // `PATH` can't hold this one: its `:` would leave an empty entry, the current folder.
+        let odd = s.host.home.join("odd:");
+        fs::create_dir(&odd).unwrap();
+        std::os::unix::fs::symlink(&odd, s.host.home.join("bin")).unwrap();
+        let link = s.host.home.join("bin");
+        s.host.path = Some(std::env::join_paths([link, tools.join("bin")]).unwrap());
+        let odd = odd.to_str().unwrap();
+        git(
+            &s.root.join("repo"),
+            &["config", "--add", "igris.read", odd],
+        );
+        // The user's home may be a link (`/home` to `/var/home`): the folders are still in it.
+        let linked = s.root.join("linked-home");
+        std::os::unix::fs::symlink(&s.host.home, &linked).unwrap();
+        s.host.home = linked;
+
+        let (program, lead) = probe();
+        let l = launch_for_check(&mut s, "t16-claude");
+        check_with(&l, &s.cfg, "t16-claude", &program, &lead)
+            .await
+            .unwrap();
+        let script = format!(
+            "mytool; (echo x > ~/tools/data) 2>/dev/null || echo read-only; \
+             [ -e {}/private ] || echo hidden; echo \"$PATH\"",
+            s.host.home.display()
+        );
+        let out = as_the_agent(&l, &script).await;
+        let path = format!("{}:/usr/bin:/bin", tools.join("bin").display());
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            ["shared", "read-only", "hidden", &path]
+        );
+        assert_eq!(fs::read_to_string(tools.join("data")).unwrap(), "shared");
+    }
+
+    /// Naming a folder never shows a task IGris's own: its database, other tasks' homes,
+    /// mailboxes and worktrees. And only a folder can be named.
+    #[test]
+    fn a_named_folder_that_shows_igriss_own_refuses_the_launch() {
+        let Some(s) = setup("t17-claude") else { return };
+        let (data, run) = (&s.cfg.paths.data, &s.cfg.paths.runtime);
+        let repo = s.root.join("repo");
+        let refused = |named: &Path| {
+            let named = named.to_str().unwrap();
+            git(&repo, &["config", "igris.read", named]);
+            prepare(&s.cfg, &s.host, "t17-claude", &s.wt, None, None, false)
+                .err()
+                .expect(named)
+        };
+        for named in [data, &data.join("srt"), run, &s.root, &repo, &s.wt.path] {
+            let why = refused(named);
+            assert!(why.contains("IGris's own"), "{named:?}: {why}");
+        }
+        let file = repo.join("file");
+        fs::write(&file, "x").unwrap();
+        let why = refused(&file);
+        assert!(why.contains("isn't a folder"), "{why}");
+        // A link in the repo is the repo's: a task that lands could lead it anywhere.
+        let private = s.root.join("private");
+        fs::create_dir(&private).unwrap();
+        std::os::unix::fs::symlink(&private, repo.join("link")).unwrap();
+        let alias = |name: &str, to: &Path| {
+            std::os::unix::fs::symlink(to, s.root.join(name)).unwrap();
+            s.root.join(name)
+        };
+        let repo_alias = alias("alias", &repo).join("link");
+        let link_alias = alias("other", &repo.join("link"));
+        for named in [repo.join("link"), repo_alias, link_alias] {
+            let why = refused(&named);
+            assert!(why.contains("a link in the repo"), "{named:?}: {why}");
+        }
+        let why = refused(Path::new(""));
+        assert!(why.contains("isn't a full path"), "{why}");
+    }
+
     #[test]
     fn the_record_names_the_tested_version_when_claude_is_newer() {
         let Some(mut s) = setup("t4-claude") else {
             return;
         };
-        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None, None).unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None, None, false).unwrap();
         assert!(
             launch
                 .record
@@ -1319,7 +1518,7 @@ echo done"#;
         fs::write(&newer, "#!/bin/bash\necho '2.1.400 (Claude Code)'\n").unwrap();
         fs::set_permissions(&newer, fs::Permissions::from_mode(0o755)).unwrap();
         s.host.claude = Some(newer);
-        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None, None).unwrap();
+        let launch = prepare(&s.cfg, &s.host, "t4-claude", &s.wt, None, None, false).unwrap();
         assert!(
             launch
                 .record
@@ -1339,7 +1538,7 @@ echo done"#;
     #[test]
     fn another_settings_file_in_the_config_folder_fails_the_run() {
         let Some(s) = setup("t6-claude") else { return };
-        prepare(&s.cfg, &s.host, "t6-claude", &s.wt, None, None).unwrap();
+        prepare(&s.cfg, &s.host, "t6-claude", &s.wt, None, None, false).unwrap();
         let config = task_dir(&s.cfg, "t6-claude")
             .join("home")
             .join(claude::CONFIG);
@@ -1353,11 +1552,26 @@ echo done"#;
         assert_eq!(config_intact(&s.cfg, &s.host, "t6-claude"), Ok(()));
     }
 
+    /// Claude Code gives up a call to a local MCP server that says nothing for 30 minutes, and
+    /// a permission waits for the user in such a call, unless the server's own `timeout` is longer.
+    #[test]
+    fn a_permission_can_wait_for_the_user_for_days() {
+        let Some(s) = setup("t18-claude") else { return };
+        let launch = prepare(&s.cfg, &s.host, "t18-claude", &s.wt, None, None, false).unwrap();
+        let after = |flag: &str| {
+            let i = launch.args.iter().position(|a| a == flag).unwrap();
+            launch.args[i + 1].to_str().unwrap().to_owned()
+        };
+        let mcp: serde_json::Value = serde_json::from_str(&after("--mcp-config")).unwrap();
+        let wait = mcp["mcpServers"]["igris"]["timeout"].as_u64();
+        assert!(wait.is_some_and(|ms| ms >= 7 * 24 * 3_600_000), "{mcp}");
+    }
+
     #[test]
     fn a_task_folder_the_agent_locked_is_still_removed_and_prepared_again() {
         use std::os::unix::fs::PermissionsExt;
         let Some(s) = setup("t7-claude") else { return };
-        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None, None).unwrap();
+        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None, None, false).unwrap();
         let home = task_dir(&s.cfg, "t7-claude").join("home");
         // What an agent can do to its own home: lock a folder in it, its config, the home.
         fs::create_dir_all(home.join("junk/x")).unwrap();
@@ -1365,7 +1579,7 @@ echo done"#;
             fs::set_permissions(&d, fs::Permissions::from_mode(0o0)).unwrap();
         }
         // The next launch starts from a fresh home.
-        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None, None).unwrap();
+        prepare(&s.cfg, &s.host, "t7-claude", &s.wt, None, None, false).unwrap();
         assert!(home.join(claude::CONFIG).join("settings.json").is_file());
         assert!(!home.join("junk").exists());
         // And a drop or land removes it all.
@@ -1396,7 +1610,7 @@ echo done"#;
             .unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
             s.host.claude = Some(bin);
-            let _ = prepare(&s.cfg, &s.host, "t16-claude", &s.wt, None, None);
+            let _ = prepare(&s.cfg, &s.host, "t16-claude", &s.wt, None, None, false);
             let pid = fs::read_to_string(&pid).unwrap();
             let pid = pid.trim();
             let t = std::time::Instant::now();
@@ -1425,7 +1639,7 @@ echo done"#;
             fs::write(&older, format!("#!/bin/bash\necho '{v} (Claude Code)'\n")).unwrap();
             fs::set_permissions(&older, fs::Permissions::from_mode(0o755)).unwrap();
             s.host.claude = Some(older);
-            let Err(e) = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None, None) else {
+            let Err(e) = prepare(&s.cfg, &s.host, "t5-claude", &s.wt, None, None, false) else {
                 panic!("launched Claude Code {v}");
             };
             assert!(e.contains(why), "{v}: {e}");
@@ -1477,7 +1691,7 @@ echo done"#;
     /// A prepared launch whose `igris` is this test binary, so the policy lets it run inside.
     fn launch_for_check(s: &mut Setup, task: &str) -> Launch {
         s.host.igris = probe().0;
-        prepare(&s.cfg, &s.host, task, &s.wt, None, None).unwrap()
+        prepare(&s.cfg, &s.host, task, &s.wt, None, None, false).unwrap()
     }
 
     /// The check's canaries, as files that may be left on the host.
@@ -1725,13 +1939,13 @@ echo done"#;
             .join("node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js");
         let text = fs::read_to_string(&cli).unwrap();
         fs::write(&cli, format!("{text}\n// changed\n")).unwrap();
-        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None, None) else {
+        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None, None, false) else {
             panic!("launched a changed srt");
         };
         assert!(why.contains("igris doctor"), "{why}");
 
         fs::remove_dir_all(s.cfg.paths.srt()).unwrap();
-        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None, None) else {
+        let Err(why) = prepare(&s.cfg, &s.host, "t2-claude", &s.wt, None, None, false) else {
             panic!("launched without srt");
         };
         assert!(why.contains("igris doctor"), "{why}");

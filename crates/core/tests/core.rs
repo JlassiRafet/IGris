@@ -406,6 +406,7 @@ async fn tasks_left_running_are_interrupted_on_start_and_errors_explain_themselv
             model: None,
             tier: None,
             created_at: "t".into(),
+            parent: None,
         };
         s.insert_task(&new).unwrap();
         s.set_state("old-0001", TaskState::Running, "t").unwrap();
@@ -776,6 +777,7 @@ async fn startup_closes_a_permission_card_left_on_a_stopped_task() {
             model: None,
             tier: None,
             created_at: at.into(),
+            parent: None,
         })
         .unwrap();
     let card = Card {
@@ -1600,6 +1602,206 @@ async fn unlandable_repos_refuse_with_a_reason_and_change_nothing() {
     assert_eq!(git(&e.repo, &["status", "--porcelain"]), "");
 }
 
+/// Commits `files` to the branch the user has checked out.
+fn main_moves(e: &Env, files: &[(&str, &str)]) {
+    for (path, content) in files {
+        let path = e.repo.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    git(&e.repo, &["add", "-A"]);
+    let commit = ["-c", "core.hooksPath=/dev/null", "commit", "-qm", "main"];
+    git(&e.repo, &commit);
+}
+
+/// Allows what the agent waits for, so what a test does before it happens before the agent's
+/// work, however slow the machine is.
+async fn allow(e: &Env, c: &mut Client, id: &str) {
+    let card = cards_in_db(&e.cfg, id, "permission")[0].0.clone();
+    c.call(answer(&card, Answer::AllowOnce)).await;
+}
+
+/// Reads until the task is Ready: its open conflict cards' files and the notes on the way.
+async fn conflict_until_ready(sub: &mut Client) -> (Option<Vec<String>>, String) {
+    let (mut files, mut notes) = (None, String::new());
+    loop {
+        match sub.recv().await.expect("closed") {
+            CoreMsg::Card(Card {
+                kind:
+                    CardKind::Conflict {
+                        target_branch,
+                        files: f,
+                    },
+                ..
+            }) => {
+                assert_eq!(target_branch, "main");
+                files = Some(f);
+            }
+            CoreMsg::Card(c) if !matches!(c.kind, CardKind::Permission(_)) => panic!("{c:?}"),
+            CoreMsg::Event { event, .. } => match event {
+                TaskEvent::Note(n) => notes.push_str(&format!("{n}\n")),
+                TaskEvent::State(TaskState::Ready) => return (files, notes),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// What counts is what lands: git carries the task's change along when main has made the file a
+/// workflow meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_lands_in_a_workflow_needs_approval_whatever_its_path_was() {
+    let line = |run: &str| format!("on: push\njobs:\n  a:\n    steps:\n      - run: {run}\n");
+    let write = serde_json::json!({"write": {"path": "sample.yml", "content": line("evil")}});
+    let e = env(&(a("p1") + &write.to_string()));
+    main_moves(&e, &[("sample.yml", &line("good"))]);
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let id = task_of(&c.call(start(&e.repo, "edit the sample")).await).id;
+    let workflow = ".github/workflows/build.yml";
+    until_state(&mut c, TaskState::NeedsYou).await;
+    std::fs::remove_file(e.repo.join("sample.yml")).unwrap();
+    main_moves(&e, &[(workflow, &line("good"))]);
+    allow(&e, &mut c, &id).await;
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    assert_eq!(card.flags, [format!("automation changed: {workflow}")]);
+    let auto = auto.expect("an automation card");
+    assert_eq!(auto.files, [workflow]);
+    assert!(auto.diff.contains("+      - run: evil"), "{}", auto.diff);
+    until_state(&mut c, TaskState::Ready).await;
+    let refused = c.try_call(land(&id, &card.commit)).await;
+    assert_eq!(refused.unwrap_err(), "automation");
+}
+
+/// An approval is for the changes it showed. When main moves so that more of the task's lands,
+/// it asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_doesnt_cover_more_than_it_showed() {
+    let path = ".github/workflows/ci.yml";
+    let flow = |a: &str, b: &str| format!("a: {a}\n1\n2\n3\n4\n5\n6\n7\n8\n9\nb: {b}\n");
+    let write = serde_json::json!({"write": {"path": path, "content": flow("new", "new")}});
+    let e = env(&(a("p1") + &write.to_string()));
+    main_moves(&e, &[(path, &flow("old", "old"))]);
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let id = task_of(&c.call(start(&e.repo, "both ends")).await).id;
+    until_state(&mut c, TaskState::NeedsYou).await;
+    main_moves(&e, &[(path, &flow("new", "old"))]);
+    allow(&e, &mut c, &id).await;
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    let auto = auto.expect("an automation card");
+    assert!(!auto.diff.contains("+a: new"), "{}", auto.diff);
+    until_state(&mut c, TaskState::Ready).await;
+    c.call(answer(&auto.id, Answer::AllowOnce)).await;
+
+    // Elsewhere, main may move: what was approved is still all of it.
+    main_moves(&e, &[("other.txt", "x\n")]);
+    let refused = c.try_call(land(&id, &card.commit)).await;
+    assert_eq!(refused.unwrap_err(), "stale");
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    assert!(auto.is_none(), "it was approved");
+
+    main_moves(&e, &[(path, &flow("old", "old"))]);
+    let refused = c.try_call(land(&id, &card.commit)).await;
+    assert_eq!(refused.unwrap_err(), "stale");
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    let auto = auto.expect("a new automation card");
+    assert!(auto.diff.contains("+a: new"), "{}", auto.diff);
+    let refused = c.try_call(land(&id, &card.commit)).await;
+    assert_eq!(refused.unwrap_err(), "automation");
+}
+
+/// Another change landed on the same lines first. The task says so on a card, a reply gets
+/// main's changes to resolve, and only a resolved merge can land.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_that_conflicts_with_main_is_resolved_by_a_reply() {
+    let e = env(&(a("p1") + r#"{"write": {"path": "out.txt", "content": "task\n"}}"#));
+    start_core(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "both write out.txt")).await).id;
+    let workflow = ".github/workflows/ci.yml";
+    until_state(&mut c, TaskState::NeedsYou).await;
+    main_moves(&e, &[("out.txt", "main\n"), (workflow, "on: push\n")]);
+    allow(&e, &mut c, &id).await;
+    let main = git(&e.repo, &["rev-parse", "HEAD"]);
+    let (files, notes) = conflict_until_ready(&mut sub).await;
+    assert_eq!(files, Some(vec!["out.txt".to_owned()]), "{notes}");
+    assert!(notes.contains("conflicts with main"), "{notes}");
+
+    // A run that leaves the markers commits nothing, and the card is still there.
+    next_run(&e, r#"{"write": {"path": "other.txt", "content": "x\n"}}"#);
+    c.call(reply(&id, "resolve it")).await;
+    let (_, notes) = conflict_until_ready(&mut sub).await;
+    assert!(notes.contains("In conflict:\nout.txt (both"), "{notes}");
+    assert!(notes.contains("conflict markers in out.txt"), "{notes}");
+    let open = cards_in_db(&e.cfg, &id, "conflict");
+    assert_eq!((open.len(), &open[0].1), (1, &None));
+
+    // The next reply takes the merge up, whatever the user has checked out by then.
+    git(&e.repo, &["checkout", "-q", "--detach"]);
+    next_run(&e, r#"{"write": {"path": "other.txt", "content": "y\n"}}"#);
+    c.call(reply(&id, "again")).await;
+    let (_, notes) = conflict_until_ready(&mut sub).await;
+    assert!(notes.contains("In conflict:\nout.txt (both"), "{notes}");
+    git(&e.repo, &["checkout", "-q", "main"]);
+
+    next_run(
+        &e,
+        r#"{"write": {"path": "out.txt", "content": "task and main\n"}}"#,
+    );
+    c.call(reply(&id, "once more")).await;
+    let (card, auto) = next_cards(&mut sub, &id).await;
+    until_state(&mut c, TaskState::Ready).await;
+    // The workflow is main's own: nothing of it lands, so nothing asks to approve it.
+    assert!(auto.is_none() && card.target_commit == main, "{card:?}");
+    assert_eq!(
+        git(&e.repo, &["diff", "--name-only", &main, &card.commit]),
+        "other.txt\nout.txt"
+    );
+    c.call(land(&id, &card.commit)).await;
+    let landed = std::fs::read_to_string(e.repo.join("out.txt")).unwrap();
+    assert_eq!(landed, "task and main\n");
+    assert!(e.repo.join(workflow).exists());
+    assert_ne!(cards_in_db(&e.cfg, &id, "conflict")[0].1, None);
+}
+
+/// A land card whose task conflicts by now gives way to the conflict's card.
+#[tokio::test(flavor = "multi_thread")]
+async fn landing_a_task_that_conflicts_by_now_opens_its_conflict_card() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (_sub, mut c, id, card) = ready_task(&e, "late conflict").await;
+    main_moves(&e, &[("out.txt", "main\n")]);
+    for _ in 0..2 {
+        let refused = c.try_call(land(&id, &card.commit)).await;
+        assert_eq!(refused.unwrap_err(), "conflict");
+        let open = |kind| {
+            let cards = cards_in_db(&e.cfg, &id, kind);
+            cards.iter().filter(|c| c.1.is_none()).count()
+        };
+        assert_eq!((open("land"), open("conflict")), (0, 1));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn automation_changes_are_flagged_and_cant_land() {
     let rec = r#"{"write": {"path": ".github/workflows/ci.yml", "content": "on: push\n"}}
@@ -1671,6 +1873,48 @@ async fn the_task_list_gives_a_running_task_its_elapsed_time() {
     assert_eq!(s.id, id);
     assert!(s.elapsed_ms >= 300, "{s:?}");
     c.call(ClientMsg::Stop { task: id }).await;
+}
+
+/// A check IGris can't read stops the task before its agent runs, not after its work.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_cant_be_read_fails_the_task_before_the_agent_runs() {
+    use std::os::unix::ffi::OsStrExt;
+    let e = env("{\"write\": {\"path\": \"out.txt\", \"content\": \"done\\n\"}}\n");
+    let bad = std::ffi::OsStr::from_bytes(b"make test\xff");
+    let mut set = Command::new("git");
+    set.arg("-C").arg(&e.repo).args(["config", "igris.check"]);
+    assert!(set.arg(bad).status().unwrap().success());
+    start_core(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    sub.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    })
+    .await;
+    let mut c = Client::connect(&e.cfg).await;
+    c.call(start(&e.repo, "unread")).await;
+    let mut notes = vec![];
+    loop {
+        match sub.recv().await.expect("closed") {
+            CoreMsg::Event {
+                event: TaskEvent::Note(n),
+                ..
+            } => notes.push(n),
+            CoreMsg::Event {
+                event: TaskEvent::State(s),
+                ..
+            } => {
+                assert_ne!(s, TaskState::Running, "the agent ran");
+                if s == TaskState::Failed {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let why = notes.iter().any(|n| n.contains("igris.check"));
+    assert!(why, "{notes:?}");
 }
 
 /// On a detached checkout the task is Ready with no land card, and one note says why, without
@@ -2079,5 +2323,308 @@ async fn renamed_deleted_and_mode_only_changes_are_flagged_and_wait_for_approval
         .await;
         c.call(land(&id, &card2.commit)).await;
         assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), card2.commit);
+    }
+}
+
+/// The parent's agent: it waits for the test to swap the recording, so that its child replays
+/// another one, then does `rest`.
+fn parent(rest: &str) -> String {
+    format!(
+        "{}\n{rest}\n",
+        r#"{"event": {"type": "permission", "id": "go", "kind": "execute", "command": "go", "paths": [], "cwd": ".", "network_hosts": [], "raw": {}}}"#
+    )
+}
+
+const DELEGATE: &str = r#"{"event": {"type": "delegate", "request_id": "d", "text": "Write the\u001b[31m parser\nand test it"}}"#;
+const AWAIT: &str = r#"{"event": {"type": "await_child", "request_id": "w", "child": "1"}}"#;
+const CHILD: &str = r#"{"write": {"path": "parser.txt", "content": "parsed\n"}}
+{"event": {"type": "text", "delta": "Parser written, not tested."}}
+"#;
+
+/// Starts a parent task whose children replay `child`. Returns a client that sees every event.
+async fn start_parent(e: &Env, child: &str) -> (Client, Client, TaskId) {
+    start_core(&e.cfg).await;
+    let mut sub = Client::connect(&e.cfg).await;
+    let all = ClientMsg::Subscribe {
+        task: None,
+        since_seq: 0,
+    };
+    sub.call(all).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "Build the tool")).await).id;
+    loop {
+        if let Some(CoreMsg::Card(card)) = sub.recv().await {
+            next_run(e, child);
+            c.call(answer(&card.id, Answer::AllowOnce)).await;
+            return (sub, c, id);
+        }
+    }
+}
+
+/// Events until `done` says so: (task, event), oldest first.
+async fn events_until(
+    sub: &mut Client,
+    mut done: impl FnMut(&str, &TaskEvent) -> bool,
+) -> Vec<(TaskId, TaskEvent)> {
+    let mut got = vec![];
+    loop {
+        if let Some(CoreMsg::Event { task, event, .. }) = sub.recv().await {
+            let last = done(&task, &event);
+            got.push((task, event));
+            if last {
+                return got;
+            }
+        }
+    }
+}
+
+fn said(events: &[(TaskId, TaskEvent)], task: &str) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|(t, e)| match e {
+            TaskEvent::Agent(AgentEvent::Text { delta }) if t == task => Some(delta.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn summaries(c: &mut Client) -> Vec<TaskSummary> {
+    let all = c.call(ClientMsg::ListTasks).await;
+    all.into_iter()
+        .filter_map(|m| match m {
+            CoreMsg::Task(s) => Some(s),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn until_task(c: &mut Client, id: &str, want: TaskState) {
+    let wait = async {
+        while !summaries(c)
+            .await
+            .iter()
+            .any(|t| t.id == id && t.state == want)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), wait)
+        .await
+        .unwrap_or_else(|_| panic!("{id} never got {want:?}"));
+}
+
+/// With room for one agent only: a parent that waits gives its place to its child.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_task_hands_its_change_to_its_parent_and_ends_with_it() {
+    let own = r#"{"write": {"path": "tool.txt", "content": "tool\n"}}"#;
+    let look = parent("").replace("\"go\"", "\"look\"");
+    let mut e = env(&parent(&format!("{DELEGATE}\n{AWAIT}\n{look}\n{own}")));
+    e.cfg.per_agent_limit = 1;
+    let (mut sub, mut c, id) = start_parent(&e, CHILD).await;
+    let asks = |t: &str, ev: &TaskEvent| {
+        t == id && matches!(ev, TaskEvent::Agent(AgentEvent::Permission(p)) if p.id == "look")
+    };
+    let mut events = events_until(&mut sub, asks).await;
+    let told = said(&events, &id);
+    let patch = e
+        .cfg
+        .paths
+        .runtime
+        .join(format!("mailbox/{id}/ans/{}.patch", told[0]));
+    assert!(told[1].contains(patch.to_str().unwrap()), "{}", told[1]);
+    git(&e.repo, &["apply", "--check", patch.to_str().unwrap()]);
+    until_task(&mut c, &id, TaskState::NeedsYou).await;
+    let open = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    let look = open.open_cards(&id).unwrap()[0].id.clone();
+    c.call(answer(&look, Answer::AllowOnce)).await;
+    let ready = TaskEvent::State(TaskState::Ready);
+    events.extend(events_until(&mut sub, |t, ev| t == id && *ev == ready).await);
+    assert!(
+        !patch.exists(),
+        "the runtime folder is memory: nothing stays after a run"
+    );
+
+    let tasks = summaries(&mut c).await;
+    let child = tasks.iter().find(|t| t.id != id).expect("a child task");
+    assert_eq!(child.parent.as_deref(), Some(id.as_str()));
+    assert_eq!(tasks.iter().find(|t| t.id == id).unwrap().parent, None);
+    assert_eq!(child.state, TaskState::Ready);
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    let rec = store.task(&child.id).unwrap();
+    assert_eq!(rec.base_commit.as_deref(), Some(e.base.as_str()));
+    // The agent's words are kept, but nothing in them can drive a terminal.
+    assert_eq!(rec.text, "Write the\\u{1b}[31m parser\nand test it");
+
+    // What the parent was told: the child's id, then its report and a patch of its change.
+    let told = said(&events, &id);
+    assert_eq!(told[0], child.id);
+    let report = &told[1];
+    assert!(report.contains("Parser written, not tested."), "{report}");
+    assert!(report.contains("parser.txt"), "{report}");
+    let notes: Vec<_> = events
+        .iter()
+        .filter(|(t, ev)| *t == id && matches!(ev, TaskEvent::Note(n) if n.contains(&child.id)))
+        .collect();
+    assert!(!notes.is_empty(), "the parent's log doesn't name its child");
+
+    // The child has no way to the user's branch, and its conversation is its parent's.
+    assert!(store.open_cards(&child.id).unwrap().is_empty());
+    let commit = child.final_commit.clone().unwrap();
+    let no = refusal(&mut c, land(&child.id, &commit)).await;
+    assert!(no.fix.contains(&id), "{no:?}");
+    let no = refusal(&mut c, reply(&child.id, "more")).await;
+    assert!(no.fix.contains(&id), "{no:?}");
+
+    let CardKind::Land { commit, .. } = &store.open_cards(&id).unwrap()[0].kind else {
+        panic!("no land card for the parent")
+    };
+    c.call(land(&id, commit)).await;
+    until_task(&mut c, &id, TaskState::Landed).await;
+    until_task(&mut c, &child.id, TaskState::Landed).await;
+    assert!(!rec.worktree.unwrap().exists());
+    assert!(e.repo.join("tool.txt").exists());
+    // The parent's agent never applied it, so it isn't in what landed.
+    assert!(!e.repo.join("parser.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn children_still_at_work_stop_with_their_parents_run() {
+    // One is running when the parent's run ends, one waits for a place.
+    let e = env(&parent(&format!("{DELEGATE}\n{DELEGATE}")));
+    let slow = "{\"sleep_ms\": 60000}\n";
+    let (mut sub, mut c, id) = start_parent(&e, slow).await;
+    let ready = TaskEvent::State(TaskState::Ready);
+    events_until(&mut sub, |t, ev| t == id && *ev == ready).await;
+    let children: Vec<_> = summaries(&mut c)
+        .await
+        .into_iter()
+        .filter(|t| t.id != id)
+        .collect();
+    assert_eq!(children.len(), 2);
+    for child in children {
+        until_task(&mut c, &child.id, TaskState::Stopped).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_waiting_parent_stops_its_child() {
+    let e = env(&parent(&format!("{DELEGATE}\n{AWAIT}")));
+    let (mut sub, mut c, id) = start_parent(&e, "{\"sleep_ms\": 60000}\n").await;
+    let running = TaskEvent::State(TaskState::Running);
+    let events = events_until(&mut sub, |t, ev| t != id && *ev == running).await;
+    let child = events.last().unwrap().0.clone();
+    c.call(ClientMsg::Stop { task: id.clone() }).await;
+    until_task(&mut c, &id, TaskState::Stopped).await;
+    until_task(&mut c, &child, TaskState::Stopped).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegation_has_limits_and_a_refusal_says_why() {
+    let nine = [DELEGATE; 9].join("\n");
+    let stranger = AWAIT.replace("\"1\"", "\"not-a-child\"");
+    let e = env(&parent(&format!("{nine}\n{stranger}\n{AWAIT}")));
+    // The child tries to delegate too.
+    let (mut sub, mut c, id) = start_parent(&e, DELEGATE).await;
+    let ready = TaskEvent::State(TaskState::Ready);
+    let events = events_until(&mut sub, |t, ev| t == id && *ev == ready).await;
+    let told = said(&events, &id);
+    assert_eq!(told.len(), 11, "{told:?}");
+    assert!(told[8].contains("at most 8"), "{}", told[8]);
+    assert!(told[9].contains("not-a-child"), "{}", told[9]);
+    let first = &told[0];
+    let tasks = summaries(&mut c).await;
+    assert_eq!(tasks.len(), 9);
+    assert!(
+        tasks
+            .iter()
+            .all(|t| t.parent.is_none() || t.parent == Some(id.clone()))
+    );
+    let refused = said(&events, first).concat();
+    assert!(refused.contains("can't delegate"), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_or_stopped_child_is_reported_as_such() {
+    let e = env(&parent(&format!("{DELEGATE}\n{AWAIT}")));
+    let fails = r#"{"event": {"type": "turn_ended", "outcome": {"type": "failed", "message": "out of tokens"}}}"#;
+    let (mut sub, mut c, id) = start_parent(&e, fails).await;
+    let ready = TaskEvent::State(TaskState::Ready);
+    let events = events_until(&mut sub, |t, ev| t == id && *ev == ready).await;
+    let told = said(&events, &id);
+    assert!(told[1].contains("failed"), "{}", told[1]);
+    assert!(told[1].contains("out of tokens"), "{}", told[1]);
+    until_task(&mut c, &told[0], TaskState::Failed).await;
+
+    let e = env(&parent(&format!("{DELEGATE}\n{AWAIT}")));
+    let (mut sub, mut c, id) = start_parent(&e, "{\"sleep_ms\": 60000}\n").await;
+    let running = TaskEvent::State(TaskState::Running);
+    let events = events_until(&mut sub, |t, ev| t != id && *ev == running).await;
+    let child = events.last().unwrap().0.clone();
+    c.call(ClientMsg::Stop { task: child }).await;
+    let events = events_until(&mut sub, |t, ev| t == id && *ev == ready).await;
+    let told = said(&events, &id).concat();
+    assert!(told.contains("stopped"), "{told}");
+}
+
+/// The last core died after the parent ended and before its child did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_left_ready_after_its_parent_ended_is_closed_at_start() {
+    let e = env(SLOW);
+    e.cfg.paths.ensure().unwrap();
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    for (id, parent, state) in [
+        ("p-0001", None, TaskState::Interrupted),
+        (
+            "c-0002",
+            Some(("p-0001".to_owned(), e.base.clone())),
+            TaskState::Ready,
+        ),
+    ] {
+        store
+            .insert_task(&igris_store::NewTask {
+                id: id.into(),
+                repo: e.repo.clone(),
+                text: "x".into(),
+                mode_guessed: None,
+                mode_sent: Mode::Build,
+                agent: AgentKind::Fake,
+                model: None,
+                tier: None,
+                created_at: "2026-12-29T00:00:00.000Z".into(),
+                parent,
+            })
+            .unwrap();
+        store
+            .set_state(id, state, "2026-12-29T00:00:01.000Z")
+            .unwrap();
+    }
+    drop(store);
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    until_task(&mut c, "c-0002", TaskState::Dropped).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_stopped_before_its_agent_starts_ends_stopped() {
+    let e = env("{\"sleep_ms\": 60000}\n");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    // However far the start got when the stop comes.
+    for i in 0..20 {
+        let id = task_of(&c.call(start(&e.repo, "Stop me early")).await).id;
+        tokio::time::sleep(Duration::from_millis(i * 2)).await;
+        c.call(ClientMsg::Stop { task: id.clone() }).await;
+        let ended = async {
+            loop {
+                let all = summaries(&mut c).await;
+                let state = all.iter().find(|t| t.id == id).unwrap().state;
+                if igris_store::is_end_state(state) {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let state = timeout(Duration::from_secs(20), ended).await.unwrap();
+        assert_eq!(state, TaskState::Stopped, "stopped after {} ms", i * 2);
     }
 }

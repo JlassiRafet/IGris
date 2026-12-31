@@ -5,6 +5,7 @@
 #![deny(clippy::significant_drop_in_scrutinee)]
 
 mod checks;
+mod child;
 mod claude;
 mod conn;
 mod engine;
@@ -12,6 +13,7 @@ mod land;
 pub mod mailbox;
 pub mod paths;
 pub mod text;
+mod tools;
 mod util;
 
 use std::io;

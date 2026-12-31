@@ -34,10 +34,12 @@ pub struct Shared {
 }
 
 /// A task that holds one of its agent type's slots.
-struct Live {
+pub(crate) struct Live {
     kind: AgentKind,
     started: Instant,
-    agent: Option<mpsc::Sender<AgentCommand>>,
+    pub(crate) agent: Option<mpsc::Sender<AgentCommand>>,
+    /// The child tasks the agent waits for, with its requests to answer once each is done.
+    pub(crate) awaiting: HashMap<TaskId, Vec<String>>,
     /// Accepted next-turn prompts, paired with the event that recorded each submission.
     /// Closing admission and choosing the next turn both happen under the live-task lock.
     messages: Option<VecDeque<(u64, String)>>,
@@ -59,6 +61,7 @@ impl Live {
             kind: rec.agent.clone(),
             started: Instant::now(),
             agent: None,
+            awaiting: HashMap::new(),
             messages: None,
             cards: HashMap::new(),
             remembered: HashMap::new(),
@@ -120,7 +123,7 @@ impl Shared {
         self.store.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn live(&self) -> MutexGuard<'_, HashMap<TaskId, Live>> {
+    pub(crate) fn live(&self) -> MutexGuard<'_, HashMap<TaskId, Live>> {
         self.live.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -246,26 +249,33 @@ fn summary(r: &TaskRecord, elapsed_ms: u64) -> TaskSummary {
         elapsed_ms,
         needs_you: r.state == TaskState::NeedsYou,
         final_commit: r.final_commit.clone(),
+        parent: r.parent.clone(),
     }
 }
 
-/// Starts queued tasks, oldest first, while their agent type has a free slot.
+/// Starts queued tasks while their agent type has a free slot: child tasks first, since a task
+/// at work needs them, then oldest first.
 pub fn schedule(sh: &Arc<Shared>) {
     // Held from reading the queue to claiming from it, so a task `take_back` took off the
     // queue is never started.
     let mut live = sh.live();
     // shortcut: scans every task; a state index in the store when task counts grow.
     let all = sh.store().tasks();
-    let queued: Vec<TaskRecord> = match all {
+    let mut queued: Vec<TaskRecord> = match all {
         Ok(all) => all
             .into_iter()
             .filter(|t| t.state == TaskState::Queued)
             .collect(),
         Err(_) => return,
     };
+    queued.sort_by_key(|t| t.parent.is_none());
     for rec in queued {
-        // A check run again for a Ready task has no agent, and takes no agent's place.
-        let has_place = |l: &&Live| l.kind == rec.agent && (l.agent.is_some() || l.check.is_none());
+        // A check run again for a Ready task has no agent, and takes no agent's place. Nor does
+        // an agent that waits for a child: children could otherwise wait for it forever. Once
+        // it goes on, one agent more than the limit can be at work for a while.
+        let has_place = |l: &&Live| {
+            l.kind == rec.agent && (l.agent.is_some() || l.check.is_none()) && l.awaiting.is_empty()
+        };
         let busy = live.values().filter(has_place).count();
         if busy >= sh.cfg.per_agent_limit || live.contains_key(&rec.id) {
             continue;
@@ -293,8 +303,12 @@ async fn drive(sh: Arc<Shared>, rec: TaskRecord, reply: Option<String>) {
         let _ = sh.emit(&rec.id, TaskEvent::Note(note));
         let _ = sh.set_state(&rec.id, state);
     }
+    crate::child::stop_all(&sh, &rec.id).await;
     sh.live().remove(&rec.id);
     schedule(&sh);
+    crate::child::ended(&sh, &rec.id).await;
+    let _guard = sh.landing.lock().await;
+    crate::child::settle(&sh, &rec.id).await;
 }
 
 /// A launch IGris refused: the `Problem` goes to every client watching all tasks, and its
@@ -322,6 +336,9 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
     let id = rec.id.as_str();
     sh.set_state(id, TaskState::Preparing)?;
     let prompt = reply.unwrap_or(&rec.text);
+    // Read again when the work is done; a setting that can't be read shouldn't cost a run first.
+    let repo = rec.repo.clone();
+    blocking(move || igris_workspace::user_check(&repo)).await?;
     let wt = if reply.is_some() {
         let (Some(path), Some(branch), Some(base)) = (
             rec.worktree.clone(),
@@ -334,14 +351,48 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
     } else {
         let repo = rec.repo.clone();
         let task = rec.id.clone();
-        let wt =
-            blocking(move || igris_workspace::create(&repo, &task, BaseChoice::LastCommit)).await?;
+        // A child starts where its parent did, wherever the user's checkout is by now.
+        let base = rec.base_commit.clone();
+        let wt = blocking(move || match base {
+            Some(base) => igris_workspace::create_at(&repo, &task, &base),
+            None => igris_workspace::create(&repo, &task, BaseChoice::LastCommit),
+        })
+        .await?;
         sh.store()
             .set_worktree(id, &wt, &now())
             .map_err(|e| e.to_string())?;
         wt
     };
+    let (mut merge, mut unmerged) = (None, None);
+    if reply.is_some() {
+        let (repo, w) = (rec.repo.clone(), wt.clone());
+        let note = match blocking(move || crate::land::merge_target(&repo, &w)).await {
+            Ok(m) => {
+                merge = m;
+                merge.as_ref().map(|m| m.note.clone())
+            }
+            // What an earlier reply left unfinished can be in the way: this one finishes that, and
+            // the conflict's card is there again after it.
+            Err(why) => {
+                unmerged = Some(format!(
+                    "The task conflicts with the branch it lands on, which couldn't be merged \
+                     into its worktree for this reply: {}",
+                    crate::text::clean(&why)
+                ));
+                unmerged.clone()
+            }
+        };
+        if let Some(note) = note {
+            sh.emit(id, TaskEvent::Note(note))?;
+        }
+    }
     sh.set_state(id, TaskState::Running)?;
+    // The agent's own git starts from what IGris committed, so a reply's agent doesn't see its
+    // earlier work as unsaved, or undo it with a restore. Its children start there too.
+    let merged = merge.as_ref().map(|m| m.start.clone());
+    let start = merged
+        .or_else(|| rec.final_commit.clone())
+        .unwrap_or_else(|| wt.base.clone());
 
     let (etx, mut erx) = mpsc::channel(256);
     let agent = match rec.agent {
@@ -368,13 +419,13 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
                 .map_err(|e| e.to_string())?
         }
         AgentKind::Claude => {
-            // The agent's own git starts from what IGris committed, so a reply's agent doesn't
-            // see its earlier work as unsaved, or undo it with a restore.
-            let start = Worktree {
-                base: rec.final_commit.clone().unwrap_or_else(|| wt.base.clone()),
+            let w = Worktree {
+                base: start.clone(),
                 ..wt.clone()
             };
-            let (cfg, task, w, model) = (sh.cfg.clone(), rec.id.clone(), start, rec.model.clone());
+            let (cfg, task, model) = (sh.cfg.clone(), rec.id.clone(), rec.model.clone());
+            // One level: a child does its part itself.
+            let delegate = rec.parent.is_none();
             let resume = match reply {
                 Some(_) => Some(
                     rec.agent_session
@@ -385,7 +436,8 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
             };
             let launch = blocking(move || {
                 let host = crate::claude::Host::from_env()?;
-                crate::claude::prepare(&cfg, &host, &task, &w, model.as_deref(), resume.as_deref())
+                let (model, resume) = (model.as_deref(), resume.as_deref());
+                crate::claude::prepare(&cfg, &host, &task, &w, model, resume, delegate)
             })
             .await
             .map_err(|why| {
@@ -412,11 +464,24 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
         }
         ref other => return Err(format!("the {other:?} agent arrives in a later version")),
     };
-    if let Some(l) = sh.live().get_mut(id) {
+    let cancelled = sh.live().get_mut(id).is_some_and(|l| {
         l.agent = Some(agent.commands.clone());
         l.messages = Some(VecDeque::new());
+        l.cancelled
+    });
+    let mut sent = match rec.parent {
+        Some(_) => format!("{}\n\n{prompt}", crate::child::BRIEF),
+        None => prompt.to_owned(),
+    };
+    if let Some(m) = &merge {
+        sent.push_str(&format!("\n\n{}", m.told));
     }
-    let mut sent = prompt.to_owned();
+    if let Some(why) = unmerged {
+        sent.push_str(&format!(
+            "\n\n{why}\nIGris tries again on the next reply. Finish what you left undone in those \
+             files; move or remove an ignored file that is in the way if it isn't needed."
+        ));
+    }
     if reply.is_some() {
         let note = match crate::checks::unpassed(sh, rec).await {
             Ok(None) => None,
@@ -430,9 +495,15 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
             sh.emit(id, TaskEvent::Note(note))?;
         }
     }
+    let begin = if cancelled {
+        // Stopped while it was being prepared: the agent ends without a prompt.
+        AgentCommand::Stop
+    } else {
+        AgentCommand::Prompt(sent)
+    };
     agent
         .commands
-        .send(AgentCommand::Prompt(sent))
+        .send(begin)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -513,6 +584,28 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
                 );
                 sh.set_state_with_live(id, TaskState::NeedsYou, Some(l))?;
             }
+            AgentEvent::Delegate { request_id, text } => {
+                let (ok, text) = match crate::child::delegate(sh, rec, &start, &text) {
+                    Ok(child) => (true, child),
+                    Err(why) => (false, why),
+                };
+                let reply = AgentCommand::Reply {
+                    request_id,
+                    ok,
+                    text,
+                };
+                let _ = agent.commands.send(reply).await;
+            }
+            AgentEvent::AwaitChild { request_id, child } => {
+                if let Some((ok, text)) = crate::child::wait(sh, id, &child, &request_id).await {
+                    let reply = AgentCommand::Reply {
+                        request_id,
+                        ok,
+                        text,
+                    };
+                    let _ = agent.commands.send(reply).await;
+                }
+            }
             AgentEvent::TurnEnded { outcome: o } => {
                 if rec.agent == AgentKind::Fake
                     && let Some(text) = sh.next_message(id, o == TurnOutcome::Completed)?
@@ -532,12 +625,30 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
             _ => {}
         }
     };
+    crate::child::stop_all(sh, id).await;
+    // The mailbox is in memory, and can hold its children's patches.
+    if let Err(e) = crate::mailbox::remove(&sh.cfg.paths.runtime, id) {
+        sh.emit(
+            id,
+            TaskEvent::Note(format!("The task's mailbox couldn't be removed: {e}")),
+        )?;
+    }
     // After every run, failed ones too: nothing the agent left may lead a person's git into
     // its repos. If that can't be done, nothing is committed.
-    let path = wt.clone();
-    let removed = blocking(move || igris_workspace::clean_after_run(&path))
-        .await
-        .map_err(|e| format!("the cleanup after the run failed: {e}"))?;
+    let (mut path, repo) = (wt.clone(), rec.repo.clone());
+    let removed = blocking(move || {
+        // The links kept are the user's: those of their commit the task was last built on.
+        path.base = match merge {
+            Some(m) => m.theirs,
+            None => {
+                let tip = igris_workspace::tip(&repo, &path.branch)?;
+                igris_workspace::last_merged(&repo, &path.base, &tip)?
+            }
+        };
+        igris_workspace::clean_after_run(&path)
+    })
+    .await
+    .map_err(|e| format!("the cleanup after the run failed: {e}"))?;
     for p in removed {
         sh.emit(
             id,
@@ -569,7 +680,7 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
         sh.set_state(id, TaskState::Ready)
     };
     match outcome {
-        Some(TurnOutcome::Completed | TurnOutcome::Interrupted) if cancelled => stopped(),
+        Some(TurnOutcome::Completed | TurnOutcome::Interrupted) | None if cancelled => stopped(),
         Some(TurnOutcome::Completed) if exit_code != Some(0) => Err(match exit_code {
             Some(code) => format!("the agent reported completion but exited with code {code}"),
             None => "the agent reported completion but exited without a success status".into(),
@@ -578,7 +689,11 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
             let path = wt.path.clone();
             let msg = commit_message(prompt);
             let repo = rec.repo.clone();
-            let check = blocking(move || igris_workspace::user_check(&repo)).await?;
+            let mut check = blocking(move || igris_workspace::user_check(&repo)).await?;
+            if rec.parent.is_some() {
+                // The check is for what lands, and that is its parent's change.
+                check = None;
+            }
             if let Some(c) = blocking(move || igris_workspace::commit(&path, &msg)).await? {
                 // Not passed until the check says so, whatever happens in between.
                 let overall = check.as_ref().map(|_| Overall::Failed);
@@ -607,7 +722,9 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
                     sh.set_state(id, TaskState::Checking)?;
                     on = crate::land::check(sh, id, check, rx).await?;
                 }
-                show_land_card(sh, id, on).await?;
+                if rec.parent.is_none() {
+                    show_land_card(sh, id, on).await?;
+                }
             } else {
                 sh.emit(
                     id,
@@ -628,7 +745,10 @@ async fn show_land_card(
     task: &str,
     passed: Option<String>,
 ) -> Result<(), String> {
-    if let Err((_, p)) = crate::land::open_card(sh, task, passed).await {
+    if let Err((code, p)) = crate::land::open_card(sh, task, passed).await
+        // A conflict has its own card and note.
+        && code != crate::land::CONFLICT
+    {
         sh.emit(
             task,
             TaskEvent::Note(format!("No land card yet: {} {}", p.what, p.why)),
@@ -837,34 +957,43 @@ fn start_task(
             ),
         )
     })?;
+    let started = enqueue(sh, |id| NewTask {
+        id,
+        repo: repo.clone(),
+        text: text.clone(),
+        mode_guessed: None,
+        mode_sent: mode,
+        agent: agent.clone(),
+        model: model.clone(),
+        tier: None,
+        created_at: now(),
+        parent: None,
+    });
+    Ok(vec![CoreMsg::Task(started.map_err(store_err)?)])
+}
+
+/// Records a new task under an id made from its text, and starts it when there is a place.
+pub(crate) fn enqueue(
+    sh: &Arc<Shared>,
+    new: impl Fn(TaskId) -> NewTask,
+) -> Result<TaskSummary, String> {
+    let text = new(TaskId::new()).text;
     let mut last = None;
     for _ in 0..5 {
-        let id = task_id(&text).map_err(store_err)?;
-        let new = NewTask {
-            id: id.clone(),
-            repo: repo.clone(),
-            text: text.clone(),
-            mode_guessed: None,
-            mode_sent: mode,
-            agent: agent.clone(),
-            model: model.clone(),
-            tier: None,
-            created_at: now(),
-        };
-        let inserted = sh.store().insert_task(&new);
+        let id = task_id(&text).map_err(|e| e.to_string())?;
+        let inserted = sh.store().insert_task(&new(id.clone()));
         match inserted {
             Ok(()) => {
-                sh.emit(&id, TaskEvent::State(TaskState::Queued))
-                    .map_err(store_err)?;
-                let s = sh.summary(&id).map_err(store_err)?;
+                sh.emit(&id, TaskEvent::State(TaskState::Queued))?;
+                let s = sh.summary(&id)?;
                 let _ = sh.tx.send(CoreMsg::Task(s.clone()));
                 schedule(sh);
-                return Ok(vec![CoreMsg::Task(s)]);
+                return Ok(s);
             }
             Err(e) => last = Some(e), // an id collision: try another
         }
     }
-    Err(store_err(last.map(|e| e.to_string()).unwrap_or_default()))
+    Err(last.map(|e| e.to_string()).unwrap_or_default())
 }
 
 fn export(sh: &Arc<Shared>, task: &str) -> Reply {
@@ -979,6 +1108,7 @@ async fn answer_card(sh: &Arc<Shared>, card: &str, answer: Answer, from: &str) -
 async fn message(sh: &Arc<Shared>, task: &str, text: String) -> Reply {
     let state = |sh: &Shared| sh.store().task(task).map(|t| t.state);
     if state(sh).is_ok_and(|s| s == TaskState::Ready) {
+        not_a_child(sh, task)?;
         // Never in the middle of a land or drop of the same task.
         let _guard = sh.landing.lock().await;
         if state(sh).map_err(store_err)? == TaskState::Ready {
@@ -1017,6 +1147,21 @@ async fn message(sh: &Arc<Shared>, task: &str, text: String) -> Reply {
     Ok(vec![])
 }
 
+/// Refuses what only a task the user started takes: a child's work is its parent's.
+pub(crate) fn not_a_child(sh: &Shared, task: &str) -> Result<(), (String, Problem)> {
+    let parent = sh.store().task(task).map_err(|_| not_found(task))?.parent;
+    parent.map_or(Ok(()), |parent| {
+        Err((
+            "child_task".into(),
+            problem(
+                format!("Task {task} is a child task: it takes no replies and never lands itself."),
+                format!("Its work goes to its parent task {parent}, which answers for it."),
+                format!("Reply to {parent}, or land that one."),
+            ),
+        ))
+    })
+}
+
 /// Takes a waiting task off the queue: Ready again if it waited with a reply, else `ended`.
 /// Returns its new state, or `None` if it isn't waiting.
 fn take_back(sh: &Shared, task: &str, ended: TaskState) -> Result<Option<TaskState>, String> {
@@ -1042,22 +1187,22 @@ fn take_back(sh: &Shared, task: &str, ended: TaskState) -> Result<Option<TaskSta
     Ok(Some(to))
 }
 
-async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
+pub(crate) async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
     sh.store().task(task).map_err(|_| not_found(task))?;
     if take_back(sh, task, TaskState::Stopped)
         .map_err(store_err)?
         .is_some()
     {
+        crate::child::ended(sh, task).await;
         return Ok(vec![]);
     }
     // Marked and read under one lock, so both are the same run's.
-    let mut checking = false;
     let agent = sh.live().get_mut(task).map(|l| {
         if let Some(check) = &l.check {
             check.send_replace(true);
-            checking = true;
         }
-        l.cancelled |= l.agent.is_some();
+        // One still being prepared stops when its agent starts.
+        l.cancelled |= l.agent.is_some() || l.check.is_none();
         l.agent.clone()
     });
     match agent {
@@ -1065,16 +1210,8 @@ async fn stop(sh: &Arc<Shared>, task: &str) -> Reply {
             let _ = a.send(AgentCommand::Stop).await;
             Ok(vec![])
         }
-        Some(None) if checking => Ok(vec![]),
-        // Holding a slot but no agent yet (preparing): it stops when the agent starts.
-        Some(None) => Err((
-            "busy".into(),
-            problem(
-                format!("Task {task} is still preparing."),
-                "Its agent hasn't started yet.",
-                "Try again in a moment.",
-            ),
-        )),
+        // Its check is told, or it stops when its agent starts.
+        Some(None) => Ok(vec![]),
         // Already ended: there is nothing to stop, and stopping never fails for it.
         None => Ok(vec![]),
     }
@@ -1086,6 +1223,9 @@ async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
     sh.store().task(task).map_err(|_| not_found(task))?;
     // One that never ran has nothing to clean up. A reply can't come back: it needs the guard.
     if take_back(sh, task, TaskState::Dropped).map_err(store_err)? == Some(TaskState::Dropped) {
+        // It waits for the guard held here.
+        let (sh, task) = (sh.clone(), task.to_owned());
+        tokio::spawn(async move { crate::child::ended(&sh, &task).await });
         return Ok(vec![]);
     }
     let rec = sh.store().task(task).map_err(|_| not_found(task))?;
@@ -1110,21 +1250,24 @@ async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
         ));
     }
     crate::land::close_card(sh, task, "user", "dropped")?;
+    clean_up(sh, &rec).await.map_err(store_err)?;
+    sh.set_state(task, TaskState::Dropped).map_err(store_err)?;
+    crate::child::settle(sh, task).await;
+    Ok(vec![])
+}
+
+/// Removes what a task that ends has on disk; its branch stays.
+pub(crate) async fn clean_up(sh: &Shared, rec: &TaskRecord) -> Result<(), String> {
     if rec.worktree.is_some() {
         let (repo, id) = (rec.repo.clone(), rec.id.clone());
-        blocking(move || igris_workspace::remove(&repo, &id))
-            .await
-            .map_err(store_err)?;
+        blocking(move || igris_workspace::remove(&repo, &id)).await?;
     }
-    let (cfg, id) = (sh.cfg.clone(), task.to_owned());
+    let (cfg, id) = (sh.cfg.clone(), rec.id.clone());
     blocking(move || {
         crate::checks::remove_logs(&cfg, &id)?;
         crate::claude::remove_task_dir(&cfg, &id)
     })
     .await
-    .map_err(store_err)?;
-    sh.set_state(task, TaskState::Dropped).map_err(store_err)?;
-    Ok(vec![])
 }
 
 #[cfg(test)]

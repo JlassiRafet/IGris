@@ -8,7 +8,7 @@ IGris is a local-first command center for coding agents, written in Rust. It run
 
 ## What it aims to do
 - **Run each task in its own boundary.** Every agent gets its own git worktree and a per-task sandbox: a private home and temp directories, its task workspace and the system resources it is allowed, and network only to the hosts it needs. Unrelated files, credentials and processes on your machine, and other tasks, are restricted.
-- **Keep you in charge.** An agent asks before it acts outside its sandbox, and IGris shows you the exact action. Nothing is approved by default, and an agent never lands its own work.
+- **Keep you in charge.** An agent works in its own copy of your repo: it edits files and runs commands there without asking, and the sandbox limits what they can reach. Anything else it asks for comes to you with the exact action. An agent never lands its own work: you review the whole change first.
 - **Check claims against facts.** IGris runs the check you name on each task's commit and reports what it verified itself, separately from what the agent says.
 - **Stay on your machine.** IGris runs locally and collects no telemetry; it sends nothing off the machine unless you turn it on. Agents talk to the providers you configure, limited by the task's network policy.
 
@@ -20,6 +20,8 @@ IGris runs on Linux (x86_64) and macOS (Apple silicon). Install the latest relea
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/JlassiRafet/IGris/releases/latest/download/igris-installer.sh | sh
 ```
+
+On Linux it picks a build for your system's glibc, or a static one if glibc is too old or missing. It needs `curl`, `tar` and `xz`.
 
 The installer checks the archive's SHA-256, puts `igris` in `$CARGO_HOME/bin` (`~/.cargo/bin` by default) and adds that folder to your `PATH`; set `IGRIS_NO_MODIFY_PATH=1` to leave your shell profile alone. Open a new terminal, then check it:
 
@@ -59,6 +61,10 @@ When the task is Ready, type a reply in its tab to continue it: answer the agent
 
 The agent works in its own git worktree under `.igris/worktrees/` (which IGris adds to `.git/info/exclude`), and IGris commits its change to a new branch. Your checkout is left as it was until you land.
 
+**Child tasks.** Claude Code can hand separate parts of a task to other agents that work at the same time; ask for it, or let it decide. Each part becomes a child task with its own worktree, sandbox and log, which Home shows as `working · for <parent task>`. A child starts from the commit its parent started from. When it is done, the parent's agent gets its report and a patch, applies what it wants, and answers for the whole: a child never lands by itself, and you review one change, the parent's. Children's permission requests come to you like any other. A task can start up to 8 children, and a child can't start its own. Children still at work when their parent's run ends are stopped, and finished ones close when the parent lands or is dropped.
+
+Two agents work at a time and more wait their turn; one that waits for its child leaves its place to it.
+
 **Don't run git inside a task's worktree.** Its files are the agent's, and an agent can leave a repo there whose settings run commands when you run git in that folder. IGris's own git never reads them, and after each run IGris removes the repos it finds, but that is best effort. Look at a task's changes through IGris (or `git log -p igris/<task>` in your own checkout), and consider `git config --global safe.bareRepository explicit`.
 
 **Cards.** When IGris needs your answer, a card appears above the input. Nothing is ever approved for you:
@@ -88,6 +94,8 @@ It also gives the size of the change. The short ids are only for reading: IGris 
 - **Drop** drops the task: nothing lands, and its branch stays;
 - **View diff** shows what git recorded for each commit (full ids, parents, author, committer, dates and full messages; git records these as given, so they don't prove who did the work), then `git diff` from the target commit to the proposed merge, which is exactly what lands. Esc closes it.
 
+**When your branch has changed the same lines**, git can't merge the task by itself, and a card names the files. **Have it resolved** (or any reply) merges your branch into the task's worktree and gives the agent the conflicts to resolve. IGris commits the result as a merge once no conflict markers are left; your check runs on it, and you review it on a new land card.
+
 To decide later, leave the card open. IGris lands only onto a branch (not a detached `HEAD`) that contains the commit the task started from, and only when git can fast-forward to the merge without touching your uncommitted changes. A task that changed nothing shows "nothing to land" with Drop.
 
 **Your check.** Name the command that must pass before a task lands, once per repo:
@@ -98,17 +106,19 @@ git config igris.check "cargo test --offline"
 
 After each commit, a reply's too, IGris runs it with `sh -c` in its own sandbox, on a fresh checkout of the merge that would land: not in the agent's worktree, and without your uncommitted files. It runs on Linux only for now, without network, for at most 30 minutes. Esc twice in the task's tab ends it and keeps the task. The land card says whether it passed; if it failed or didn't finish, the task's log shows the end of its output and where all of it is, and landing takes an explicit **Land anyway**. **Have it fixed** on that card sends the agent back to work; as with any reply you type then, IGris adds how the check went and the end of its output. If your branch has moved since then, **Land** lands nothing yet: IGris first runs the check on the new merge, then shows a new card for it. The agent can't change the command (IGris ignores files your git config includes, since one could be in the repo), but it can change the tests and scripts the command runs, so read the diff too.
 
-The check sees the programs in `/usr`. Name any other folder it needs, such as a toolchain in your home. It is read-only there, is found at the same place under `~`, and joins the check's `PATH` if it is on yours:
+Without `igris.check`, nothing is checked and the card says so.
+
+**Your tools.** An agent and your check see only the programs in `/usr`. Name any other folder a repo's tasks need, such as a toolchain in your home:
 
 ```sh
-git config --add igris.checkRead ~/.cargo/bin
-git config --add igris.checkRead ~/.cargo/registry
-git config --add igris.checkRead ~/.rustup
+git config --add igris.read ~/.cargo/bin
+git config --add igris.read ~/.cargo/registry
+git config --add igris.read ~/.rustup
 ```
 
-Name what is inside `~/.cache`, `~/.config` or `~/.local/share`, not those folders themselves: the check has its own.
+Each is read-only, is found at the same place under the task's own `~`, and joins its `PATH` if it is on yours. Tasks have no network for downloads, so fetch dependencies yourself first (`cargo fetch`). Name what is inside `~/.cache`, `~/.config` or `~/.local/share`, not those folders themselves: a task has its own. Like the check, this lives only in your git config.
 
-The code being checked can read the folders you name, so name none that hold secrets (`~/.cargo` itself can hold your crates.io token). Without `igris.check`, nothing is checked and the card says so.
+An agent sends what it reads to its model's provider, so name nothing that holds secrets: `~/.cargo` itself can hold your crates.io token.
 
 **Automation changes.** If the task adds, changes, renames or deletes a file that runs code (CI workflows, package scripts, git hooks, agent settings), or changes a file's mode, the land card offers **Review automation changes** instead of Land. Review shows those changes and asks you to approve them, for that exact commit. Approving lands nothing; Land then appears on the land card. If the task's branch moves, the approval no longer counts.
 
@@ -125,7 +135,7 @@ IGris runs Claude Code inside each task's sandbox. It offers Claude Code on the 
 
 | | Tested |
 |---|---|
-| System | Linux (x86_64) with unprivileged user namespaces |
+| System | Linux (x86_64) with unprivileged user namespaces ([Ubuntu 24.04 and later](#ubuntu-2404-and-later) need one step first) |
 | Sandbox | srt 0.0.83 (bubblewrap) |
 | Claude Code | 2.1.355; a newer version runs, marked "tested with 2.1.355" |
 | Node.js (runs srt) | 22.12.0 or newer |
@@ -133,14 +143,37 @@ IGris runs Claude Code inside each task's sandbox. It offers Claude Code on the 
 Anywhere else, `/model` says why Claude Code isn't offered, and new tasks run the fake agent. macOS runs IGris's sandbox tests in CI, but not Claude Code yet.
 
 1. **Install Claude Code and sign in with its own login**: run `claude`, then `/login`. This version uses Claude's own login only; using your own API key instead comes later. IGris uses the login Claude keeps in `$CLAUDE_CONFIG_DIR`, or `~/.claude` by default. IGris never opens that file; the task's sandbox can read it but not change it. IGris looks for `claude` at `$IGRIS_CLAUDE`, then `~/.local/bin/claude`, then on your `PATH`.
-2. **Run `igris doctor` in a terminal.** It checks bubblewrap, socat, ripgrep, Node.js, git, user namespaces, the runtime folder, Claude Code and its version, and the sign-in. It offers to install srt 0.0.83 into IGris's data folder with `npm ci` from the lockfile built into `igris`; answer y.
+2. **Run `igris doctor` in a terminal.** It checks bubblewrap, socat, ripgrep, bash, which, Node.js, git, user namespaces, the runtime folder, Claude Code and its version, and the sign-in. It offers to install srt 0.0.83 into IGris's data folder with `npm ci` from the lockfile built into `igris`; answer y.
 3. **Open `igris` in your repo.** Claude Code is the agent for new tasks when it is offered. Type `/model` and press Enter to see the agents and pick one.
 
-Inside the sandbox Claude Code can write only to its task's worktree and its own private home, and reach only api.anthropic.com, claude.ai and platform.claude.com. Commands Claude Code itself recognizes as only reading the task's files, such as `ls` or `git status`, run without asking. When it asks for permission, for example to change a file or run another command, the request comes to you as a card. Before each launch IGris checks the task's sandbox with its own probe: if the sandbox can't be set up or the check fails, Claude Code doesn't start and the task says why. A Claude Code task uses your own Claude plan or account.
+Inside the sandbox Claude Code can write only to its task's worktree and its own private home, and reach only api.anthropic.com, claude.ai and platform.claude.com. It edits files in its worktree and runs commands, such as your build and tests, without asking: the sandbox, not a card, limits what a command can reach, and the diff you review before anything lands shows what changed in the worktree. The rest comes to you as a card, such as editing a file outside the worktree, or changing files Claude Code protects, such as `.git` and `.claude`. The sandbox's own limits hold even after you allow one: a repo's `.claude` folder stays read-only. Before each launch IGris checks the task's sandbox with its own probe: if the sandbox can't be set up or the check fails, Claude Code doesn't start and the task says why. A Claude Code task uses your own Claude plan or account.
 
 Claude Code currently runs in Build mode. The fake agent also offers Plan, Ask, and Review for read-only demos.
 
-On Ubuntu 24.04 and later, AppArmor's limit on user namespaces stops the sandbox: `igris doctor` explains it, and IGris won't launch agents there. IGris changes nothing on your system.
+### Ubuntu 24.04 and later
+Ubuntu limits user namespaces through AppArmor, which stops the sandbox until you allow them for bubblewrap. IGris changes nothing on your system, so this step is yours:
+
+```sh
+sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+EOF
+# Newer releases ship a stricter profile for bwrap, which would win over this one.
+if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+  sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+  sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+fi
+sudo systemctl reload apparmor
+```
+
+The profile is the one [Claude Code's own docs](https://code.claude.com/docs/en/sandbox-troubleshooting) give. Ubuntu's limit stays on for every other program, but any program you run can then use `bwrap` to get a user namespace, and what Flatpak and others run through `bwrap` loses that stricter profile. `igris doctor` tells you whether it worked.
+
+To undo it, delete `/etc/apparmor.d/bwrap` and `/etc/apparmor.d/disable/bwrap-userns-restrict`, then restart.
 
 ## Contributing
 Bug reports and ideas are welcome as issues; pull requests aren't accepted yet. See [CONTRIBUTING.md](CONTRIBUTING.md). [PROJECT.md](PROJECT.md) describes where IGris is headed. [AGENTS.md](AGENTS.md) describes how the project is built and the rules for anyone (human or agent) working on it.

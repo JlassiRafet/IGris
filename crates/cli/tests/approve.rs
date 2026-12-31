@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use igris_contracts::{MailAnswer, MailRequest};
+use igris_contracts::{MailAnswer, MailAsk, MailRequest};
 use igris_core::mailbox::{Incoming, Mailbox};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -32,11 +32,16 @@ struct Shim {
 impl Shim {
     /// Starts the shim on a fresh task mailbox and completes the MCP handshake.
     async fn start() -> Shim {
+        Shim::start_with(&[]).await
+    }
+
+    async fn start_with(flags: &[&str]) -> Shim {
         let dir = tempfile::tempdir().unwrap();
         let mailbox = Mailbox::create(dir.path(), TASK).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_igris"))
             .args(["mcp-approve", "--mailbox"])
             .arg(mailbox.dir())
+            .args(flags)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -304,4 +309,57 @@ async fn a_mailbox_that_is_not_a_task_folder_is_refused() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("req"));
+}
+
+#[tokio::test]
+async fn a_task_that_may_delegate_starts_a_child_and_gets_its_result() {
+    let mut s = Shim::start_with(&["--delegate"]).await;
+    let list = s.call("tools/list", json!({})).await;
+    let mut names: Vec<_> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["approve", "child_result", "delegate"]);
+    let text = |r: &Value| {
+        r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let args = json!({"name": "delegate", "arguments": {"title": "Write the parser", "task": "In src/, …"}});
+    let call = s.request("tools/call", args).await;
+    let (request, _) = s.shown().await;
+    assert_eq!(request.ask, MailAsk::Delegate);
+    // The title leads: the child's id, its commit and the logs are named after the first line.
+    assert_eq!(
+        request.input,
+        json!({"task": "Write the parser\n\nIn src/, …"})
+    );
+    let id = Some("write-the-parser-0a1b".to_owned());
+    assert!(s.mailbox.answer(&request.id, true, id).unwrap());
+    let said = text(&s.reply(call).await);
+    assert!(said.contains("write-the-parser-0a1b"), "{said}");
+
+    let args = json!({"name": "child_result", "arguments": {"child": "write-the-parser-0a1b"}});
+    let call = s.request("tools/call", args.clone()).await;
+    let (request, _) = s.shown().await;
+    assert_eq!(request.ask, MailAsk::ChildResult);
+    assert_eq!(request.input, json!({"child": "write-the-parser-0a1b"}));
+    let report = Some("It works.".to_owned());
+    assert!(s.mailbox.answer(&request.id, true, report).unwrap());
+    let reply = s.reply(call).await;
+    assert_eq!(text(&reply), "It works.");
+    assert_ne!(reply["result"]["isError"], true);
+
+    let call = s.request("tools/call", args).await;
+    let (request, _) = s.shown().await;
+    let why = Some("No such child.".to_owned());
+    assert!(s.mailbox.answer(&request.id, false, why).unwrap());
+    let reply = s.reply(call).await;
+    assert_eq!(text(&reply), "No such child.");
+    assert_eq!(reply["result"]["isError"], true);
 }

@@ -149,6 +149,8 @@ pub struct Policy {
     pub srt_vendor: PathBuf,
     /// The agent's own read-only files (its binary, its config).
     pub read: Vec<PathBuf>,
+    /// Folders before the system's on the child's `PATH`, each inside one it can read.
+    pub path: Vec<PathBuf>,
     pub deny_write: Vec<PathBuf>,
     /// Hosts reachable through srt's proxy; nothing else is.
     pub hosts: Vec<String>,
@@ -162,6 +164,7 @@ impl Policy {
         let lists = [
             ("hosts", self.hosts.len()),
             ("read", self.read.len()),
+            ("path", self.path.len()),
             ("deny_write", self.deny_write.len()),
             ("masked", self.masked.len()),
         ];
@@ -250,6 +253,12 @@ impl Policy {
 
     /// The child's whole own environment; srt adds only its proxy and sentinel variables.
     fn child_env(&self) -> Vec<(&'static str, PathBuf)> {
+        let mut path = OsString::new();
+        for dir in &self.path {
+            path.push(dir);
+            path.push(":");
+        }
+        path.push("/usr/bin:/bin");
         let h = |rel: &str| self.home.join(rel);
         let mut env = vec![
             ("HOME", self.home.clone()),
@@ -259,7 +268,7 @@ impl Policy {
             ("XDG_CACHE_HOME", h(".cache")),
             ("XDG_RUNTIME_DIR", h(".run")),
             ("TMPDIR", h("tmp")),
-            ("PATH", "/usr/bin:/bin".into()),
+            ("PATH", path.into()),
             ("GIT_DIR", h(GIT_STORE)),
             ("GIT_WORK_TREE", self.worktree.clone()),
         ];
@@ -603,13 +612,19 @@ fn resolved(path: &Path) -> io::Result<PathBuf> {
     Ok(out)
 }
 
-fn strings(paths: &[&Path]) -> io::Result<Vec<String>> {
+/// Paths as srt's settings hold them. srt reads `*`, `?` and `[…]` as a pattern unless told not to.
+fn strings(paths: &[&Path]) -> io::Result<Vec<Value>> {
     paths
         .iter()
         .map(|p| {
-            p.to_str()
-                .map(str::to_owned)
-                .ok_or_else(|| refused(format!("{} is not UTF-8", p.display())))
+            let s = p
+                .to_str()
+                .ok_or_else(|| refused(format!("{} is not UTF-8", p.display())))?;
+            Ok(if s.contains(['*', '?', '[', ']']) {
+                json!({ "path": s, "literal": true })
+            } else {
+                json!(s)
+            })
         })
         .collect()
 }
