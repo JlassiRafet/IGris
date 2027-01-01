@@ -208,6 +208,7 @@ fn diff_overlay(title: String, diff: &str) -> Overlay {
         title,
         lines: diff.lines().map(clean).collect(),
         top: 0,
+        log: None,
     }
 }
 
@@ -343,7 +344,8 @@ fn verb(k: ToolKind) -> &'static str {
 fn permission(m: &Model, task: &str, r: &PermissionRequest) -> Vec<String> {
     let mut v = vec![];
     match &r.command {
-        Some(c) => v.push(clean(c)),
+        // Keep line breaks visible, including blank and trailing lines.
+        Some(c) => v.extend(c.split('\n').map(clean)),
         None => v.extend(
             r.paths
                 .iter()

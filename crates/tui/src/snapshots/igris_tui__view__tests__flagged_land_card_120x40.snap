@@ -36,7 +36,7 @@ expression: s
 "┃See exactly what lands: git diff ta49000 m3rge00                                                                      ┃"
 "┃                                                                                                                      ┃"
 "┃[r] Review automation changes  [d] Drop  [v] View diff                                                                ┃"
-"┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛"
+"┗ tab: log ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛"
 " and 1 more · ctrl+n, then ↑/↓                                                                                          "
 " ▎  Describe a task…                                                                                                    "
 " ▎ Build · fake                                                            repo: /home/me/code/app · host, no isolation "
