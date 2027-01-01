@@ -3,6 +3,7 @@
 
 mod app;
 mod cards;
+mod diff;
 mod link;
 mod log;
 mod term;

@@ -10,8 +10,9 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, 
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{Focus, Hint, Model, QuitButton, Task, next_waiting_tab};
+use crate::app::{Focus, Hint, Model, Overlay, QuitButton, Task, next_waiting_tab};
 use crate::cards::{self, Shown};
+use crate::diff::{Diff, Kind, SIDE};
 use crate::log::{Entry, Log, Who};
 use crate::wordmark;
 
@@ -118,6 +119,9 @@ pub fn view(m: &Model, f: &mut Frame) {
     let hint: String = match m.hint {
         _ if m.quit.is_some() => " ←/→ or a letter picks · ↵ confirm · esc stays".into(),
         _ if m.picker.is_some() => " ↑/↓ move · ↵ pick · esc close".into(),
+        _ if m.overlay.as_ref().is_some_and(has_files) => {
+            " n/p next/previous file · ↑/↓ pgup/pgdn scroll · home/end · esc close".into()
+        }
         _ if m.overlay.is_some() => " ↑/↓ pgup/pgdn scroll · home/end · esc close".into(),
         _ if matches!(m.focus, Focus::Card(_)) && others_wait => {
             " ←/→ or a letter picks · ↵ confirm · ctrl+n next card · esc back to the input".into()
@@ -163,35 +167,128 @@ pub fn view(m: &Model, f: &mut Frame) {
     };
     f.render_widget(Line::from(hint), hints);
     if let Some(o) = &m.overlay {
-        // The whole screen above the hint line, so nothing beneath shows through.
-        let box_area = Rect {
-            height: area.height.saturating_sub(1),
-            ..area
-        };
-        f.render_widget(Clear, box_area);
-        let inner_rows = usize::from(box_area.height.saturating_sub(2));
-        let shown: Vec<Line> = o
-            .lines
-            .iter()
-            .skip(o.top)
-            .take(inner_rows)
-            .map(|l| Line::from(l.as_str()))
-            .collect();
-        let end = (o.top + inner_rows).min(o.lines.len());
-        let block = Block::bordered()
-            .title(format!(" {} · esc closes ", o.title))
-            .title_bottom(format!(
-                " lines {}–{end} of {} ",
-                (o.top + 1).min(end),
-                o.lines.len()
-            ));
-        f.render_widget(Paragraph::new(shown).block(block), box_area);
+        overlay(f, area, o);
     }
     if let Some(q) = &m.quit {
         quit_dialog(m, f, area, q.pick);
     }
     if let Some(p) = &m.picker {
         picker(m, f, area, p.at);
+    }
+}
+
+fn has_files(o: &Overlay) -> bool {
+    o.diff.as_ref().is_some_and(Diff::has_files)
+}
+
+/// The overlay's box: the whole screen above the hint line, so nothing beneath shows through.
+/// Then, inside its border, the diff's file list (empty when it isn't beside it) and the text.
+fn overlay_areas(area: Rect, o: &Overlay) -> [Rect; 3] {
+    let box_area = Rect {
+        height: area.height.saturating_sub(1),
+        ..area
+    };
+    let side = match &o.diff {
+        Some(d) if d.beside => SIDE,
+        _ => 0,
+    };
+    let widths = [Constraint::Length(side), Constraint::Fill(1)];
+    let inner = Block::bordered().inner(box_area);
+    let [list, text] = Layout::horizontal(widths).areas(inner);
+    [box_area, list, text]
+}
+
+fn overlay(f: &mut Frame, area: Rect, o: &Overlay) {
+    let [box_area, list, text] = overlay_areas(area, o);
+    f.render_widget(Clear, box_area);
+    let end = (o.top + usize::from(text.height)).min(o.lines.len());
+    let lines = format!(
+        " lines {}–{end} of {} ",
+        (o.top + 1).min(end),
+        o.lines.len()
+    );
+    let room = usize::from(box_area.width).saturating_sub(lines.chars().count() + 5);
+    let place = o.diff.as_ref().and_then(|d| d.place(room));
+    let block = Block::bordered()
+        .title(format!(" {} · esc closes ", o.title))
+        .title_bottom(match place {
+            Some(p) => format!("{lines}· {p} "),
+            None => lines,
+        });
+    f.render_widget(block, box_area);
+    for (i, (l, area)) in o.lines.iter().skip(o.top).zip(text.rows()).enumerate() {
+        match &o.diff {
+            Some(d) => diff_row(f, area, d, o.top + i, l),
+            None => f.render_widget(Line::from(l.as_str()), area),
+        }
+    }
+    if let Some(d) = o.diff.as_ref().filter(|d| d.beside) {
+        f.render_widget(Block::new().borders(Borders::RIGHT), list);
+        let list = Rect {
+            width: list.width.saturating_sub(2),
+            ..list
+        };
+        let mut rows = list.rows();
+        if let Some(title) = rows.next() {
+            f.render_widget(Line::styled(d.list_title(), DIM), title);
+        }
+        let height = usize::from(list.height).saturating_sub(1);
+        for (i, area) in d.list_rows(height).zip(rows) {
+            listed(f, area, d, i);
+        }
+    }
+}
+
+/// A row of the diff: its line numbers, then its text; a tint goes to the window's edge.
+fn diff_row(f: &mut Frame, area: Rect, d: &Diff, i: usize, text: &str) {
+    let Some(r) = d.rows.get(i) else { return };
+    if let Kind::Listed(i) = r.kind {
+        return listed(f, area, d, i);
+    }
+    let widths = [
+        Constraint::Length(r.gutter.len() as u16),
+        Constraint::Fill(1),
+    ];
+    let [gutter, code] = Layout::horizontal(widths).areas(area);
+    f.render_widget(Line::styled(r.gutter.as_str(), DIM), gutter);
+    f.render_widget(Line::styled(text, r.kind.style()), code);
+}
+
+/// A file in the diff's list; the one being read stands out.
+fn listed(f: &mut Frame, area: Rect, d: &Diff, i: usize) {
+    let here = d.at == Some(i);
+    let style = if here {
+        Style::new().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::new()
+    };
+    let text = d.listed(i, usize::from(area.width), here);
+    f.render_widget(Line::styled(text, style), area);
+}
+
+/// The diff's file listed at this point of the screen, if any: where a click goes.
+pub fn file_at(m: &Model, column: u16, row: u16) -> Option<usize> {
+    let area = Rect::new(0, 0, m.size.0, m.size.1);
+    if area.width < MIN.0 || area.height < MIN.1 || m.quit.is_some() {
+        return None;
+    }
+    let o = m.overlay.as_ref()?;
+    let d = o.diff.as_ref()?;
+    let [_, list, text] = overlay_areas(area, o);
+    let at = Position::new(column, row);
+    if list.contains(at) {
+        // The list's title comes first.
+        let i = usize::from(row - list.y).checked_sub(1)?;
+        return d
+            .list_rows(usize::from(list.height).saturating_sub(1))
+            .nth(i);
+    }
+    let i = text
+        .contains(at)
+        .then(|| o.top + usize::from(row - text.y))?;
+    match d.rows.get(i)?.kind {
+        Kind::Listed(i) => Some(i),
+        _ => None,
     }
 }
 
@@ -951,7 +1048,7 @@ fn log_view(f: &mut Frame, area: Rect, log: &Log, agent: &str) {
 }
 
 /// Cuts a line into rows of at most `w` columns, by character width.
-fn wrap(s: &str, w: usize) -> impl Iterator<Item = String> {
+pub fn wrap(s: &str, w: usize) -> impl Iterator<Item = String> {
     let mut rows = vec![String::new()];
     let mut used = 0;
     for c in s.chars() {

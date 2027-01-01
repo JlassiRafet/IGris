@@ -96,7 +96,7 @@ It also gives the size of the change. The short ids are only for reading: IGris 
 
 - **Land** moves your branch to that merge commit. If either branch has moved since the card was shown, nothing lands and a new card is shown;
 - **Drop** drops the task: nothing lands, and its branch stays;
-- **View diff** shows what git recorded for each commit (full ids, parents, author, committer, dates and full messages; git records these as given, so they don't prove who did the work), then `git diff` from the target commit to the proposed merge, which is exactly what lands. Esc closes it.
+- **View diff** shows what git recorded for each commit (full ids, parents, author, committer, dates and full messages; git records these as given, so they don't prove who did the work), then `git diff` from the target commit to the proposed merge, which is exactly what lands. Each line has its old and new number, added and removed lines are tinted and keep their `+` and `-`, and long lines wrap. The changed files are listed with their counts: beside the diff in a window at least 110 columns wide, above it in a narrower one. `n` and `p`, or a click on a file, jump between files. A diff too long for the card says it was cut short, and how to see all of it. Esc closes it.
 
 **When your branch has changed the same lines**, git can't merge the task by itself, and a card names the files. **Have it resolved** (or any reply) merges your branch into the task's worktree and gives the agent the conflicts to resolve. IGris commits the result as a merge once no conflict markers are left; your check runs on it, and you review it on a new land card.
 
@@ -124,7 +124,7 @@ Each is read-only, is found at the same place under the task's own `~`, and join
 
 An agent sends what it reads to its model's provider, so name nothing that holds secrets: `~/.cargo` itself can hold your crates.io token.
 
-**Automation changes.** If the task adds, changes, renames or deletes a file that runs code (CI workflows, package scripts, git hooks, agent settings), or changes a file's mode, the land card offers **Review automation changes** instead of Land. Review shows those changes and asks you to approve them, for that exact commit. Approving lands nothing; Land then appears on the land card. If the task's branch moves, the approval no longer counts.
+**Automation changes.** If the task adds, changes, renames or deletes a file that runs code (CI workflows, package scripts, git hooks, agent settings), or changes a file's mode, the land card offers **Review automation changes** instead of Land. Review shows those changes in the same view and asks you to approve them, for that exact commit. Approving lands nothing; Land then appears on the land card. If the task's branch moves, the approval no longer counts.
 
 **Quitting.** Press Ctrl+C twice on an empty input. IGris says what is still running or waiting, then asks:
 
