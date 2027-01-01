@@ -96,14 +96,16 @@ impl Log {
 
     /// Words the Ready step as the row does, from the task's latest summary, whichever of the
     /// two arrives first.
-    pub fn update_ready_entry(&mut self, task: &TaskSummary) {
+    pub fn ready_as(&mut self, s: &TaskSummary) {
         if let Some(e) = self.ready.and_then(|i| self.entries.get_mut(i)) {
-            e.text = if matches!(task.state, TaskState::Landed | TaskState::Dropped) {
-                "── review prepared ──"
-            } else if task.final_commit.is_some() {
-                "── ready to land ──"
-            } else {
-                "── ready · nothing to land ──"
+            e.text = match (&s.parent, &s.final_commit) {
+                (Some(_), _) => "── done · back to its parent ──",
+                // The land or drop is the next line; this one no longer asks for it.
+                _ if matches!(s.state, TaskState::Landed | TaskState::Dropped) => {
+                    "── review prepared ──"
+                }
+                (None, Some(_)) => "── ready to land ──",
+                (None, None) => "── ready · nothing to land ──",
             }
             .into();
         }
@@ -159,6 +161,9 @@ impl Log {
             AgentEvent::Started { .. }
             | AgentEvent::Usage { .. }
             | AgentEvent::Permission(_)
+            // The core's own notes say which child task it is.
+            | AgentEvent::Delegate { .. }
+            | AgentEvent::AwaitChild { .. }
             | AgentEvent::Text { .. } => {}
         }
     }

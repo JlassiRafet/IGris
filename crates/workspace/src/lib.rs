@@ -204,22 +204,30 @@ pub fn toplevel(repo: &Path) -> Result<PathBuf> {
 /// With `IncludeChanges`, the repo's changed and untracked (not ignored) files are copied in.
 /// Every file in the new worktree has a single link (no hard link to anything outside).
 pub fn create(repo: &Path, task: &str, choice: BaseChoice) -> Result<Worktree> {
+    let base = git(repo, &["rev-parse", "HEAD"])?;
+    let wt = create_at(repo, task, &base)?;
+    if choice == BaseChoice::IncludeChanges {
+        import_changes(&toplevel(repo)?, &wt.path)?;
+        single_links(&wt.path)?;
+    }
+    Ok(wt)
+}
+
+/// [`create`] from the commit `base`.
+pub fn create_at(repo: &Path, task: &str, base: &str) -> Result<Worktree> {
     check_task_id(task)?;
     let top = toplevel(repo)?;
-    let base = git(&top, &["rev-parse", "HEAD"])?;
     let rel = format!("{WORKTREES}/{task}");
     let branch = format!("igris/{task}");
     {
         let _lock = worktree_lock();
         exclude_igris(&top)?;
         Root::open(&top)?.create_dir_all(Path::new(WORKTREES))?;
-        git(&top, &["worktree", "add", "-q", "-b", &branch, &rel, &base])?;
+        git(&top, &["worktree", "add", "-q", "-b", &branch, &rel, base])?;
     }
     let path = top.join(&rel);
-    if choice == BaseChoice::IncludeChanges {
-        import_changes(&top, &path)?;
-    }
     single_links(&path)?;
+    let base = base.to_owned();
     Ok(Worktree { path, branch, base })
 }
 
@@ -1282,6 +1290,32 @@ pub fn diff(repo: &Path, from: &str, to: &str, paths: &[String]) -> Result<Strin
     ];
     args.extend(paths.iter().map(String::as_str));
     git(repo, &args)
+}
+
+/// The change `from..to` as a patch `git apply` takes whole, whatever the files hold and whatever
+/// the user's git config says a diff looks like.
+pub fn patch(repo: &Path, from: &str, to: &str) -> Result<Vec<u8>> {
+    let args = [
+        "diff-tree",
+        "-r",
+        "-p",
+        "--binary",
+        "--full-index",
+        "--no-renames",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        from,
+        to,
+    ];
+    let out = raw(repo, &args)?;
+    if !out.status.success() {
+        return Err(git_error(&args, &out));
+    }
+    Ok(out.stdout)
 }
 
 /// What a land card shows of `commit`. The short id is git's own (`rev-parse --short`), so

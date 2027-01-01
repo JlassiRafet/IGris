@@ -1,6 +1,6 @@
 //! `view` draws the model and nothing else.
 
-use igris_contracts::{AgentKind, Mode, Overall, TaskState};
+use igris_contracts::{AgentKind, Mode, Overall, TaskState, TaskSummary};
 use igris_core::text::clean;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Flex, Layout, Position, Rect};
@@ -698,11 +698,11 @@ fn task_rows(
             Cell::from(t.s.id.clone()),
         ];
         if short {
-            cells.push(Cell::from(state_words(t)).style(task_style(t)));
+            cells.push(Cell::from(state_words(&t.s)).style(task_style(t)));
         } else {
             cells.extend([
                 Cell::from(mode(t.s.mode)),
-                Cell::from(state_words(t)).style(task_style(t)),
+                Cell::from(state_words(&t.s)).style(task_style(t)),
                 right(elapsed(m, t)),
                 right(cost(t.s.cost_usd, t.s.cost_estimate)),
             ]);
@@ -748,14 +748,6 @@ fn task_style(t: &Task) -> Style {
     }
 }
 
-fn state_words(t: &Task) -> String {
-    if t.s.state == TaskState::Ready && t.s.final_commit.is_none() {
-        "nothing to land".to_owned()
-    } else {
-        words(t.s.state, t.s.overall)
-    }
-}
-
 /// The selected task beside the list on a wide Home: its facts, then its log.
 fn task_detail(m: &Model, f: &mut Frame, area: Rect) {
     let Some(t) = m.selected_task() else { return };
@@ -782,7 +774,7 @@ fn task_detail(m: &Model, f: &mut Frame, area: Rect) {
             format!(" {}", t.s.id),
             Style::new().add_modifier(Modifier::BOLD),
         ),
-        Line::styled(format!(" {}", state_words(t)), task_style(t)),
+        Line::styled(format!(" {}", state_words(&t.s)), task_style(t)),
         Line::from(format!(
             " {} · {agent} · {}",
             mode(t.s.mode),
@@ -974,6 +966,17 @@ fn wrap(s: &str, w: usize) -> impl Iterator<Item = String> {
         used += cw;
     }
     rows.into_iter()
+}
+
+/// A task's state on Home. A child task names its parent, which its work goes to: it never lands
+/// by itself.
+fn state_words(s: &TaskSummary) -> String {
+    match &s.parent {
+        Some(p) if s.state == TaskState::Ready => format!("done · for {}", clean(p)),
+        Some(p) => format!("{} · for {}", words(s.state, None), clean(p)),
+        None if s.state == TaskState::Ready && s.final_commit.is_none() => "nothing to land".into(),
+        None => words(s.state, s.overall),
+    }
 }
 
 /// States in plain words (T§17), with the overall word once checked.
@@ -1766,6 +1769,44 @@ mod tests {
             .to_owned();
         assert!(row.contains("nothing to land"), "{row}");
         assert!(!row.contains("ready to land"), "{row}");
+    }
+
+    #[test]
+    fn a_child_task_names_its_parent_and_never_offers_to_land_or_take_a_reply() {
+        let mut m = model();
+        let mut busy = summary("kid-1", TaskState::Running, None, 0);
+        busy.parent = Some("tool-1a2b".into());
+        let mut done = summary("kid-2", TaskState::Ready, None, 0);
+        done.parent = Some("tool-1a2b".into());
+        // One that changed nothing has no card to drop it with either.
+        let mut empty = summary("kid-3", TaskState::Ready, None, 0);
+        (empty.parent, empty.final_commit) = (Some("tool-1a2b".into()), None);
+        update(&mut m, Msg::Tasks(vec![busy, done.clone(), empty]));
+        let home = text(&m, 100, 24);
+        let row = |id: &str| {
+            let row = home.lines().find(|l| l.contains(id) && l.contains("Build"));
+            row.unwrap_or_else(|| panic!("{id}: {home}")).to_owned()
+        };
+        assert!(row("kid-1").contains("working · for tool-1a2b"), "{home}");
+        assert!(row("kid-2").contains("done · for tool-1a2b"), "{home}");
+        assert!(row("kid-3").contains("done · for tool-1a2b"), "{home}");
+        assert!(!home.contains("to land"), "{home}");
+        assert_eq!(cards::open(&m), 0);
+
+        m.active = Some("kid-2".into());
+        let ready = igris_contracts::TaskEvent::State(TaskState::Ready);
+        let event = igris_contracts::CoreMsg::Event {
+            task: "kid-2".into(),
+            seq: 1,
+            at: "2026-12-29T20:00:00Z".into(),
+            event: ready,
+        };
+        update(&mut m, Msg::from(event));
+        update(&mut m, Msg::from(igris_contracts::CoreMsg::Task(done)));
+        let tab = text(&m, 100, 24);
+        assert!(!tab.contains("ready to land"), "{tab}");
+        assert!(!tab.contains("Reply to continue"), "{tab}");
+        assert!(!m.can_message());
     }
 
     /// The picker open on Home, for a machine with these srt and Claude Code versions.

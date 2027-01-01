@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-31
+
+### Breaking
+
+- A running 0.4.0 core and this version refuse each other: stop the old one with `pkill -f "igris core"`, then start `igris`.
+- The database is upgraded when the new core first starts, and 0.4.0 can't open it afterwards. Copy `~/.local/share/igris` first if you may want to go back.
+- The sandbox runtime has to be installed again, for its security update: run `igris doctor` in a terminal and answer y.
+- Claude Code now edits files and runs commands in its task's sandbox without a card for each one. You still review the whole change before it lands.
+
+### Added
+
+- Child tasks: Claude Code can hand parts of its task to up to 8 agents that work at the same time. Only the parent's change is reviewed and lands.
+- Follow-up messages: write to a running task, or reply to one that is Ready, and the same conversation goes on.
+- Your own check: `git config igris.check "<command>"` runs on the merge that would land. When it fails, **Have it fixed** sends the agent back to work with the output.
+- Conflicts: when your branch has changed the same lines, **Have it resolved** has the agent resolve them.
+- Your own tools: `git config --add igris.read <folder>` lets agents and your check use a tool folder outside `/usr`, read-only.
+- A static Linux build, which the installer picks where glibc is older than 2.35 or missing, such as RHEL 9 and Alpine.
+- The steps that let the sandbox run on Ubuntu 24.04 and later, in the README.
+
+### Changed
+
+- `igris doctor` tries the user namespaces the sandbox needs instead of only reading the settings, and also checks for bash and which.
+
+### Removed
+
+- Plan, Ask and Review for Claude Code: they were offered, but the agent had full access anyway.
+
+### Fixed
+
+- A permission card stays open until you answer it, or the agent's run ends; it closed itself after 30 minutes.
+- A task with several open permission cards keeps showing that it needs you until the last one is answered.
+- Permission cards close when their agent's run ends, and an interrupted task's log shows how it ended.
+- A core with a waiting task no longer keeps a CPU busy.
+- Claude Code reads with git without asking first.
+
+### Security
+
+- An approval of automation changes counts only for the exact changes it showed.
+- The sandbox runtime uses node-forge 1.5.0, which fixes four advisories, two of them high.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added
@@ -127,6 +167,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Decide the single running core with a file lock
 
+[0.5.0]: https://github.com/JlassiRafet/IGris/compare/v0.4.0..v0.5.0
 [0.4.0]: https://github.com/JlassiRafet/IGris/compare/v0.3.0..v0.4.0
 [0.3.0]: https://github.com/JlassiRafet/IGris/compare/v0.2.0..v0.3.0
 [0.2.0]: https://github.com/JlassiRafet/IGris/compare/v0.1.1..v0.2.0

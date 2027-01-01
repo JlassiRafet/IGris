@@ -411,6 +411,16 @@ fn a_tree_that_isnt_npms_or_has_a_special_file_is_refused() {
     );
 }
 
+/// After an upgrade that moves the pin, nobody touched the files: the message says so.
+#[test]
+fn an_srt_another_igris_version_installed_is_named_as_such() {
+    let (dir, _bin) = fake_package(srt::PACKAGE, srt::VERSION, true);
+    fs::write(dir.path().join("package.json"), srt::PACKAGE_JSON).unwrap();
+    fs::write(dir.path().join("package-lock.json"), "an older lockfile").unwrap();
+    let e = srt::installed(dir.path()).unwrap_err().to_string();
+    assert!(e.contains("another version of IGris"), "{e}");
+}
+
 #[test]
 fn the_pinned_srt_npm_installs_from_the_lockfile_is_the_tree_igris_knows() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("srt");
@@ -719,8 +729,9 @@ fn installed() -> Option<Srt> {
 /// Ubuntu 24.04 and later: programs get user namespaces without capabilities, and srt's
 /// seccomp helper needs a nested one with them.
 fn userns_limited() -> bool {
-    fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-        .is_ok_and(|v| v.trim() == "1")
+    std::env::var_os("IGRIS_TEST_SANDBOX").is_none()
+        && fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .is_ok_and(|v| v.trim() == "1")
 }
 
 #[cfg(target_os = "linux")]

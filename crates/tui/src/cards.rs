@@ -129,7 +129,11 @@ fn shown<'a>(m: &'a Model, here: impl Fn(&str) -> bool) -> Vec<Shown<'a>> {
         m.tasks
             .iter()
             .filter(|t| {
-                t.s.state == TaskState::Ready && t.s.final_commit.is_none() && here(&t.s.id)
+                t.s.state == TaskState::Ready
+                    && t.s.final_commit.is_none()
+                    // A child's work goes to its parent: there is never a yes to give for it.
+                    && t.s.parent.is_none()
+                    && here(&t.s.id)
             })
             .map(|t| Shown::Nothing(&t.s.id)),
     );

@@ -20,6 +20,12 @@ pub fn clean(s: &str) -> String {
     out
 }
 
+/// `clean`, but line breaks and tabs stay, for a text of many lines.
+pub fn clean_lines(s: &str) -> String {
+    let line = |l: &str| l.split('\t').map(clean).collect::<Vec<_>>().join("\t");
+    s.lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
 /// `clean`, then cut to at most `max` characters, ending in `…` when cut. For one-line
 /// display such as a commit subject; the whole text belongs somewhere the user can open.
 pub fn clean_clip(s: &str, max: usize) -> String {

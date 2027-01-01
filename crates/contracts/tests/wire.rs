@@ -114,6 +114,14 @@ fn agent_events() -> Vec<AgentEvent> {
             output_tokens: None,
         },
         AgentEvent::Permission(perm()),
+        AgentEvent::Delegate {
+            request_id: "r-1".into(),
+            text: "Write the parser".into(),
+        },
+        AgentEvent::AwaitChild {
+            request_id: "r-2".into(),
+            child: "write-the-parser-0a1b".into(),
+        },
         AgentEvent::TurnEnded {
             outcome: TurnOutcome::Completed,
         },
@@ -396,6 +404,7 @@ fn core_msgs() -> Vec<CoreMsg> {
             elapsed_ms: 60_000,
             needs_you: state == TaskState::NeedsYou,
             final_commit: (state == TaskState::Ready).then(|| "abc123".into()),
+            parent: (state == TaskState::Queued).then(|| "t-0000".into()),
         }));
     }
     v.extend(
@@ -414,12 +423,26 @@ fn core_msgs() -> Vec<CoreMsg> {
 }
 
 fn mail_requests() -> Vec<MailRequest> {
-    vec![MailRequest {
+    let request = |ask, tool: &str, input| MailRequest {
         id: "0f1e2d3c".into(),
-        tool_name: "Bash".into(),
-        input: json!({"command": "rm -rf build"}),
+        ask,
+        tool_name: tool.into(),
+        input,
         created_at: "2026-12-16T20:00:00Z".into(),
-    }]
+    };
+    vec![
+        request(
+            MailAsk::Permission,
+            "Bash",
+            json!({"command": "rm -rf build"}),
+        ),
+        request(MailAsk::Delegate, "", json!({"task": "Write the parser"})),
+        request(
+            MailAsk::ChildResult,
+            "",
+            json!({"child": "write-the-parser-0a1b"}),
+        ),
+    ]
 }
 
 fn mail_answers() -> Vec<MailAnswer> {
@@ -580,6 +603,11 @@ fn round_trip_types_outside_the_wire_files() {
         AgentCommand::Answer {
             request_id: "r1".into(),
             answer: Answer::Deny,
+        },
+        AgentCommand::Reply {
+            request_id: "r1".into(),
+            ok: true,
+            text: "write-the-parser-0a1b".into(),
         },
         AgentCommand::Stop,
     ] {

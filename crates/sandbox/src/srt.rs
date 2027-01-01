@@ -38,7 +38,7 @@ pub const PACKAGE_LOCK: &str = include_str!("../srt/package-lock.json");
 /// [`tree_sha256`] of the `node_modules` that `npm ci --ignore-scripts` makes from
 /// [`PACKAGE_LOCK`]. A test checks it against the pinned install CI makes; when the pin
 /// changes, that test prints the new value.
-pub const TREE_SHA256: &str = "0db2519b5a327d518d4272449c8bc6b1cb4065ed7ce39c4662e434bd0b78f338";
+pub const TREE_SHA256: &str = "013d235dc9a5cf670f8f26b14e81bd925b3438bcfab8ea6e493f6690d9561187";
 
 /// System paths a Linux child may read. `/proc` and `/dev` are srt's own (the sandbox's
 /// processes; 14 standard devices). No `/etc/resolv.conf`: there is no DNS inside (names go
@@ -345,6 +345,17 @@ pub fn installed(dir: &Path) -> io::Result<Srt> {
     if tree_sha256(&modules)? != TREE_SHA256 {
         // Another version names the problem best.
         Srt::at(&modules.join(".bin/srt"))?;
+        // After an upgrade that moves the pin, nobody touched the files.
+        let lock = dir.join("package-lock.json");
+        if fs::symlink_metadata(&lock).is_ok_and(|m| m.is_file())
+            && fs::read(&lock)? != PACKAGE_LOCK.as_bytes()
+        {
+            return Err(refused(format!(
+                "another version of IGris installed the srt in {}, and this one needs newer or \
+                 other packages",
+                dir.display()
+            )));
+        }
         return Err(refused(format!(
             "the files in {} aren't the files npm installs for srt {VERSION}: something \
              changed, removed or added them",

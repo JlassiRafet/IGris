@@ -54,13 +54,7 @@ pub struct Mailbox {
 impl Mailbox {
     /// The task's mailbox, emptied: a new run never meets an old request or answer (D80).
     pub fn create(runtime: &Path, task: &str) -> io::Result<Mailbox> {
-        check_task(task)?;
-        let mailbox = private_dir(&open_dir(runtime)?, "mailbox")?;
-        drop(mailbox);
-        match Root::open(&runtime.join("mailbox"))?.remove_dir_all(Path::new(task)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        remove(runtime, task)?;
         Mailbox::open(runtime, task)
     }
 
@@ -153,10 +147,11 @@ impl Mailbox {
     pub fn watch(self, poll: Duration) -> io::Result<Watch> {
         let wake = Arc::new(Notify::new());
         let notified = wake.clone();
-        let mut watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
-            notified.notify_one()
-        })
-        .map_err(io::Error::other)?;
+        // Not on opens, which the default reports too: a scan opens `req/` and would wake itself.
+        let kinds = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
+        let wake_up = move |_: notify::Result<notify::Event>| notified.notify_one();
+        let mut watcher =
+            notify::RecommendedWatcher::new(wake_up, kinds).map_err(io::Error::other)?;
         watcher
             .watch(&self.dir.join("req"), notify::RecursiveMode::NonRecursive)
             .map_err(io::Error::other)?;
@@ -231,7 +226,7 @@ impl Mailbox {
         .is_ok()
     }
 
-    /// tmp, fsync, rename (PLAN §3.3), beneath the `ans/` descriptor, never through a link.
+    /// The answer to a request this mailbox has shown.
     fn write_answer(
         &self,
         id: &str,
@@ -246,24 +241,42 @@ impl Mailbox {
             message,
         })
         .map_err(io::Error::other)?;
-        let name = answer_name(id);
-        let tmp = format!("{name}.tmp");
-        match unlinkat(&self.ans, tmp.as_str(), UnlinkatFlags::NoRemoveDir) {
-            Ok(()) | Err(Errno::ENOENT) => {}
-            Err(e) => return Err(e.into()),
-        }
-        let flags =
-            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-        let mut f = File::from(openat(
-            &self.ans,
-            tmp.as_str(),
-            flags,
-            Mode::from_bits_truncate(0o600),
-        )?);
-        f.write_all(&body)?;
-        f.sync_all()?;
-        Ok(renameat(&self.ans, tmp.as_str(), &self.ans, name.as_str())?)
+        put(&self.ans, &answer_name(id), &body)
     }
+}
+
+/// tmp, fsync, rename (PLAN §3.3), beneath the `ans/` descriptor, never through a link.
+fn put(ans: &OwnedFd, name: &str, body: &[u8]) -> io::Result<()> {
+    let tmp = format!("{name}.tmp");
+    match unlinkat(ans, tmp.as_str(), UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let flags =
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mode = Mode::from_bits_truncate(0o600);
+    let mut f = File::from(openat(ans, tmp.as_str(), flags, mode)?);
+    f.write_all(body)?;
+    f.sync_all()?;
+    Ok(renameat(ans, tmp.as_str(), ans, name)?)
+}
+
+/// Removes the task's mailbox with all that is in it, if there is one.
+pub fn remove(runtime: &Path, task: &str) -> io::Result<()> {
+    check_task(task)?;
+    drop(private_dir(&open_dir(runtime)?, "mailbox")?);
+    match Root::open(&runtime.join("mailbox"))?.remove_dir_all(Path::new(task)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Puts a file beside the task's answers, where its agent can read it and not change it. The
+/// name is IGris's own and never ends in `.json`, so it can't pass for an answer.
+pub fn share(runtime: &Path, task: &str, name: &str, body: &[u8]) -> io::Result<PathBuf> {
+    let mailbox = Mailbox::open(runtime, task)?;
+    put(&mailbox.ans, name, body)?;
+    Ok(mailbox.dir().join("ans").join(name))
 }
 
 /// A running watch of one task's mailbox.

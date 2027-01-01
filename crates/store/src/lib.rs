@@ -12,7 +12,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001.sql"),
+    include_str!("../migrations/0002.sql"),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -46,6 +49,8 @@ pub struct NewTask {
     pub model: Option<String>,
     pub tier: Option<Tier>,
     pub created_at: String,
+    /// The task whose agent starts this one, and the commit it starts from.
+    pub parent: Option<(TaskId, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +75,7 @@ pub struct TaskRecord {
     pub created_at: String,
     pub updated_at: String,
     pub ended_at: Option<String>,
+    pub parent: Option<TaskId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,14 +121,16 @@ impl Store {
 
     pub fn insert_task(&self, t: &NewTask) -> Result<()> {
         let repo = utf8(&t.repo)?;
+        let (parent, base) = t.parent.clone().unzip();
         self.conn.execute(
             "INSERT INTO repos (path) VALUES (?1) ON CONFLICT (path) DO NOTHING",
             [repo],
         )?;
         self.conn.execute(
             "INSERT INTO tasks (id, repo_id, text, mode_guessed, mode_sent, agent, model, tier,
-                                state, created_at, updated_at)
-             VALUES (?1, (SELECT id FROM repos WHERE path = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                                state, created_at, updated_at, parent_id, base_commit)
+             VALUES (?1, (SELECT id FROM repos WHERE path = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10,
+                     ?11, ?12)",
             params![
                 t.id,
                 repo,
@@ -134,6 +142,8 @@ impl Store {
                 t.tier.as_ref().map(text).transpose()?,
                 text(&TaskState::Queued)?,
                 t.created_at,
+                parent,
+                base,
             ],
         )?;
         Ok(())
@@ -152,6 +162,15 @@ impl Store {
             .conn
             .prepare(&format!("{TASK_SELECT} ORDER BY t.created_at, t.id"))?;
         let rows = st.query_map([], task_row)?;
+        rows.map(|r| r?).collect()
+    }
+
+    /// The tasks `id`'s agent started, oldest first.
+    pub fn children(&self, id: &str) -> Result<Vec<TaskRecord>> {
+        let mut st = self.conn.prepare(&format!(
+            "{TASK_SELECT} WHERE t.parent_id = ?1 ORDER BY t.created_at, t.id"
+        ))?;
+        let rows = st.query_map([id], task_row)?;
         rows.map(|r| r?).collect()
     }
 
@@ -492,7 +511,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 
 const TASK_SELECT: &str = "SELECT t.id, r.path, t.text, t.mode_guessed, t.mode_sent, t.agent,
     t.model, t.tier, t.state, t.overall, t.base_commit, t.branch, t.worktree, t.final_commit,
-    t.agent_session, t.cost_usd, t.cost_estimate, t.created_at, t.updated_at, t.ended_at
+    t.agent_session, t.cost_usd, t.cost_estimate, t.created_at, t.updated_at, t.ended_at,
+    t.parent_id
     FROM tasks t JOIN repos r ON r.id = t.repo_id";
 
 /// Outer error: SQLite; inner: a stored value that doesn't parse.
@@ -520,6 +540,7 @@ fn task_row(r: &Row) -> rusqlite::Result<Result<TaskRecord>> {
             created_at: r.get(17)?,
             updated_at: r.get(18)?,
             ended_at: opt(19)?,
+            parent: opt(20)?,
         })
     })();
     match parsed {

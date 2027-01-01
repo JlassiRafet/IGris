@@ -39,11 +39,22 @@ impl Host {
         self.path("data/igris/srt")
     }
 
-    /// A program on the fake `PATH` running this shell script.
+    /// A program on the fake `PATH` running this shell script. `cp` writes it, not this
+    /// process: another test's child could be holding the file open for writing, and Linux
+    /// won't run it then ("Text file busy").
     fn tool(&self, name: &str, script: &str) {
+        let draft = self.path("draft");
+        fs::write(&draft, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&draft, fs::Permissions::from_mode(0o755)).unwrap();
         let p = self.path("bin").join(name);
-        fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            Command::new("cp")
+                .arg(&draft)
+                .arg(&p)
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     /// A program that prints `line` and exits 0.
@@ -285,10 +296,10 @@ fn a_program_that_prints_no_version_is_a_cross() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn bwrap_socat_and_rg_must_each_be_on_the_path() {
+fn every_program_srt_calls_must_be_on_the_path() {
     let h = Host::new();
     let (_, out) = h.doctor(&[]);
-    for tool in ["bwrap", "socat", "rg"] {
+    for tool in ["bwrap", "socat", "rg", "bash", "which"] {
         line(&out, &format!("✗ {tool} isn't installed"));
     }
     h.says("bwrap", "bubblewrap 0.11.0");
