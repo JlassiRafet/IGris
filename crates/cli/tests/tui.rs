@@ -554,5 +554,6 @@ fn a_long_paste_and_the_enter_after_it_arrive_without_another_key() {
     p.wait_for("THE-END");
     p.keys(b"\x03and then ");
     p.keys(format!("{}\r", "typed fast ".repeat(200)).as_bytes());
-    p.wait_for("and-then-typed-fast");
+    // The task's title, cut for the list: the text itself has no "…".
+    p.wait_for("and then typed fast typ…");
 }

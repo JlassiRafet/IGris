@@ -2,15 +2,15 @@
 source: crates/tui/src/pane.rs
 expression: "screen(&m).join(\"\\n\")"
 ---
- IGris 0.x   Home  add-csv-export ✓  fix-login-redi !  docs-typos-77a ●                           1 needs you 
+ IGris 0.x   Home  add-csv-…-1a2b ✓  fix-logi…-9f3c !  docs-typ…-77aa ●                           1 needs you 
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
    Tasks (3)   Tab / click  Status               │ Inspector   Activity   Diff                                
-›✓ add-csv-export-1a2b      ready · Check passed │ add-csv-export-1a2b · 1m · cost $0.54                      
- ! fix-login-redirect-9f3c  needs you            │ ready to land · Check passed · repo: /home/me/code/app     
- ● docs-typos-77aa          working              │ Build · fake · host, no isolation                          
-                                                 │Changed files: 2, cut short                                 
-                                                 │  M src/f1.rs                                          +4 -0
-                                                 │  M src/f2.rs                                    +4 -0 (cut)
+›✓ add-csv-export-1a2b      ready · Check passed │ add-csv-export-1a2b                                        
+   fake · 1m · +40 -3                            │ ready to land · Check passed · repo: /home/me/code/app     
+ ! fix-login-redirect-9f3c  needs you            │ Build · fake · host, no isolation · 1m · cost $0.54        
+   fake                                          │Changed files: 2, cut short                                 
+ ● docs-typos-77aa          working              │  M src/f1.rs                                          +4 -0
+   fake                                          │  M src/f2.rs                                    +4 -0 (cut)
                                                  │                                                            
                                                  │diff --git a/src/f1.rs b/src/f1.rs                          
                                                  │--- a/src/f1.rs                                             
