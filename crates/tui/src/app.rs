@@ -324,7 +324,7 @@ fn finished(s: TaskState) -> bool {
 
 pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
     let before = m.focus.clone();
-    let cmd = step(m, msg);
+    let mut cmd = step(m, msg);
     // A focused card can go without a CardClosed (IGris's own "nothing to land" card goes with
     // its task): focus and hints then return to the input.
     if let Focus::Card(id) = &m.focus
@@ -339,6 +339,18 @@ pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
     // Each card is read from its first line.
     if m.focus != before {
         m.card_top = 0;
+        // Reviewing a request on Home should show the requesting task's log.
+        if m.active.is_none()
+            && let Focus::Card(id) = &m.focus
+            && let Some(task) = cards::visible(m)
+                .iter()
+                .find(|c| c.id() == *id)
+                .map(|c| c.task().to_owned())
+            && m.tasks.iter().any(|t| t.s.id == task)
+        {
+            m.selected = Some(task.clone());
+            cmd = cmd.or_else(|| subscribe(m, &task));
+        }
     }
     if let Some((_, from)) = view::list_rows(m) {
         m.list_top = from;
@@ -372,8 +384,7 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let up = e.kind == MouseEventKind::ScrollUp;
                 // Over the list it moves the selection, but never takes focus from a card.
-                if !matches!(m.focus, Focus::Card(_))
-                    && view::task_at(m, e.column, e.row).is_some()
+                if !matches!(m.focus, Focus::Card(_)) && view::task_at(m, e.column, e.row).is_some()
                 {
                     m.hint = None;
                     return move_selection(m, if up { KeyCode::Up } else { KeyCode::Down });
@@ -424,22 +435,18 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
         Msg::Core(c) => match *c {
             CoreMsg::Task(s) => {
                 if let Some(l) = m.logs.get_mut(&s.id) {
-                    l.ready_commit(s.final_commit.is_some());
+                    l.update_ready_entry(&s);
                 }
                 task(m, s)
             }
             CoreMsg::Event {
                 task, seq, event, ..
             } => {
-                let commit = m
-                    .tasks
-                    .iter()
-                    .find(|t| t.s.id == task)
-                    .map(|t| t.s.final_commit.is_some());
+                let summary = m.tasks.iter().find(|t| t.s.id == task).map(|t| &t.s);
                 let log = m.logs.entry(task).or_default();
                 log.event(seq, &event);
-                if let Some(c) = commit {
-                    log.ready_commit(c);
+                if let Some(s) = summary {
+                    log.update_ready_entry(s);
                 }
                 fill_log(m);
             }
@@ -1971,6 +1978,33 @@ pub mod tests {
     }
 
     #[test]
+    fn completed_reviews_do_not_advertise_a_pending_land() {
+        for state in [TaskState::Landed, TaskState::Dropped] {
+            for replay in [false, true] {
+                let mut m = model();
+                let mut summary = summary("t", TaskState::Ready, None, 0);
+                summary.state = state;
+                let closed = Msg::from(CoreMsg::Task(summary));
+                let ready = Msg::from(CoreMsg::Event {
+                    task: "t".into(),
+                    seq: 1,
+                    at: "t".into(),
+                    event: igris_contracts::TaskEvent::State(TaskState::Ready),
+                });
+                let messages = if replay {
+                    [closed, ready]
+                } else {
+                    [ready, closed]
+                };
+                for msg in messages {
+                    update(&mut m, msg);
+                }
+                assert_eq!(m.logs["t"].entries[0].text, "── review prepared ──");
+            }
+        }
+    }
+
+    #[test]
     fn dropping_the_last_card_returns_focus_to_the_input() {
         let mut m = model();
         let mut s = summary("t-1", TaskState::Ready, None, 0);
@@ -2068,7 +2102,9 @@ pub mod tests {
 
     fn home_with(ids: &[&str]) -> Model {
         let mut m = model();
-        let tasks = ids.iter().map(|id| summary(id, TaskState::Running, None, 0));
+        let tasks = ids
+            .iter()
+            .map(|id| summary(id, TaskState::Running, None, 0));
         update(&mut m, Msg::Tasks(tasks.collect()));
         m
     }
@@ -2120,7 +2156,10 @@ pub mod tests {
         assert_eq!(m.selected.as_deref(), Some("b-2"));
         // Once chosen, news about other tasks doesn't move the selection.
         for (id, state) in [("a-1", TaskState::NeedsYou), ("b-2", TaskState::Running)] {
-            update(&mut m, Msg::from(CoreMsg::Task(summary(id, state, None, 0))));
+            update(
+                &mut m,
+                Msg::from(CoreMsg::Task(summary(id, state, None, 0))),
+            );
         }
         assert_eq!(m.selected_task().unwrap().s.id, "b-2");
     }

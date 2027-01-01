@@ -4,7 +4,7 @@ expression: s
 ---
 " IGris 0.x   Home  fix-login-redi !  add-csv-export ✓  1›           1 needs you "
 "────────────────────────────────────────────────────────────────────────────────"
-" Tasks                                                                          "
+"   Tasks (3)   Tab / click  Mode   Status                          Time     Cost"
 " ! fix-login-redirect-9f3c  Build  needs you                        10s    $0.31"
 " ✓ add-csv-export-1a2b      Build  ready to land · Check passed           ≈$0.54"
 " ● docs-typos-77aa          Build  working                           2m        –"

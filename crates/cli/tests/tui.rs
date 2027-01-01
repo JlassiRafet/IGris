@@ -480,6 +480,8 @@ fn a_permission_and_the_land_are_answered_from_their_cards() {
     );
     p.keys(b"\r");
     p.wait_for("ready to land");
+    // The task status and its actionable card arrive independently.
+    p.wait_for("Proposed merge, not landed yet: ");
     let screen = p.screen();
     let merge = screen
         .lines()

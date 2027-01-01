@@ -22,7 +22,7 @@ pub const WIDE: u16 = 110;
 /// The list's width beside the selected task: a task's name and its longest state.
 const LIST_WIDTH: u16 = 62;
 /// Rows of facts above the selected task's log.
-pub const DETAIL_HEAD: u16 = 6;
+pub const DETAIL_HEAD: u16 = 7;
 /// The input box's largest height, which the Home wordmark is placed to clear.
 const INPUT_MAX: u16 = 5;
 const DIM: Style = Style::new().add_modifier(Modifier::DIM);
@@ -456,7 +456,12 @@ fn card_box(m: &Model, area: Rect) -> Option<CardBox> {
     // task list or log, fewer while the card is being read, unless the text would get none.
     let chrome = 5 + usize::from(input_rows(m)) + notice_rows(m, area.width).len();
     let free = usize::from(area.height).saturating_sub(chrome);
-    let keep = if focused { 2 } else { 5 };
+    // Leave room for the task heading and recent events even during review.
+    let keep = if m.active.is_none() && area.width >= WIDE {
+        usize::from(DETAIL_HEAD) + 2
+    } else {
+        5
+    };
     let room = free.saturating_sub(keep + fixed).max(1);
     let rows = body.len().min(room);
     Some(CardBox {
@@ -653,7 +658,19 @@ fn logo(f: &mut Frame, body: Rect, screen: Rect) {
 /// focus, and stays on the screen however long the list is.
 fn task_list(m: &Model, f: &mut Frame, area: Rect, beside: bool) {
     let [title, list] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    f.render_widget(Line::from(" Tasks"), title);
+    let label = format!("Tasks ({})", m.tasks.len());
+    let right = |s| Cell::from(Line::from(s).right_aligned());
+    let mut headings = vec![
+        Cell::from(""),
+        Cell::from(format!("{label:<11} Tab / click")),
+        Cell::from("Status"),
+    ];
+    if !beside {
+        headings.insert(2, Cell::from("Mode"));
+        headings.extend([right("Time"), right("Cost")]);
+    }
+    let header = Table::new([Row::new(headings).style(DIM)], task_widths(beside));
+    f.render_widget(header, title);
     let selected = m
         .selected_task()
         .filter(|_| beside || m.focus == Focus::Tasks)
@@ -677,15 +694,15 @@ fn task_rows(
         let here = selected == Some(t.s.id.as_str());
         let mark = if here { "›" } else { " " };
         let mut cells = vec![
-            Cell::from(format!("{mark}{}", glyph(t.s.state))),
+            Cell::from(format!("{mark}{}", glyph(t.s.state))).style(task_style(t)),
             Cell::from(t.s.id.clone()),
         ];
         if short {
-            cells.push(Cell::from(state_words(t)));
+            cells.push(Cell::from(state_words(t)).style(task_style(t)));
         } else {
             cells.extend([
                 Cell::from(mode(t.s.mode)),
-                Cell::from(state_words(t)),
+                Cell::from(state_words(t)).style(task_style(t)),
                 right(elapsed(m, t)),
                 right(cost(t.s.cost_usd, t.s.cost_estimate)),
             ]);
@@ -696,6 +713,10 @@ fn task_rows(
             Style::new()
         })
     });
+    f.render_widget(Table::new(rows, task_widths(short)), list);
+}
+
+fn task_widths(short: bool) -> Vec<Constraint> {
     let mut widths = vec![Constraint::Length(2), Constraint::Length(24)];
     if short {
         widths.push(Constraint::Fill(1));
@@ -707,7 +728,24 @@ fn task_rows(
             Constraint::Length(8),
         ]);
     }
-    f.render_widget(Table::new(rows, widths), list);
+    widths
+}
+
+fn task_style(t: &Task) -> Style {
+    if t.s.needs_you || t.s.state == TaskState::Failed || t.s.overall == Some(Overall::Failed) {
+        return Style::new().fg(ATTENTION);
+    }
+    match t.s.state {
+        TaskState::Ready
+            if t.s.final_commit.is_some() && t.s.overall == Some(Overall::Verified) =>
+        {
+            Style::new().fg(Color::Green)
+        }
+        TaskState::Running | TaskState::Checking | TaskState::Reviewing => {
+            Style::new().fg(Color::Cyan)
+        }
+        _ => Style::new(),
+    }
 }
 
 fn state_words(t: &Task) -> String {
@@ -739,11 +777,12 @@ fn task_detail(m: &Model, f: &mut Frame, area: Rect) {
         repo
     };
     let facts = vec![
+        Line::styled(" Inspector", DIM),
         Line::styled(
             format!(" {}", t.s.id),
             Style::new().add_modifier(Modifier::BOLD),
         ),
-        Line::from(format!(" {}", state_words(t))),
+        Line::styled(format!(" {}", state_words(t)), task_style(t)),
         Line::from(format!(
             " {} · {agent} · {}",
             mode(t.s.mode),
@@ -754,12 +793,23 @@ fn task_detail(m: &Model, f: &mut Frame, area: Rect) {
             cost(t.s.cost_usd, t.s.cost_estimate)
         )),
         Line::from(format!(" repo: {repo}")),
+        Line::styled(
+            format!(
+                " Activity {}",
+                "─".repeat(usize::from(inner.width).saturating_sub(10))
+            ),
+            DIM,
+        ),
     ];
     f.render_widget(Paragraph::new(facts), head);
     match m.logs.get(&t.s.id) {
         Some(l) if l.subscribed => log_view(f, log, l, &agent),
         _ => {
-            let how = " tab: select a task and follow its log";
+            let how = if cards::waiting(m, &t.s.id) {
+                " Ctrl+N to review the pending request"
+            } else {
+                " Tab or click a task to follow its log"
+            };
             f.render_widget(Line::styled(how, DIM), log);
         }
     }
@@ -1138,6 +1188,26 @@ mod tests {
     }
 
     #[test]
+    fn home_labels_the_task_columns_and_shows_how_to_navigate() {
+        let m = three_tasks();
+        for width in [80, 109, 110, 120, 180] {
+            let screen = text(&m, width, 24);
+            let header = screen.lines().nth(2).unwrap();
+            for label in ["Tasks (3)", "Status"] {
+                assert!(header.contains(label), "{header}");
+            }
+            assert!(screen.contains("click"), "{screen}");
+            if width >= WIDE {
+                assert!(header.contains("Inspector"));
+                assert!(screen.contains("Activity"));
+            } else {
+                assert!(header.contains("Cost"));
+                assert!(header.contains("Time"));
+            }
+        }
+    }
+
+    #[test]
     fn home_with_three_tasks_80x24() {
         insta::assert_snapshot!(text(&three_tasks(), 80, 24));
     }
@@ -1425,6 +1495,46 @@ mod tests {
         assert!(reversed(x, y), "the picked button stands out");
         assert!(!reversed(x - 16, y), "[a] isn't picked");
         insta::assert_snapshot!("permission_card_focused_120x40", s);
+    }
+
+    #[test]
+    fn review_keeps_the_requesting_tasks_activity_visible() {
+        let mut m = three_tasks();
+        m.size = (120, 30);
+        pressed(&mut m, &[KeyCode::Tab, KeyCode::End]);
+        let task = "fix-login-redirect-9f3c";
+        update(&mut m, Msg::from(CoreMsg::Card(long_card(task))));
+        ctrl_n(&mut m);
+        update(
+            &mut m,
+            Msg::from(CoreMsg::Event {
+                task: task.into(),
+                seq: 1,
+                at: "t".into(),
+                event: igris_contracts::TaskEvent::Note("Checking redirects".into()),
+            }),
+        );
+        for key in [KeyCode::Home, KeyCode::End] {
+            pressed(&mut m, &[key]);
+            let s = text(&m, 120, 30);
+            assert!(s.contains("›") && s.contains("Checking redirects"), "{s}");
+            assert!(s.contains("[d] Deny"), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_multiline_request_keeps_command_boundaries_and_escapes_controls() {
+        let mut card = perm_card("t-1", 1);
+        if let igris_contracts::CardKind::Permission(r) = &mut card.kind {
+            r.command = Some("echo first\necho second\x1b".into());
+        }
+        let s = text(&with_cards(vec![card]), 80, 24);
+        assert!(
+            s.lines()
+                .any(|line| line.contains("echo first") && !line.contains("second")),
+            "{s}"
+        );
+        assert!(s.contains("echo second\\u{1b}"), "{s}");
     }
 
     #[test]
