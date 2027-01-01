@@ -1,5 +1,5 @@
 //! The diff view's text: `git diff`'s output read once into lines and files, then laid out in
-//! rows for the window's width.
+//! rows for the width of the window, or of the selected task's pane.
 
 use igris_core::text::clean;
 use ratatui::style::{Color, Modifier, Style};
@@ -83,6 +83,12 @@ pub struct Row {
     file: Option<usize>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many diffs this test has parsed.
+    pub static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The diff behind an overlay.
 pub struct Diff {
     lines: Vec<Line>,
@@ -102,6 +108,8 @@ pub struct Diff {
 impl Diff {
     /// Reads `git diff`'s output; `intro`, already cleaned, comes before it.
     pub fn new(intro: Vec<String>, diff: &str) -> Diff {
+        #[cfg(test)]
+        PARSED.with(|n| n.set(n.get() + 1));
         let mut d = Diff {
             list_at: intro.len(),
             lines: vec![],
@@ -226,7 +234,16 @@ impl Diff {
         let width = width.max(MIN.0);
         self.beside = width >= WIDE && self.has_files();
         let side = if self.beside { SIDE } else { 0 };
-        let w = usize::from(width - 2 - side);
+        self.cut_rows(usize::from(width - 2 - side))
+    }
+
+    /// The same for a box this wide inside, with the files always above the diff.
+    pub fn lay_in(&mut self, width: u16) -> Vec<String> {
+        self.beside = false;
+        self.cut_rows(usize::from(width).max(1))
+    }
+
+    fn cut_rows(&mut self, w: usize) -> Vec<String> {
         let (mut rows, mut texts) = (vec![], vec![]);
         let mut add = |kind, line, gutter, file, text| {
             rows.push(Row {

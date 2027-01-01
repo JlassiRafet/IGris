@@ -14,19 +14,20 @@ use crate::app::{Focus, Hint, Model, Overlay, QuitButton, Task, next_waiting_tab
 use crate::cards::{self, Shown};
 use crate::diff::{Diff, Kind, SIDE};
 use crate::log::{Entry, Log, Who};
+use crate::pane;
 use crate::wordmark;
 
 /// The smallest window the screens are laid out for.
 pub const MIN: (u16, u16) = (80, 24);
 /// From this width, Home shows the selected task beside the list.
 pub const WIDE: u16 = 110;
-/// The list's width beside the selected task: a task's name and its longest state.
-const LIST_WIDTH: u16 = 62;
-/// Rows of facts above the selected task's log.
-pub const DETAIL_HEAD: u16 = 7;
+/// The list's column for a task's name, and how far the core's longest names widen it.
+const NAME: (u16, u16) = (24, 29);
+/// Rows a focused card leaves for the task list, or for the log or diff it is about.
+const KEEP: u16 = 5;
 /// The input box's largest height, which the Home wordmark is placed to clear.
 const INPUT_MAX: u16 = 5;
-const DIM: Style = Style::new().add_modifier(Modifier::DIM);
+pub(crate) const DIM: Style = Style::new().add_modifier(Modifier::DIM);
 const ATTENTION: Color = Color::Rgb(0xe8, 0x50, 0x4c);
 
 pub fn view(m: &Model, f: &mut Frame) {
@@ -54,16 +55,15 @@ pub fn view(m: &Model, f: &mut Frame) {
         rule2,
         hints,
     ] = rows(m, area, card.as_ref());
+    let home = split(m, area);
     let rule = "─".repeat(area.width as usize);
     header(m, f, head);
     f.render_widget(Line::from(rule.as_str()), rule1);
     match &m.active {
         None if m.tasks.is_empty() => logo(f, body, area),
-        None if area.width >= WIDE => {
-            let widths = [Constraint::Length(LIST_WIDTH), Constraint::Fill(1)];
-            let [list, detail] = Layout::horizontal(widths).areas(body);
+        None if let Some([list, pane]) = home => {
             task_list(m, f, list, true);
-            task_detail(m, f, detail);
+            pane::draw(m, f, pane, card.as_ref().map_or(0, |c| c.height));
         }
         None => task_list(m, f, body, false),
         Some(id) => {
@@ -85,10 +85,12 @@ pub fn view(m: &Model, f: &mut Frame) {
         }
     }
     if let Some(c) = card {
-        draw_card(f, card_area, c);
+        let at = home.map_or(card_area, |[_, p]| pane::areas(p, c.height).card);
+        draw_card(f, at, c);
     }
     let shown: Vec<Line> = notice_rows(m, area.width)
         .into_iter()
+        .chain(waiting_line(m, area))
         .map(|r| Line::styled(format!(" {r}"), Style::new().fg(ATTENTION)))
         .collect();
     f.render_widget(Paragraph::new(shown), notice);
@@ -136,7 +138,12 @@ pub fn view(m: &Model, f: &mut Frame) {
             } else {
                 "ctrl+c twice to quit"
             };
-            format!(" ↑/↓ select · ↵ open · type a new task · esc input · {last}")
+            let tabs = if home.is_some() {
+                "←/→ activity/diff · "
+            } else {
+                ""
+            };
+            format!(" ↑/↓ select · {tabs}↵ open · type a new task · esc input · {last}")
         }
         None if has_cards => {
             let tasks = if m.tasks.is_empty() {
@@ -240,7 +247,7 @@ fn overlay(f: &mut Frame, area: Rect, o: &Overlay) {
 }
 
 /// A row of the diff: its line numbers, then its text; a tint goes to the window's edge.
-fn diff_row(f: &mut Frame, area: Rect, d: &Diff, i: usize, text: &str) {
+pub(crate) fn diff_row(f: &mut Frame, area: Rect, d: &Diff, i: usize, text: &str) {
     let Some(r) = d.rows.get(i) else { return };
     if let Kind::Listed(i) = r.kind {
         return listed(f, area, d, i);
@@ -399,14 +406,64 @@ fn input_rows(m: &Model) -> u16 {
     m.input.lines().len().clamp(1, usize::from(INPUT_MAX)) as u16
 }
 
-/// The screen's rows, top to bottom; the card's height comes from its box.
+/// Whether the list has the selected task's pane beside it.
+fn wide_home(m: &Model, area: Rect) -> bool {
+    let fits = area.width >= WIDE && area.height >= MIN.1;
+    fits && m.active.is_none() && !m.tasks.is_empty()
+}
+
+/// A wide Home's list and the selected task's pane, each as high as the body.
+fn split(m: &Model, area: Rect) -> Option<[Rect; 2]> {
+    let widths = [Constraint::Length(list_width(m, area)), Constraint::Fill(1)];
+    wide_home(m, area).then(|| Layout::horizontal(widths).areas(rows(m, area, None)[2]))
+}
+
+/// What a task's name, its mark and the longest state need; always less than half the window.
+fn list_width(m: &Model, area: Rect) -> u16 {
+    let state = m.tasks.iter().map(|t| cols(&short_words(&t.s))).max();
+    // The mark, and a space after each column.
+    let need = usize::from(name_width(m)) + 5 + state.unwrap_or(0).max("Status".len());
+    need.min(usize::from(area.width.saturating_sub(1) / 2)) as u16
+}
+
+fn name_width(m: &Model) -> u16 {
+    let longest = m.tasks.iter().map(|t| cols(&t.s.id)).max().unwrap_or(0);
+    longest.clamp(NAME.0.into(), NAME.1.into()) as u16
+}
+
+/// The pane of a wide Home as drawn; `None` while it isn't on the screen or something is over it.
+pub fn pane_areas(m: &Model) -> Option<pane::Areas> {
+    let area = Rect::new(0, 0, m.size.0, m.size.1);
+    let [_, pane] = split(m, area)?;
+    let card = card_box(m, area).map_or(0, |c| c.height);
+    Some(pane::areas(pane, card))
+}
+
+/// On a wide Home, where the pane shows only its own task's card: that others wait.
+fn waiting_line(m: &Model, area: Rect) -> Option<String> {
+    let n = if wide_home(m, area) {
+        cards::elsewhere(m)
+    } else {
+        0
+    };
+    match n {
+        0 => None,
+        1 => Some("1 task waits for you · Ctrl+N goes to it".into()),
+        n => Some(format!("{n} tasks wait for you · Ctrl+N goes to them")),
+    }
+}
+
+/// The screen's rows, top to bottom; the card's height comes from its box, none when the card
+/// is in the pane.
 fn rows(m: &Model, area: Rect, card: Option<&CardBox>) -> [Rect; 9] {
+    let card = card.filter(|_| !wide_home(m, area));
+    let notice = notice_rows(m, area.width).len() + usize::from(waiting_line(m, area).is_some());
     Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Fill(1),
         Constraint::Length(card.map_or(0, |c| c.height)),
-        Constraint::Length(notice_rows(m, area.width).len() as u16),
+        Constraint::Length(notice as u16),
         Constraint::Length(input_rows(m)),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -432,33 +489,43 @@ fn notice_rows(m: &Model, width: u16) -> Vec<String> {
 /// shortcut: a longer problem is cut here; when the core logs problems (later), say where.
 const NOTICE_MAX: usize = 6;
 
-/// The card drawn at this screen row, if any: what a click focuses.
-pub fn card_at(m: &Model, row: u16) -> Option<String> {
+/// The card drawn at this point of the screen, if any: what a click focuses.
+pub fn card_at(m: &Model, column: u16, row: u16) -> Option<String> {
     let area = Rect::new(0, 0, m.size.0, m.size.1);
     if area.width < MIN.0 || area.height < MIN.1 || m.overlay.is_some() {
         return None;
     }
     let card = card_box(m, area)?;
-    let at = rows(m, area, Some(&card))[3];
-    (at.y..at.bottom()).contains(&row).then_some(card.id)
+    let at = match split(m, area) {
+        Some([_, pane]) => pane::areas(pane, card.height).card,
+        None => rows(m, area, Some(&card))[3],
+    };
+    at.contains(Position::new(column, row)).then_some(card.id)
+}
+
+/// Whether a dialog, or a text over the whole screen, is open.
+pub fn covered(m: &Model) -> bool {
+    m.overlay.is_some() || m.quit.is_some() || m.picker.is_some()
 }
 
 /// Home's list as drawn, below its title, and the first task in it; `None` while it isn't on
 /// the screen or something is over it.
 pub fn list_rows(m: &Model) -> Option<(Rect, usize)> {
     let area = Rect::new(0, 0, m.size.0, m.size.1);
-    let covered = m.overlay.is_some() || m.quit.is_some() || m.picker.is_some();
-    if area.width < MIN.0 || area.height < MIN.1 || covered {
+    if area.width < MIN.0 || area.height < MIN.1 || covered(m) {
         return None;
     }
     if m.active.is_some() || m.tasks.is_empty() {
         return None;
     }
-    let body = rows(m, area, card_box(m, area).as_ref())[2];
-    let beside = area.width >= WIDE;
+    let home = split(m, area);
+    let beside = home.is_some();
+    let body = match home {
+        Some([list, _]) => list,
+        None => rows(m, area, card_box(m, area).as_ref())[2],
+    };
     let list = Rect {
         y: body.y + 1,
-        width: if beside { LIST_WIDTH } else { body.width },
         height: body.height.saturating_sub(1),
         ..body
     };
@@ -507,9 +574,12 @@ struct CardBox {
     height: u16,
 }
 
-/// The card above the input: the focused one, else `cards::lead`; and how many more there are.
-/// Text too long for the screen scrolls, so the buttons never leave it.
+/// The card shown: the focused one, else `cards::lead`; and how many more there are. On a wide
+/// Home it is in the selected task's pane, and only that task's shows before one has focus;
+/// elsewhere it is above the input. Text too long for its place scrolls, so the buttons never
+/// leave the screen.
 fn card_box(m: &Model, area: Rect) -> Option<CardBox> {
+    let home = split(m, area).map(|[_, p]| pane::inner(p));
     let shown = cards::visible(m);
     let focused_id = match &m.focus {
         Focus::Card(id) => Some(id.clone()),
@@ -517,10 +587,12 @@ fn card_box(m: &Model, area: Rect) -> Option<CardBox> {
     };
     let s: Shown = match &focused_id {
         Some(id) => *shown.iter().find(|s| s.id() == *id)?,
+        None if home.is_some() && !cards::waiting(m, &m.selected_task()?.s.id) => return None,
         None => *shown.get(cards::lead(m, &shown))?,
     };
     let focused = focused_id.is_some();
-    let inner = usize::from(area.width.saturating_sub(4)).max(1);
+    let width = home.map_or(area.width, |p| p.width);
+    let inner = usize::from(width.saturating_sub(4)).max(1);
     let (title, text) = cards::content(m, &s);
     let body: Vec<String> = text.iter().flat_map(|l| wrap(l, inner)).collect();
     // Buttons, packed into rows; the picked one stands out.
@@ -549,17 +621,23 @@ fn card_box(m: &Model, area: Rect) -> Option<CardBox> {
     let more = shown.len() - 1;
     // The border, the blank row above the buttons, the buttons and the "more" row.
     let fixed = 3 + buttons.len() + usize::from(more > 0);
-    // What the header, input, status, rules, hints and notice leave. A few rows stay for the
-    // task list or log, fewer while the card is being read, unless the text would get none.
-    let chrome = 5 + usize::from(input_rows(m)) + notice_rows(m, area.width).len();
-    let free = usize::from(area.height).saturating_sub(chrome);
-    // Leave room for the task heading and recent events even during review.
-    let keep = if m.active.is_none() && area.width >= WIDE {
-        usize::from(DETAIL_HEAD) + 2
-    } else {
-        5
+    // What the header, input, status, rules, hints and notice leave, or the pane. A few rows
+    // stay for the task list or log, unless the text would get none.
+    let (free, keep) = match home {
+        // Half stays for the log or diff until the card itself is being read.
+        Some(p) => {
+            let below = p.height.saturating_sub(pane::HEAD);
+            let half = if focused { 0 } else { below / 2 };
+            (p.height, pane::HEAD + half.max(KEEP))
+        }
+        None => {
+            let chrome = 5 + input_rows(m) + notice_rows(m, area.width).len() as u16;
+            (area.height.saturating_sub(chrome), KEEP)
+        }
     };
-    let room = free.saturating_sub(keep + fixed).max(1);
+    let room = usize::from(free)
+        .saturating_sub(usize::from(keep) + fixed)
+        .max(1);
     let rows = body.len().min(room);
     Some(CardBox {
         id: s.id(),
@@ -766,7 +844,7 @@ fn task_list(m: &Model, f: &mut Frame, area: Rect, beside: bool) {
         headings.insert(2, Cell::from("Mode"));
         headings.extend([right("Time"), right("Cost")]);
     }
-    let header = Table::new([Row::new(headings).style(DIM)], task_widths(beside));
+    let header = Table::new([Row::new(headings).style(DIM)], task_widths(m, beside));
     f.render_widget(header, title);
     let selected = m
         .selected_task()
@@ -777,7 +855,7 @@ fn task_list(m: &Model, f: &mut Frame, area: Rect, beside: bool) {
     task_rows(m, f, list, &tasks, beside, selected);
 }
 
-/// `short` leaves the mode, time and cost to the detail beside the list.
+/// `short` leaves the mode, time, cost and a state's full words to the pane beside the list.
 fn task_rows(
     m: &Model,
     f: &mut Frame,
@@ -795,7 +873,10 @@ fn task_rows(
             Cell::from(t.s.id.clone()),
         ];
         if short {
-            cells.push(Cell::from(state_words(&t.s)).style(task_style(t)));
+            // The mark, the name, and the space after each column.
+            let room = list.width.saturating_sub(name_width(m) + 5);
+            let words = clip(&short_words(&t.s), room.into());
+            cells.push(Cell::from(words).style(task_style(t)));
         } else {
             cells.extend([
                 Cell::from(mode(t.s.mode)),
@@ -810,11 +891,12 @@ fn task_rows(
             Style::new()
         })
     });
-    f.render_widget(Table::new(rows, task_widths(short)), list);
+    f.render_widget(Table::new(rows, task_widths(m, short)), list);
 }
 
-fn task_widths(short: bool) -> Vec<Constraint> {
-    let mut widths = vec![Constraint::Length(2), Constraint::Length(24)];
+fn task_widths(m: &Model, short: bool) -> Vec<Constraint> {
+    let name = if short { name_width(m) } else { NAME.0 };
+    let mut widths = vec![Constraint::Length(2), Constraint::Length(name)];
     if short {
         widths.push(Constraint::Fill(1));
     } else {
@@ -828,7 +910,7 @@ fn task_widths(short: bool) -> Vec<Constraint> {
     widths
 }
 
-fn task_style(t: &Task) -> Style {
+pub(crate) fn task_style(t: &Task) -> Style {
     if t.s.needs_you || t.s.state == TaskState::Failed || t.s.overall == Some(Overall::Failed) {
         return Style::new().fg(ATTENTION);
     }
@@ -842,65 +924,6 @@ fn task_style(t: &Task) -> Style {
             Style::new().fg(Color::Cyan)
         }
         _ => Style::new(),
-    }
-}
-
-/// The selected task beside the list on a wide Home: its facts, then its log.
-fn task_detail(m: &Model, f: &mut Frame, area: Rect) {
-    let Some(t) = m.selected_task() else { return };
-    let block = Block::new().borders(Borders::LEFT);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    let [head, log] =
-        Layout::vertical([Constraint::Length(DETAIL_HEAD), Constraint::Fill(1)]).areas(inner);
-    let agent = agent_name(&t.s.agent);
-    let time = match elapsed(m, t) {
-        e if e.is_empty() => e,
-        e => format!("{e} · "),
-    };
-    let repo = clean(&home_tilde(&t.s.repo.display().to_string()));
-    let room = usize::from(inner.width).saturating_sub(cols(" repo: "));
-    let repo = if cols(&repo) > room {
-        format!("…{}", tail(&repo, room.saturating_sub(1)))
-    } else {
-        repo
-    };
-    let facts = vec![
-        Line::styled(" Inspector", DIM),
-        Line::styled(
-            format!(" {}", t.s.id),
-            Style::new().add_modifier(Modifier::BOLD),
-        ),
-        Line::styled(format!(" {}", state_words(&t.s)), task_style(t)),
-        Line::from(format!(
-            " {} · {agent} · {}",
-            mode(t.s.mode),
-            (m.runs_where)(&t.s.agent)
-        )),
-        Line::from(format!(
-            " {time}cost {}",
-            cost(t.s.cost_usd, t.s.cost_estimate)
-        )),
-        Line::from(format!(" repo: {repo}")),
-        Line::styled(
-            format!(
-                " Activity {}",
-                "─".repeat(usize::from(inner.width).saturating_sub(10))
-            ),
-            DIM,
-        ),
-    ];
-    f.render_widget(Paragraph::new(facts), head);
-    match m.logs.get(&t.s.id) {
-        Some(l) if l.subscribed => log_view(f, log, l, &agent),
-        _ => {
-            let how = if cards::waiting(m, &t.s.id) {
-                " Ctrl+N to review the pending request"
-            } else {
-                " Tab or click a task to follow its log"
-            };
-            f.render_widget(Line::styled(how, DIM), log);
-        }
     }
 }
 
@@ -926,12 +949,20 @@ fn status_line(m: &Model, f: &mut Frame, area: Rect) {
     f.render_widget(Line::from(right).alignment(Alignment::Right), area);
 }
 
-fn cols(s: &str) -> usize {
+pub(crate) fn cols(s: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(s)
 }
 
+/// `s`, or its start and a … when it has more than `w` columns.
+fn clip(s: &str, w: usize) -> String {
+    if cols(s) <= w {
+        return s.to_owned();
+    }
+    wrap(s, w.saturating_sub(1)).next().unwrap_or_default() + "…"
+}
+
 /// The end of `s` that fits in `w` columns.
-fn tail(s: &str, w: usize) -> String {
+pub(crate) fn tail(s: &str, w: usize) -> String {
     let mut used = 0;
     let mut out: Vec<char> = s
         .chars()
@@ -958,7 +989,7 @@ fn tilde(path: &str, home: &str) -> String {
     }
 }
 
-fn mode(m: Mode) -> &'static str {
+pub(crate) fn mode(m: Mode) -> &'static str {
     match m {
         Mode::Build => "Build",
         Mode::Plan => "Plan",
@@ -982,7 +1013,7 @@ pub fn glyph(s: TaskState) -> &'static str {
     }
 }
 
-fn agent_name(a: &AgentKind) -> String {
+pub(crate) fn agent_name(a: &AgentKind) -> String {
     match a {
         AgentKind::Fake => "fake".into(),
         AgentKind::Claude => "claude".into(),
@@ -1022,7 +1053,7 @@ pub fn log_text(m: &Model, task: &str) -> Vec<String> {
 }
 
 /// The log, cut into rows of the area's width; the end shows unless the user scrolled up.
-fn log_view(f: &mut Frame, area: Rect, log: &Log, agent: &str) {
+pub(crate) fn log_view(f: &mut Frame, area: Rect, log: &Log, agent: &str) {
     let w = usize::from(area.width).max(1);
     let h = usize::from(area.height);
     let start = log.top.unwrap_or(0);
@@ -1067,13 +1098,18 @@ pub fn wrap(s: &str, w: usize) -> impl Iterator<Item = String> {
 
 /// A task's state on Home. A child task names its parent, which its work goes to: it never lands
 /// by itself.
-fn state_words(s: &TaskSummary) -> String {
+pub(crate) fn state_words(s: &TaskSummary) -> String {
     match &s.parent {
         Some(p) if s.state == TaskState::Ready => format!("done · for {}", clean(p)),
         Some(p) => format!("{} · for {}", words(s.state, None), clean(p)),
         None if s.state == TaskState::Ready && s.final_commit.is_none() => "nothing to land".into(),
         None => words(s.state, s.overall),
     }
+}
+
+/// The same for the list beside the pane, where a check's result says what it is ready for.
+fn short_words(s: &TaskSummary) -> String {
+    state_words(s).replacen("ready to land · ", "ready · ", 1)
 }
 
 /// States in plain words (T§17), with the overall word once checked.
@@ -1114,7 +1150,7 @@ fn working(s: TaskState) -> bool {
 }
 
 /// Time so far: the core's figure plus the time since it came, while the task is going.
-fn elapsed(m: &Model, t: &Task) -> String {
+pub(crate) fn elapsed(m: &Model, t: &Task) -> String {
     let extra = if working(t.s.state) {
         m.now.saturating_duration_since(t.seen).as_millis() as u64
     } else {
@@ -1130,7 +1166,7 @@ fn elapsed(m: &Model, t: &Task) -> String {
 }
 
 /// As the agent reports it: Claude's own figure is an estimate (≈); nothing reported is "–".
-fn cost(usd: Option<f64>, estimate: bool) -> String {
+pub(crate) fn cost(usd: Option<f64>, estimate: bool) -> String {
     match usd {
         Some(c) if estimate => format!("≈${c:.2}"),
         Some(c) => format!("${c:.2}"),
@@ -1616,12 +1652,17 @@ mod tests {
         ] {
             update(&mut m, Msg::from(CoreMsg::Card(c)));
         }
-        // c-3 has no card of its own: the longest waiting one shows.
+        // c-3 has no card of its own: none shows, and Ctrl+N goes to the longest waiting one.
         for (row, task) in [(0, "a-1"), (1, "b-2"), (2, "a-1")] {
             pressed(&mut m, &[KeyCode::Esc, KeyCode::Tab, KeyCode::Home]);
             pressed(&mut m, &vec![KeyCode::Down; row]);
             let s = text(&m, 120, 30);
-            assert!(s.contains(&format!("┌ ! {task} ·")), "{row}: {s}");
+            if row == 2 {
+                assert!(!s.contains('┌'), "{s}");
+                assert!(s.contains("2 tasks wait for you · Ctrl+N"), "{s}");
+            } else {
+                assert!(s.contains(&format!("┌ ! {task} ·")), "{row}: {s}");
+            }
             ctrl_n(&mut m);
             assert_eq!(m.focus, Focus::Card(format!("{task}:1")));
         }

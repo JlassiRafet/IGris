@@ -1,0 +1,44 @@
+---
+source: crates/tui/src/pane.rs
+expression: "screen(&m).join(\"\\n\")"
+---
+ IGris 0.x   Home  add-csv-export ✓  fix-login-redi !  docs-typos-77a ●                                     1 needs you 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   Tasks (3)   Tab / click  Status               │ Inspector   Activity   Diff                                          
+›✓ add-csv-export-1a2b      ready · Check passed │ add-csv-export-1a2b · 1m · cost $0.54                                
+ ! fix-login-redirect-9f3c  needs you            │ ready to land · Check passed · repo: /home/me/code/app               
+ ● docs-typos-77aa          working              │ Build · fake · host, no isolation                                    
+                                                 │Changed files: 2, cut short                                           
+                                                 │  M src/f1.rs                                                    +4 -0
+                                                 │  M src/f2.rs                                              +4 -0 (cut)
+                                                 │                                                                      
+                                                 │diff --git a/src/f1.rs b/src/f1.rs                                    
+                                                 │--- a/src/f1.rs                                                       
+                                                 │+++ b/src/f1.rs                                                       
+                                                 │@@ -0,0 +1,4 @@                                                       
+                                                 │  1 +f1 line 1.                                                       
+                                                 │  2 +f1 line 2.                                                       
+                                                 │  3 +f1 line 3.                                                       
+                                                 │  4 +f1 line 4.                                                       
+                                                 │diff --git a/src/f2.rs b/src/f2.rs                                    
+                                                 │--- a/src/f2.rs                                                       
+                                                 │+++ b/src/f2.rs                                                       
+                                                 │@@ -0,0 +1,4 @@                                                       
+                                                 │  1 +f2 line 1.                                                       
+                                                 │  2 +f2 line 2.                                                       
+                                                 │  3 +f2 line 3.                                                       
+                                                 │┌ ✓ add-csv-export-1a2b · ready to land ─────────────────────────────┐
+                                                 ││Proposed merge, not landed yet: m3rge00 Merge igris task            │
+                                                 ││Task commit, branch igris/add-csv-export-1a2b: 7a5c000 add csv exp  │
+                                                 ││ort                                                                 │
+                                                 ││Target commit, branch main (current): ta49000 earlier work          │
+                                                 ││Size: 2 files, +40 −3                                               │
+                                                 ││Check: none set (git config igris.check "<command>")                │
+                                                 ││See exactly what lands: git diff ta49000 m3rge00                    │
+                                                 ││                                                                    │
+                                                 ││[l] Land  [d] Drop  [v] View diff                                   │
+                                                 │└────────────────────────────────────────────────────────────────────┘
+ ▎  Describe a task…                                                                                                    
+ ▎ Build · fake                                                            repo: /home/me/code/app · host, no isolation 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ↑/↓ select · ←/→ activity/diff · ↵ open · type a new task · esc input · ctrl+n go to card

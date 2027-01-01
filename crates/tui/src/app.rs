@@ -17,6 +17,7 @@ use ratatui_textarea::TextArea;
 use crate::cards::{self, Button};
 use crate::diff::Diff;
 use crate::log::Log;
+use crate::pane::{self, Tab};
 use crate::view;
 
 pub enum Msg {
@@ -117,7 +118,7 @@ pub struct Overlay {
 impl Overlay {
     /// Scrolls to this line, or as far as a page this high goes. The file then at the top is
     /// the one being read; at the very end, the last one.
-    fn scroll_to(&mut self, top: usize, page: usize) {
+    pub fn scroll_to(&mut self, top: usize, page: usize) {
         let last = self.lines.len().saturating_sub(page);
         let top = top.min(last);
         if top == self.top {
@@ -134,10 +135,18 @@ impl Overlay {
     }
 
     /// Goes to a file of the diff. Near the end it may not reach the top, but it is marked.
-    fn jump_to(&mut self, i: usize, page: usize) {
+    pub fn jump_to(&mut self, i: usize, page: usize) {
         if let Some(row) = self.diff.as_mut().and_then(|d| d.jump(i)) {
             self.top = row.min(self.lines.len().saturating_sub(page));
         }
+    }
+
+    /// Lays the diff out again, at the same line and file.
+    pub fn lay_again(&mut self, page: usize, lay: impl FnOnce(&mut Diff) -> Vec<String>) {
+        let Some(d) = &mut self.diff else { return };
+        let line = d.line_at(self.top);
+        self.lines = lay(d);
+        self.top = d.row_of(line).min(self.lines.len().saturating_sub(page));
     }
 }
 
@@ -177,6 +186,10 @@ pub struct Model {
     pub selected: Option<TaskId>,
     /// The first task on the screen in Home's list, so a selection moves it only when it must.
     pub list_top: usize,
+    /// What the selected task's pane shows, on a wide Home.
+    pub tab: Tab,
+    /// The diffs the pane has shown, by their land card.
+    pub diffs: HashMap<String, pane::Shown>,
     /// Each task's log, from its events.
     pub logs: HashMap<TaskId, Log>,
     /// Open cards from the core, oldest first.
@@ -227,6 +240,8 @@ impl Model {
             active: None,
             selected: None,
             list_top: 0,
+            tab: Tab::Activity,
+            diffs: HashMap::new(),
             logs: HashMap::new(),
             cards: Vec::new(),
             focus: Focus::Input,
@@ -283,11 +298,12 @@ impl Model {
     fn shown_log(&self) -> Option<(TaskId, usize)> {
         match &self.active {
             Some(id) => Some((id.clone(), self.page())),
-            None if self.size.0 >= view::WIDE => {
-                let page = self.page().saturating_sub(view::DETAIL_HEAD.into());
-                Some((self.selected.clone()?, page.max(1)))
+            None => {
+                let rows = view::pane_areas(self).filter(|_| self.tab == Tab::Activity)?;
+                // The last row may say that there is more below.
+                let page = usize::from(rows.text.height).saturating_sub(1).max(1);
+                Some((self.selected.clone()?, page))
             }
-            None => None,
         }
     }
 
@@ -374,19 +390,21 @@ pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
     // Each card is read from its first line.
     if m.focus != before {
         m.card_top = 0;
-        // Reviewing a request on Home should show the requesting task's log.
-        if m.active.is_none()
-            && let Focus::Card(id) = &m.focus
-            && let Some(task) = cards::visible(m)
-                .iter()
-                .find(|c| c.id() == *id)
-                .map(|c| c.task().to_owned())
-            && m.tasks.iter().any(|t| t.s.id == task)
-        {
-            m.selected = Some(task.clone());
-            cmd = cmd.or_else(|| subscribe(m, &task));
-        }
     }
+    // Reviewing a request on Home should show the requesting task's log, also when that task
+    // is listed only after its card came.
+    if m.active.is_none()
+        && let Focus::Card(id) = &m.focus
+        && let Some(task) = cards::visible(m)
+            .iter()
+            .find(|c| c.id() == *id)
+            .map(|c| c.task().to_owned())
+        && m.tasks.iter().any(|t| t.s.id == task)
+    {
+        m.selected = Some(task.clone());
+        cmd = cmd.or_else(|| subscribe(m, &task));
+    }
+    pane::fit(m);
     if let Some((_, from)) = view::list_rows(m) {
         m.list_top = from;
     }
@@ -431,7 +449,13 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
                     m.hint = None;
                     return move_selection(m, if up { KeyCode::Up } else { KeyCode::Down });
                 }
-                scroll(m, if up { -3 } else { 3 });
+                let by = if up { -3 } else { 3 };
+                // Over the log or diff it scrolls that, even while the card below has focus.
+                if pane::over(m, e.column, e.row) {
+                    scroll_text(m, by);
+                } else {
+                    scroll(m, by);
+                }
             }
             // A click focuses a card or selects a task; like a letter, it never answers.
             MouseEventKind::Down(MouseButton::Left) => {
@@ -440,9 +464,17 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
                     && let Some(o) = &mut m.overlay
                 {
                     o.jump_to(i, page);
-                } else if let Some(id) = view::card_at(m, e.row) {
+                } else if let Some(id) = view::card_at(m, e.column, e.row) {
                     m.focus = Focus::Card(id);
                     m.pick = None;
+                } else if let Some(tab) = pane::tab_at(m, e.column, e.row) {
+                    m.tab = tab;
+                    m.hint = None;
+                    let id = m.selected_task()?.s.id.clone();
+                    m.selected = Some(id.clone());
+                    return subscribe(m, &id);
+                } else if pane::jump(m, e.column, e.row) {
+                    m.hint = None;
                 } else if let Some(at) = view::task_at(m, e.column, e.row)
                     && let Some(t) = m.tasks.get(at)
                 {
@@ -601,6 +633,15 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
                 m.focus = Focus::Input;
                 return None;
             }
+            KeyCode::Left | KeyCode::Right if view::pane_areas(m).is_some() => {
+                m.hint = None;
+                m.tab = if k.code == KeyCode::Left {
+                    Tab::Activity
+                } else {
+                    Tab::Diff
+                };
+                return None;
+            }
             KeyCode::PageUp | KeyCode::PageDown | KeyCode::BackTab => {}
             _ => m.focus = Focus::Input,
         }
@@ -635,9 +676,10 @@ fn key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
             }
         }
         KeyCode::PageUp | KeyCode::PageDown => {
-            let page = m.shown_log().map_or(0, |(_, page)| page) as isize;
-            let up = k.code == KeyCode::PageUp;
-            scroll(m, if up { -page } else { page });
+            page_text(m, k.code == KeyCode::PageUp);
+        }
+        KeyCode::End if ctrl && m.active.is_none() && m.tab == Tab::Diff => {
+            pane::scroll(m, isize::MAX);
         }
         KeyCode::End if ctrl => {
             if let Some(l) = m.shown_log().and_then(|(t, _)| m.logs.get_mut(&t)) {
@@ -831,7 +873,10 @@ fn card_key(m: &mut Model, id: &str, k: KeyEvent) -> Option<Cmd> {
         KeyCode::PageUp | KeyCode::PageDown => {
             let page = view::card_rows(m).map_or(1, |(rows, _)| rows.max(1)) as isize;
             let up = k.code == KeyCode::PageUp;
-            scroll_card(m, if up { -page } else { page });
+            // A card shown whole leaves the keys to the log or diff above it.
+            if !scroll_card(m, if up { -page } else { page }) && view::pane_areas(m).is_some() {
+                page_text(m, up);
+            }
         }
         KeyCode::Home => {
             scroll_card(m, isize::MIN);
@@ -949,10 +994,7 @@ fn fill_log(m: &mut Model) {
 fn fit_diff(m: &mut Model) {
     let (width, page) = (m.size.0, m.overlay_rows());
     let Some(o) = &mut m.overlay else { return };
-    let Some(d) = &mut o.diff else { return };
-    let line = d.line_at(o.top);
-    o.lines = d.lay(width);
-    o.top = d.row_of(line).min(o.lines.len().saturating_sub(page));
+    o.lay_again(page, |d| d.lay(width));
 }
 
 /// The next tab after the shown task's, going round, whose task has a card open.
@@ -1008,6 +1050,22 @@ fn scroll(m: &mut Model, by: isize) {
     }
     if matches!(m.focus, Focus::Card(_)) && scroll_card(m, by) {
         return;
+    }
+    scroll_text(m, by);
+}
+
+/// Moves the log or diff on the screen by a page.
+fn page_text(m: &mut Model, up: bool) {
+    let log = m.shown_log().map(|(_, page)| page);
+    let diff = || view::pane_areas(m).map(|a| usize::from(a.text.height).max(1));
+    let page = log.or_else(diff).unwrap_or(0) as isize;
+    scroll_text(m, if up { -page } else { page });
+}
+
+/// Moves the log of the shown tab, or what the selected task's pane shows.
+fn scroll_text(m: &mut Model, by: isize) {
+    if m.active.is_none() && m.tab == Tab::Diff {
+        return pane::scroll(m, by);
     }
     if let Some((task, page)) = m.shown_log()
         && let Some(l) = m.logs.get_mut(&task)

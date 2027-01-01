@@ -6,6 +6,7 @@ mod cards;
 mod diff;
 mod link;
 mod log;
+mod pane;
 mod term;
 mod view;
 mod wordmark;
