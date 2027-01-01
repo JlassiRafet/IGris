@@ -2682,7 +2682,13 @@ async fn watching_every_task_stays_quick_after_thousands_of_them() {
         task: "task-001500".into(),
         kind: CardKind::Risk,
     };
+    let second = Card {
+        id: "task-002500:open".into(),
+        task: "task-002500".into(),
+        kind: CardKind::Risk,
+    };
     store.open_card(&open, "t").unwrap();
+    store.open_card(&second, "t").unwrap();
     start_core(&e.cfg).await;
     let mut c = Client::connect(&e.cfg).await;
 
@@ -2692,10 +2698,10 @@ async fn watching_every_task_stays_quick_after_thousands_of_them() {
         since_seq: u64::MAX,
     })
     .await;
-    // The `ok` comes first, then what is waiting.
-    let got = c.recv().await;
+    // The `ok` comes first, then what is waiting: each task's open cards, no answered one.
+    let got = [c.recv().await, c.recv().await];
 
     let took = from.elapsed();
-    assert_eq!(got, Some(CoreMsg::Card(open)));
+    assert_eq!(got, [open, second].map(|card| Some(CoreMsg::Card(card))));
     assert!(took < Duration::from_secs(2), "it took {took:?}");
 }
