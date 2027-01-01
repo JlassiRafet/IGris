@@ -749,8 +749,8 @@ fn codex_is_a_tick_once_it_can_run_and_never_a_cross() {
         // As Codex does: `login status` answers on stderr, by the kind of its sign-in.
         let login = r#"f="$CODEX_HOME/auth.json"
             if [ ! -e "$f" ]; then echo "Not logged in" >&2; exit 1; fi
-            case "$(<"$f")" in *apikey*) echo "API key configured - sk-abc***xyz" >&2 ;;
-            *) echo "Logged in using ChatGPT" >&2 ;; esac"#;
+            if grep -q apikey "$f"; then echo "API key configured - sk-abc***xyz" >&2
+            else echo "Logged in using ChatGPT" >&2; fi"#;
         h.tool(
             "codex",
             &format!("if [ \"$1\" = login ]; then\n{login}\nelse echo '{v}'; fi"),
