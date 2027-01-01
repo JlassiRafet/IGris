@@ -24,6 +24,7 @@ IGris owns task lifecycle, scheduling, concurrency, dependencies, workspaces, ex
 - **Claude Squad** informs a simple terminal-first experience for managing multiple sessions. Task execution isolation is a separate concern. [Claude Squad](https://github.com/smtg-ai/claude-squad)
 - **Parallel Code** informs bounded child tasks, explicit parent-child relationships, and review of delegated work. [Parallel Code](https://github.com/johannesjo/parallel-code)
 - **OpenHands** informs the boundaries between agents, tools, workspaces, and execution environments. [OpenHands Software Agent SDK](https://github.com/OpenHands/software-agent-sdk)
+- **Toad** informs how one adapter for the Agent Client Protocol reaches many agents, each described by a small definition, and how a terminal interface shows several sessions, their diffs and what needs an answer. It runs agents directly on the host, so isolation, review and integration stay IGris's own, and its AGPL license means learning from its ideas, not its code. [Toad](https://github.com/batrachianai/toad)
 
 IGris combines dependable orchestration, understandable parallel work, terminal simplicity, and isolated execution in a lightweight local application. Revisit these references when a concrete product or engineering question calls for it.
 
