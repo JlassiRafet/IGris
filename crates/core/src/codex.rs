@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 use crate::Config;
 use crate::claude::{
     EXIT_WAIT, End, Found, GRACE, Host, Kind, Launch, backend, contain, finish, first_prompt,
-    fresh_home, io, program_version, sandbox, tail,
+    fresh_home, io, program_version, sandbox, tail, task_dir,
 };
 
 const CODEX: Kind = Kind {
@@ -40,10 +40,32 @@ const CODEX: Kind = Kind {
 /// A sign-in with less than this left (in seconds) is renewed before a launch, so that it
 /// outlasts the run. Codex's tokens last ten days.
 const RENEW_BEFORE: i64 = 12 * 3600;
-/// Codex itself renews in a token's last five minutes, which a task's copy can't.
-const TOO_LATE: i64 = 10 * 60;
+/// A sign-in that couldn't be renewed and has less than this left starts no task: a run that
+/// outlived it would fail halfway, since its copy can't be renewed.
+const TOO_LATE: i64 = 3600;
 /// How long a launch waits for the user's Codex to renew its sign-in.
 const RENEW_WAIT: Duration = Duration::from_secs(30);
+
+/// Removes a task's copy of the sign-in, beneath its home, whatever the agent made of it.
+pub(crate) fn remove_copy(home: &Path) -> io::Result<()> {
+    let login = Path::new(codex::CONFIG).join(codex::LOGIN);
+    match Root::open(home).and_then(|home| home.remove_file(&login)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The task's copy of the sign-in, by its home: gone with its launch or run, however that ends.
+pub(crate) struct Copied(PathBuf);
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        if let Err(e) = remove_copy(&self.0) {
+            let home = self.0.display();
+            eprintln!("IGris could not remove the Codex sign-in copy in {home}: {e}");
+        }
+    }
+}
 
 pub(crate) fn prepare(
     cfg: &Config,
@@ -55,8 +77,10 @@ pub(crate) fn prepare(
     let srt = sandbox(cfg, &CODEX, task)?;
     let (program, version) = found(host).map_err(|why| format!("{why}."))?;
     let login = login_folder(host);
-    let sign_in = sign_in(&program, &login)?;
+    let (sign_in, warning) = sign_in(&program, &login)?;
     let home = fresh_home(cfg, &CODEX, task, resumes)?;
+    // Before the copy is written, so that a half-written one goes too.
+    let copied = Copied(task_dir(cfg, task).join("home"));
     let config = igris_agents::fresh_config(&home, codex::CONFIG, codex::SESSIONS)
         .and_then(|config| {
             let mut copy = config.write(Path::new(codex::LOGIN))?;
@@ -89,7 +113,10 @@ pub(crate) fn prepare(
             login.display(),
         ),
     };
-    contain(cfg, host, &CODEX, task, wt, &home, found)
+    let mut launch = contain(cfg, host, &CODEX, task, wt, &home, found)?;
+    launch.copy = Some(copied);
+    launch.warning = warning;
+    Ok(launch)
 }
 
 /// The Codex a launch runs and its version, or why there's none, as a sentence without its full
@@ -115,8 +142,9 @@ fn login_folder(host: &Host) -> PathBuf {
     }
 }
 
-/// The user's sign-in, renewed first when it is about to end.
-fn sign_in(program: &Path, login: &Path) -> Result<SignIn, String> {
+/// The user's sign-in, renewed first when it is about to end, and what to tell the user when
+/// it couldn't be.
+fn sign_in(program: &Path, login: &Path) -> Result<(SignIn, Option<String>), String> {
     // One launch renews; the others then find it done.
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -136,19 +164,28 @@ fn sign_in(program: &Path, login: &Path) -> Result<SignIn, String> {
     };
     let now = read()?;
     if left(&now) > RENEW_BEFORE {
-        return Ok(now);
+        return Ok((now, None));
     }
     let renewed = renew(program, login, RENEW_WAIT);
     let now = read()?;
-    if left(&now) > TOO_LATE {
-        return Ok(now);
+    let seconds = left(&now);
+    if seconds > RENEW_BEFORE {
+        return Ok((now, None));
     }
     let why = renewed
         .err()
         .map_or(String::new(), |why| format!(" ({why})"));
-    Err(format!(
-        "Codex's sign-in has ended and couldn't be renewed{why}. Run `codex login`."
-    ))
+    if seconds <= TOO_LATE {
+        return Err(format!(
+            "Codex's sign-in ends within the hour and couldn't be renewed{why}. Run `codex login`."
+        ));
+    }
+    let (hours, minutes) = (seconds / 3600, seconds % 3600 / 60);
+    let warning = format!(
+        "IGris couldn't renew your Codex sign-in{why}. It ends in {hours} h {minutes} min, and \
+         a run still working then fails. Run `codex login` to renew it."
+    );
+    Ok((now, Some(warning)))
 }
 
 /// Has the user's own Codex renew its sign-in, outside any sandbox, as it does whenever it runs:
@@ -217,7 +254,7 @@ pub(crate) fn spawn(
 }
 
 async fn run(
-    l: Launch,
+    mut l: Launch,
     model: Option<String>,
     mut conversation: Option<String>,
     mut rx: mpsc::Receiver<AgentCommand>,
@@ -248,9 +285,8 @@ async fn run(
             }
         };
         let _ = tx.send(AgentEvent::TurnEnded { outcome }).await;
-        // The sign-in goes with the run. Beneath the home, whatever the agent made of its folder.
-        let login = Path::new(codex::CONFIG).join(codex::LOGIN);
-        let _ = Root::open(&l.policy.home).and_then(|home| home.remove_file(&login));
+        // The sign-in goes with the run, before the next one can start.
+        drop(l.copy.take());
         if let Some(code) = exit {
             let _ = tx.send(AgentEvent::Exited { code }).await;
         }

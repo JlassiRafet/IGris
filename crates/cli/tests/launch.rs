@@ -936,6 +936,36 @@ fn a_codex_sign_in_about_to_end_is_renewed_first_or_the_launch_refused() {
 }
 
 #[test]
+fn a_renewal_that_fails_with_hours_left_starts_the_task_and_says_so() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    fs::create_dir_all(env.dir.path().join("login")).unwrap();
+    fs::write(env.dir.path().join("login/no-renewal"), "").unwrap();
+    let seen = run_codex(&env, srt, CODEX, 3, 1, |_, _| {});
+    let said = at(&seen, "note: IGris couldn't renew your Codex sign-in");
+    assert!(said < at(&seen, "started"), "{seen:#?}");
+    at(&seen, "ready");
+}
+
+#[test]
+fn a_refused_codex_launch_leaves_no_copy_of_the_sign_in() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    common::git(&env.repo, &["config", "igris.read", "/nowhere/at/all"]);
+    let seen = run_codex(&env, srt, CODEX, 240, 1, |_, _| {});
+    at(&seen, "error launch_refused: Codex wasn't started.");
+    let tasks = env.dir.path().join("data/igris/tasks");
+    let mut homes = 0;
+    for task in fs::read_dir(tasks).unwrap() {
+        let config = task.unwrap().path().join("home/.codex");
+        homes += 1;
+        assert!(config.is_dir(), "the copy was never made: {config:?}");
+        assert!(!config.join("auth.json").exists(), "{config:?}");
+    }
+    assert_eq!(homes, 1);
+}
+
+#[test]
 fn a_codex_turn_that_fails_or_a_codex_that_dies_never_commits() {
     let Some(srt) = srt_here() else { return };
     let end = r#"echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'"#;

@@ -160,7 +160,7 @@ What differs from Claude Code:
 
 - **It never asks for permission.** Codex can't ask while it works for IGris, so there are no permission cards: what the sandbox doesn't allow just doesn't work. Its writes reach only its worktree and its own private home (elsewhere they fail, or go to a throwaway folder that ends with the run), and it can connect only to chatgpt.com. Its web search is off, because it runs at OpenAI, outside the sandbox. You still review the whole change before it lands.
 - **It can't start child tasks** yet. Codex's own sub-agents work, inside the task's sandbox; the log shows only that Codex waits for them.
-- **Your sign-in.** IGris reads Codex's `auth.json` and gives the task a copy without the token that renews it; the copy is deleted when the run ends. When your sign-in has less than 12 hours left, IGris first has your own Codex renew it. Your Codex settings aren't used, but your `~/.codex/AGENTS.md` is.
+- **Your sign-in.** IGris reads Codex's `auth.json` and gives the task a copy without the token that renews it; the copy is deleted when the run ends. When your sign-in has less than 12 hours left, IGris first has your own Codex renew it. If that doesn't work and more than an hour is left, the task starts and its log says so; otherwise it doesn't start. Your Codex settings aren't used, but your `~/.codex/AGENTS.md` is.
 
 ### Ubuntu 24.04 and later
 Ubuntu limits user namespaces through AppArmor, which stops the sandbox until you allow them for bubblewrap. IGris changes nothing on your system, so this step is yours:

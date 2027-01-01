@@ -81,6 +81,10 @@ pub(crate) struct Launch {
     tools: Tools,
     /// What runs where, for the task's log: OS, sandbox, srt and Claude versions, login folder.
     pub(crate) record: String,
+    /// What else the task's log should say before the run.
+    pub(crate) warning: Option<String>,
+    /// Codex's copy of the sign-in, removed when dropped.
+    pub(crate) copy: Option<crate::codex::Copied>,
 }
 
 /// `<data>/tasks/<task>`: the task's srt settings and its home.
@@ -269,6 +273,8 @@ pub(crate) fn contain(
             masked: Vec::new(),
         },
         record: found.record,
+        warning: None,
+        copy: None,
         env: found.env,
         srt: found.srt,
         settings: PathBuf::new(),

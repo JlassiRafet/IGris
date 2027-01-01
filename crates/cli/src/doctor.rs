@@ -483,7 +483,7 @@ fn bwrap_makes_two(h: &Host, bwrap: &Path) -> Result<(), String> {
         cmd.env("PATH", path);
     }
     let said = match run_briefly(cmd) {
-        Ran::Said(_) => return Ok(()),
+        Ran::Said(..) => return Ok(()),
         Ran::Failed(said) => said,
         Ran::NotStarted(why) => format!("it couldn't start ({why})"),
         Ran::Hung => return Err(format!("it didn't finish within {} s", WAIT.as_secs())),
@@ -643,6 +643,27 @@ fn claude_code(h: &Host) -> Check {
 
 /// Codex, for those who use it: found, its version read and its sign-in there the way a launch
 /// needs them. Nobody has to have it, so what is missing isn't a ✗.
+/// Whether Codex holds a ChatGPT sign-in in a file, the only kind a launch takes. Its answer
+/// is only compared: for an API key it prints a part of it.
+fn chatgpt_sign_in(h: &Host, bin: &Path) -> bool {
+    let Some(dir) = &h.codex else {
+        return false;
+    };
+    if !fs::metadata(dir.join(codex::LOGIN)).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut cmd = Command::new(bin);
+    cmd.args(["login", "status"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("CODEX_HOME", dir);
+    if let Some(home) = &h.home {
+        cmd.env("HOME", home);
+    }
+    matches!(run_briefly(cmd), Ran::Said(out, err)
+        if [&out, &err].iter().any(|said| said.lines().any(|l| l == "Logged in using ChatGPT")))
+}
+
 fn codex_check(h: &Host) -> Check {
     let ready = || -> Result<String, String> {
         if h.os == Os::Macos {
@@ -658,11 +679,10 @@ fn codex_check(h: &Host) -> Check {
         let v = program_version(h, &bin, "codex-cli ")
             .map_err(|why| format!("further: {}", why.trim_end_matches('.')))?;
         codex::supported(&v).map_err(|why| format!("further: {}", clean(&why)))?;
-        // Its kind only: the file itself is never opened here.
-        let login = h.codex.as_ref().map(|dir| dir.join(codex::LOGIN));
-        if !login.is_some_and(|f| fs::metadata(f).is_ok_and(|m| m.is_file())) {
+        // IGris never opens the file here: Codex says what kind of sign-in it holds.
+        if !chatgpt_sign_in(h, &bin) {
             return Err(format!(
-                "further: Codex {v} isn't signed in; run `codex login`"
+                "further: Codex {v} isn't signed in with ChatGPT; run `codex login`"
             ));
         }
         let tested = if v == codex::TESTED_VERSION {
@@ -694,7 +714,7 @@ fn program_version(h: &Host, bin: &Path, prefix: &str) -> Result<String, String>
         cmd.env("HOME", home);
     }
     let printed = match run_briefly(cmd) {
-        Ran::Said(text) => text,
+        Ran::Said(text, _) => text,
         Ran::Failed(_) => return Err(format!("`{} --version` failed.", bin.display())),
         Ran::NotStarted(why) => return Err(format!("It couldn't start ({}).", clean(&why))),
         Ran::Hung => {
@@ -768,8 +788,8 @@ const WAIT: Duration = Duration::from_secs(5);
 
 /// What a program the doctor ran did.
 enum Ran {
-    /// It exited 0 within [`WAIT`], printing this.
-    Said(String),
+    /// It exited 0 within [`WAIT`], printing this to stdout and stderr.
+    Said(String, String),
     /// It exited otherwise; what it printed to stderr.
     Failed(String),
     /// It couldn't start, and why.
@@ -842,7 +862,7 @@ fn run_briefly(mut cmd: Command) -> Ran {
         String::from_utf8_lossy(&all).into_owned()
     };
     let ran = if status.success() {
-        Ran::Said(text(out))
+        Ran::Said(text(out), text(err))
     } else {
         Ran::Failed(text(err))
     };
@@ -867,7 +887,7 @@ fn version_of(h: &Host, program: &Path) -> Result<((u32, u32, u32), String), Str
         )
     };
     match run_briefly(cmd) {
-        Ran::Said(text) => match (parse_version(&text), version_word(&text)) {
+        Ran::Said(text, _) => match (parse_version(&text), version_word(&text)) {
             (Some(v), Some(word)) => Ok((v, word.to_owned())),
             _ => Err(no_version()),
         },

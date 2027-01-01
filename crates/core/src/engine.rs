@@ -108,6 +108,15 @@ impl Shared {
     pub fn open(cfg: Config) -> Result<Arc<Shared>, igris_store::StoreError> {
         let store = Store::open(&cfg.paths.db())?;
         store.recover(&now())?;
+        // A core that was killed mid-run left its task's copy of the Codex sign-in.
+        for t in store.tasks()? {
+            if t.agent == AgentKind::Codex {
+                let home = crate::claude::task_dir(&cfg, &t.id).join("home");
+                if let Err(e) = crate::codex::remove_copy(&home) {
+                    eprintln!("IGris could not remove task {}'s sign-in copy: {e}", t.id);
+                }
+            }
+        }
         Ok(Arc::new(Shared {
             cfg,
             store: Mutex::new(store),
@@ -334,6 +343,9 @@ fn not_started(name: &str, why: String) -> Problem {
 /// D82: the sandbox is checked under this task's policy, or nothing launches.
 async fn checked(sh: &Shared, id: &str, launch: &crate::claude::Launch) -> Result<(), String> {
     sh.emit(id, TaskEvent::Note(launch.record.clone()))?;
+    if let Some(warning) = &launch.warning {
+        sh.emit(id, TaskEvent::Note(warning.clone()))?;
+    }
     let passed = crate::claude::check(launch, &sh.cfg, id)
         .await
         .map_err(|p| refused(sh, p))?;
