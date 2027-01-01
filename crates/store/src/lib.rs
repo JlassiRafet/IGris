@@ -342,6 +342,21 @@ impl Store {
         .collect()
     }
 
+    /// Every task's unanswered cards, oldest first. One read: asking task by task reads the
+    /// whole table for each.
+    pub fn all_open_cards(&self) -> Result<Vec<Card>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, task_id, body FROM cards WHERE answer IS NULL ORDER BY opened_at, rowid",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))?;
+        rows.map(|r| {
+            let (id, task, body) = r?;
+            let kind: CardKind = serde_json::from_str(&body)?;
+            Ok(Card { id, task, kind })
+        })
+        .collect()
+    }
+
     /// Answered cards of one task, oldest first, with the answer and who gave it.
     pub fn answered_cards(&self, task: &str) -> Result<Vec<(Card, Answer, String)>> {
         let mut st = self.conn.prepare(
