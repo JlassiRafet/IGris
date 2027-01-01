@@ -2,15 +2,15 @@
 source: crates/tui/src/pane.rs
 expression: "screen(&m).join(\"\\n\")"
 ---
- IGris 0.x   Home  add-csv-export ✓  fix-login-redi !  docs-typos-77a ●                                     1 needs you 
+ IGris 0.x   Home  add-csv-…-1a2b ✓  fix-logi…-9f3c !  docs-typ…-77aa ●                                     1 needs you 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
    Tasks (3)   Tab / click  Status               │ Inspector   Activity   Diff                                          
- ✓ add-csv-export-1a2b      ready · Check passed │ docs-typos-77aa · cost –                                             
- ! fix-login-redirect-9f3c  needs you            │ working · repo: /home/me/code/app                                    
-›● docs-typos-77aa          working              │ Build · fake · host, no isolation                                    
-                                                 │ The task's diff shows here when it is ready to land.                 
-                                                 │                                                                      
-                                                 │                                                                      
+ ✓ add-csv-export-1a2b      ready · Check passed │ docs-typos-77aa                                                      
+   fake · 1m · +40 -3                            │ working · repo: /home/me/code/app                                    
+ ! fix-login-redirect-9f3c  needs you            │ Build · fake · host, no isolation · cost –                           
+   fake                                          │ The task's diff shows here when it is ready to land.                 
+›● docs-typos-77aa          working              │                                                                      
+   fake                                          │                                                                      
                                                  │                                                                      
                                                  │                                                                      
                                                  │                                                                      

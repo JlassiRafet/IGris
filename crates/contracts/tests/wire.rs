@@ -394,6 +394,7 @@ fn core_msgs() -> Vec<CoreMsg> {
     for (i, state) in states.into_iter().enumerate() {
         v.push(CoreMsg::Task(TaskSummary {
             id: format!("t-{i:04x}"),
+            title: format!("Task {i}: naïve café…"),
             repo: p("/r"),
             mode: Mode::Build,
             agent: AgentKind::Claude,
@@ -629,6 +630,15 @@ fn a_land_card_stored_by_0_2_loads_without_its_diff() {
         panic!("a land card")
     };
     assert_eq!(view.diff, "");
+}
+
+#[test]
+fn a_task_without_a_title_loads_with_an_empty_one() {
+    let line = r#"{"type":"task","id":"t-0001","repo":"/r","mode":"build","agent":{"type":"claude"},"state":"ready","overall":null,"cost_usd":null,"cost_estimate":false,"elapsed_ms":0,"needs_you":false,"final_commit":null,"parent":null}"#;
+    let CoreMsg::Task(s) = serde_json::from_str(line).unwrap() else {
+        panic!("a task")
+    };
+    assert_eq!((s.id.as_str(), s.title.as_str()), ("t-0001", ""));
 }
 
 #[test]

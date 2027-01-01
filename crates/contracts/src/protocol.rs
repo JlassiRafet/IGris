@@ -133,6 +133,10 @@ pub enum TaskEvent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskSummary {
     pub id: TaskId,
+    /// What the task is about, on one line: the start of its text, or its id. Empty when the
+    /// sender doesn't know titles; show the id then.
+    #[serde(default)]
+    pub title: String,
     pub repo: PathBuf,
     pub mode: Mode,
     pub agent: AgentKind,

@@ -3,7 +3,7 @@
 //! string is cleaned before it is drawn.
 
 use igris_contracts::{
-    Answer, Card, CardKind, ClientMsg, Overall, PermissionRequest, TaskState, ToolKind,
+    Answer, Card, CardKind, ClientMsg, LandView, Overall, PermissionRequest, TaskState, ToolKind,
 };
 use igris_core::text::{clean, clean_clip};
 
@@ -129,11 +129,11 @@ pub fn elsewhere(m: &Model) -> usize {
     tasks.len()
 }
 
-/// The land card this task shows, whose diff is the task's.
-pub fn land<'a>(m: &'a Model, task: &str) -> Option<(&'a Card, &'a str)> {
+/// The land card this task shows, and its view: the diff and its size are the task's.
+pub fn land<'a>(m: &'a Model, task: &str) -> Option<(&'a Card, &'a LandView)> {
     shown(m, |t| t == task).into_iter().find_map(|s| match s {
         Shown::Core(c) => match &c.kind {
-            CardKind::Land { view, .. } => Some((c, view.diff.as_str())),
+            CardKind::Land { view, .. } => Some((c, view.as_ref())),
             _ => None,
         },
         Shown::Nothing(_) => None,
@@ -143,6 +143,17 @@ pub fn land<'a>(m: &'a Model, task: &str) -> Option<(&'a Card, &'a str)> {
 /// Every task's cards, whatever tab is shown.
 pub fn open(m: &Model) -> usize {
     shown(m, |_| true).len()
+}
+
+/// The tasks those cards are about, each once, in the cards' order.
+pub fn tasks(m: &Model) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::new();
+    let cards = shown(m, |_| true).into_iter();
+    let tasks = cards.map(|c| match c {
+        Shown::Core(c) => c.task.as_str(),
+        Shown::Nothing(t) => t,
+    });
+    tasks.filter(|t| seen.insert(*t)).collect()
 }
 
 /// Whether this task has a card open, whatever tab is shown.
@@ -333,12 +344,7 @@ pub fn act(m: &mut Model, s: Owned, b: Button) -> Option<Cmd> {
 }
 
 /// The three commits as git recorded them (D117): only here, never on the card itself.
-fn details(
-    view: &igris_contracts::LandView,
-    ids: [&String; 3],
-    branch: &str,
-    target: &str,
-) -> Vec<String> {
+fn details(view: &LandView, ids: [&String; 3], branch: &str, target: &str) -> Vec<String> {
     let mut v = vec![
         "Author and committer are what git recorded; they don't prove who did the work.".into(),
     ];
@@ -423,13 +429,15 @@ fn permission(m: &Model, task: &str, r: &PermissionRequest) -> Vec<String> {
     v
 }
 
-/// The card's title and body lines, cleaned.
+/// The card's title, with its task's whole name, and its body lines, cleaned.
 pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
+    let name = crate::view::name(m, s.task(), usize::MAX);
+    let heading = |mark, says: &str| format!(" {mark} {name} · {says} ");
     let task = s.task();
     let c = match s {
         Shown::Nothing(_) => {
             return (
-                format!(" ✓ {task} · nothing to land "),
+                heading('✓', "nothing to land"),
                 vec![
                     "nothing to land: the agent changed nothing.".into(),
                     "The task stays Ready until you drop it.".into(),
@@ -440,7 +448,7 @@ pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
     };
     match &c.kind {
         CardKind::Permission(r) => (
-            format!(" ! {task} · wants to {} ", verb(r.kind)),
+            heading('!', &format!("wants to {}", verb(r.kind))),
             permission(m, task, r),
         ),
         CardKind::Land {
@@ -512,11 +520,9 @@ pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
                 clean(&view.merge.short)
             ));
             let title = match overall {
-                Overall::Failed => format!(" ! {task} · your check hasn't passed "),
-                Overall::PartlyVerified => {
-                    format!(" ! {task} · your check hasn't seen this merge ")
-                }
-                _ => format!(" ✓ {task} · ready to land "),
+                Overall::Failed => heading('!', "your check hasn't passed"),
+                Overall::PartlyVerified => heading('!', "your check hasn't seen this merge"),
+                _ => heading('✓', "ready to land"),
             };
             (title, v)
         }
@@ -526,10 +532,7 @@ pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
             ];
             v.extend(files.iter().map(|f| format!("  {}", clean(f))));
             v.push("Approving lands nothing: Land stays its own answer, after this.".into());
-            (
-                format!(" ! {task} · automation changes need your approval "),
-                v,
-            )
+            (heading('!', "automation changes need your approval"), v)
         }
         CardKind::Conflict {
             target_branch,
@@ -539,9 +542,9 @@ pub fn content(m: &Model, s: &Shown) -> (String, Vec<String>) {
             let mut v = vec![format!("{branch} has changed the same files since:")];
             v.extend(files.iter().map(|f| format!("  {}", clean(f))));
             v.push("The agent can merge the two; you review the result before it lands.".into());
-            (format!(" ! {task} · conflicts with {branch} "), v)
+            (heading('!', &format!("conflicts with {branch}")), v)
         }
-        _ => (format!(" {task} "), vec![]),
+        _ => (heading('!', "waits for you"), vec![]),
     }
 }
 

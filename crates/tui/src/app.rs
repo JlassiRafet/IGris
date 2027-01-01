@@ -352,7 +352,7 @@ impl Model {
 const HOME_PLACEHOLDER: &str = "Describe a task…";
 
 /// Still going: waiting to start, working, being checked, or waiting on a card.
-fn going(s: TaskState) -> bool {
+pub(crate) fn going(s: TaskState) -> bool {
     matches!(
         s,
         TaskState::Queued | TaskState::Running | TaskState::NeedsYou | TaskState::Checking
@@ -360,7 +360,7 @@ fn going(s: TaskState) -> bool {
 }
 
 /// Landed and dropped tasks close their tab; they stay in the Home list.
-fn closes_tab(s: TaskState) -> bool {
+pub(crate) fn closes_tab(s: TaskState) -> bool {
     matches!(s, TaskState::Landed | TaskState::Dropped)
 }
 
@@ -405,7 +405,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
         cmd = cmd.or_else(|| subscribe(m, &task));
     }
     pane::fit(m);
-    if let Some((_, from)) = view::list_rows(m) {
+    if let Some((_, from, _)) = view::list_rows(m) {
         m.list_top = from;
     }
     cmd
@@ -887,7 +887,8 @@ fn card_key(m: &mut Model, id: &str, k: KeyEvent) -> Option<Cmd> {
         // The task's log over the screen; the card keeps its focus and stays open.
         KeyCode::Tab => {
             m.overlay = Some(Overlay {
-                title: format!("{} · log", clean(&task)),
+                // Drawn from the task: its title may still come.
+                title: String::new(),
                 lines: vec![],
                 top: 0,
                 log: Some(task.clone()),
@@ -1118,6 +1119,7 @@ pub mod tests {
     pub fn summary(id: &str, state: TaskState, cost: Option<f64>, ms: u64) -> TaskSummary {
         TaskSummary {
             id: id.into(),
+            title: String::new(),
             repo: PathBuf::from("/home/me/code/app"),
             mode: Mode::Build,
             agent: AgentKind::Fake,
@@ -1129,6 +1131,13 @@ pub mod tests {
             needs_you: state == TaskState::NeedsYou,
             final_commit: (state == TaskState::Ready).then(|| "c0ffee1234567890".into()),
             parent: None,
+        }
+    }
+
+    pub fn titled(id: &str, title: &str, state: TaskState) -> TaskSummary {
+        TaskSummary {
+            title: title.into(),
+            ..summary(id, state, None, 0)
         }
     }
 
@@ -2399,6 +2408,33 @@ pub mod tests {
             click(&mut m, row);
             assert_eq!(m.selected.as_deref(), Some(id), "row {row}");
         }
+    }
+
+    /// Beside the pane a task has two rows: a click on either, or the wheel, takes that task.
+    #[test]
+    fn clicks_and_the_wheel_in_the_two_row_list_take_the_task_under_the_pointer() {
+        let ids: Vec<String> = (1..=50).map(|i| format!("t-{i:02}")).collect();
+        let mut m = home_with(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        update(&mut m, Msg::Term(Event::Resize(110, 24)));
+        for (row, id) in [(3, "t-01"), (4, "t-01"), (5, "t-02"), (6, "t-02")] {
+            click(&mut m, row);
+            assert_eq!(m.selected.as_deref(), Some(id), "row {row}");
+        }
+        key(&mut m, KeyCode::End);
+        // 110×24 has 17 rows: 8 tasks, 43 to 50, and an empty row.
+        for (row, id) in [(3, "t-43"), (4, "t-43"), (17, "t-50"), (18, "t-50")] {
+            click(&mut m, row);
+            assert_eq!(m.selected.as_deref(), Some(id), "row {row}");
+        }
+        assert_eq!(click(&mut m, 19), None, "the empty row holds no task");
+        assert_eq!(m.selected.as_deref(), Some("t-50"));
+        mouse(&mut m, MouseEventKind::ScrollUp, 10, 4);
+        assert_eq!(m.selected.as_deref(), Some("t-49"));
+        // At the top, the last row shows the first half of a ninth task.
+        key(&mut m, KeyCode::Home);
+        click(&mut m, 19);
+        assert_eq!(m.selected.as_deref(), Some("t-09"));
+        assert_eq!(m.list_top, 1, "and now all of it");
     }
 
     #[test]

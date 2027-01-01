@@ -1,0 +1,28 @@
+---
+source: crates/tui/src/view.rs
+expression: s
+---
+" IGris 0.x   Home  Fix the … 9f3c !  Fix the … 0b1d ●  2›           1 needs you "
+"────────────────────────────────────────────────────────────────────────────────"
+"   Tasks (4)   Tab / click  Mode   Status                          Time     Cost"
+" ! Fix the login redi… 9f3c Build  needs you                                   –"
+" ● Fix the login redi… 0b1d Build  working                                     –"
+" ● Write the docs           Build  working · for Fix the login…                –"
+" ✓ old-1a2b                 Build  ready to land                               –"
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+" ▎  Describe a task…                                                            "
+" ▎ Build · fake                    repo: /home/me/code/app · host, no isolation "
+"────────────────────────────────────────────────────────────────────────────────"
+" ↵ new task · tab tasks · shift+tab mode · ctrl+←/→ tabs · ctrl+c twice to quit "
