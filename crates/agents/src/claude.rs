@@ -357,6 +357,8 @@ pub fn locate(
     let on_path = path_var
         .into_iter()
         .flat_map(std::env::split_paths)
+        // A relative entry would be looked up in the repo IGris is in.
+        .filter(|d| d.is_absolute())
         .map(|d| d.join("claude"));
     let candidates: Vec<PathBuf> = match explicit {
         Some(p) => vec![p.to_owned()],
