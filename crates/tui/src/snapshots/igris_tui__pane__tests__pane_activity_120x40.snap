@@ -7,12 +7,12 @@ expression: "screen(&m).join(\"\\n\")"
    Tasks (3)   Tab / click  Status               │ Inspector   Activity   Diff                                          
 ›✓ add-csv-export-1a2b      ready · Check passed │ add-csv-export-1a2b                                                  
    fake · 1m · +40 -3                            │ ready to land · Check passed · repo: /home/me/code/app               
- ! fix-login-redirect-9f3c  needs you            │ Build · fake · host, no isolation · 1m · cost $0.54                  
-   fake                                          │   note 12.                                                           
- ● docs-typos-77aa          working              │   note 13.                                                           
-   fake                                          │   note 14.                                                           
-                                                 │   note 15.                                                           
-                                                 │   note 16.                                                           
+                                                 │ Build · fake · host, no isolation · 1m · cost $0.54                  
+ ! fix-login-redirect-9f3c  needs you            │   note 12.                                                           
+   fake                                          │   note 13.                                                           
+                                                 │   note 14.                                                           
+ ● docs-typos-77aa          working              │   note 15.                                                           
+   fake                                          │   note 16.                                                           
                                                  │   note 17.                                                           
                                                  │   note 18.                                                           
                                                  │   note 19.                                                           
@@ -41,4 +41,4 @@ expression: "screen(&m).join(\"\\n\")"
  ▎  Describe a task…                                                                                                    
  ▎ Build · fake                                                            repo: /home/me/code/app · host, no isolation 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ↑/↓ select · ←/→ activity/diff · ↵ open · type a new task · esc input · ctrl+n go to card
+ ctrl+n go to card │ ↑/↓ select · ←/→ activity/diff · ↵ open · type a new task │ ctrl+c twice to quit │ esc input

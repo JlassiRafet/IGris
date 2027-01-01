@@ -7,14 +7,14 @@ expression: "screen(&m).join(\"\\n\")"
    Tasks (3)   Tab / click  Status               │ Inspector   Activity   Diff                                
 ›✓ add-csv-export-1a2b      ready · Check passed │ add-csv-export-1a2b                                        
    fake · 1m · +40 -3                            │ ready to land · Check passed · repo: /home/me/code/app     
- ! fix-login-redirect-9f3c  needs you            │ Build · fake · host, no isolation · 1m · cost $0.54        
-   fake                                          │Changed files: 2, cut short                                 
- ● docs-typos-77aa          working              │  M src/f1.rs                                          +4 -0
-   fake                                          │  M src/f2.rs                                    +4 -0 (cut)
-                                                 │                                                            
-                                                 │diff --git a/src/f1.rs b/src/f1.rs                          
-                                                 │--- a/src/f1.rs                                             
-                                                 │+++ b/src/f1.rs                                             
+                                                 │ Build · fake · host, no isolation · 1m · cost $0.54        
+ ! fix-login-redirect-9f3c  needs you            │Changed files: 2, cut short                                 
+   fake                                          │  M src/f1.rs                                          +4 -0
+                                                 │  M src/f2.rs                                    +4 -0 (cut)
+ ● docs-typos-77aa          working              │                                                            
+   fake                                          │src/f1.rs  +4 -0                                            
+                                                 │@@ -0,0 +1,4 @@                                             
+                                                 │  1 +f1 line 1.                                             
                                                  │┌ ✓ add-csv-export-1a2b · ready to land ───────────────────┐
                                                  ││Proposed merge, not landed yet: m3rge00 Merge igris task  │
                                                  ││Task commit, branch igris/add-csv-export-1a2b: 7a5c000 a  │
@@ -25,4 +25,4 @@ expression: "screen(&m).join(\"\\n\")"
  ▎  Describe a task…                                                                                          
  ▎ Build · fake                                                  repo: /home/me/code/app · host, no isolation 
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ↑/↓ select · ←/→ activity/diff · ↵ open · type a new task · esc input · ctrl+n go to card
+ ctrl+n go to card │ ↑/↓ select · ←/→ activity/diff · ↵ open · type a new task │ esc input

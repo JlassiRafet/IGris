@@ -1,6 +1,5 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 951
 expression: s
 ---
 " IGris 0.x   Home                                                               "
@@ -26,4 +25,4 @@ expression: s
 " ▎  Describe a task…                                                            "
 " ▎ Build · fake                    repo: /home/me/code/app · host, no isolation "
 "────────────────────────────────────────────────────────────────────────────────"
-" ↵ send · ctrl+n go to card · ctrl+←/→ tabs · ctrl+c twice to quit              "
+" ctrl+n go to card │ ↵ send │ ctrl+←/→ tabs │ ctrl+c twice to quit              "

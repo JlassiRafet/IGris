@@ -41,4 +41,4 @@ expression: s
 " ▎  Describe a task…                                                                                                    "
 " ▎ Build · fake                                                            repo: /home/me/code/app · host, no isolation "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
-" ←/→ or a letter picks · ↵ confirm · esc stays                                                                          "
+" ↵ confirm · ←/→ or a letter picks │ esc stays                                                                          "
