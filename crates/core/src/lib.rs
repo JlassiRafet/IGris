@@ -20,6 +20,8 @@ use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use igris_contracts::{AgentError, AgentKind, Mode};
 use igris_sandbox::paths::Root;
@@ -269,6 +271,7 @@ impl Core {
                 _ = int.recv() => break,
             }
         }
+        self.shared.ending.store(true, Ordering::SeqCst);
         let _ = std::fs::remove_file(self.shared.cfg.paths.socket());
         Ok(())
     }
@@ -277,10 +280,13 @@ impl Core {
 /// The hidden `igris core` command.
 pub fn main_entry() -> io::Result<()> {
     let cfg = Config::from_env()?;
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(async { Core::bind(cfg).await?.run().await })
+        .build()?;
+    let ended = runtime.block_on(async { Core::bind(cfg).await?.run().await });
+    // This ends the agents at once. A git that hangs doesn't keep the core from ending.
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    ended
 }
 
 fn write_default_recording(paths: &Paths) -> io::Result<PathBuf> {
