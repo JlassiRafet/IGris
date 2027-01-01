@@ -169,7 +169,12 @@ impl fmt::Debug for SignIn {
 pub fn sign_in(auth: &str) -> Result<SignIn, String> {
     let mut v: Value = serde_json::from_str(auth)
         .map_err(|_| "Codex's sign-in can't be read. Run `codex login`".to_owned())?;
-    if v["auth_mode"].as_str() != Some("chatgpt") {
+    // Older Codex versions wrote no mode and meant ChatGPT, unless there is an API key.
+    let chatgpt = match v["auth_mode"].as_str() {
+        Some(mode) => mode == "chatgpt",
+        None => v["OPENAI_API_KEY"].is_null(),
+    };
+    if !chatgpt {
         return Err(
             "IGris runs Codex only with a ChatGPT sign-in in this version. Run `codex login`"
                 .into(),

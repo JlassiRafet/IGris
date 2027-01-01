@@ -242,3 +242,16 @@ fn codexs_own_program_is_found_behind_the_script_on_path() {
         Err(AgentError::NotFound(_))
     ));
 }
+
+/// Older Codex versions wrote no `auth_mode`; Codex reads such a file as ChatGPT, unless it
+/// holds an API key.
+#[test]
+fn a_sign_in_that_names_no_mode_is_chatgpt_unless_it_holds_an_api_key() {
+    let legacy =
+        r#"{"OPENAI_API_KEY":null,"tokens":{"access_token":"a","refresh_token":"very-secret"}}"#;
+    let copy = codex::sign_in(legacy).unwrap().copy;
+    assert!(!copy.contains("very-secret"), "{copy}");
+    let key = r#"{"OPENAI_API_KEY":"sk-very-secret","tokens":{"access_token":"a"}}"#;
+    let e = codex::sign_in(key).unwrap_err();
+    assert!(e.contains("ChatGPT") && !e.contains("very-secret"), "{e}");
+}
