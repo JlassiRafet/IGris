@@ -4,7 +4,7 @@
 
 IGris is a local-first command center for coding agents, written in Rust. It runs, watches and reviews agents such as Claude Code, Codex and ACP-compatible agents from one terminal interface.
 
-> **Status: pre-alpha.** Version 0.5.0 runs Claude Code on Linux inside each task's sandbox, lets it hand parts of a task to child tasks, runs your own check on the merge, and lands its work locally on your yes. A built-in fake agent still runs anywhere, without tokens.
+> **Status: pre-alpha.** Version 0.5.0 runs Claude Code on Linux inside each task's sandbox, lets it hand parts of a task to child tasks, runs your own check on the merge, and lands its work locally on your yes. A built-in fake agent still runs anywhere, without tokens. `main` also runs [Codex](#running-codex), not yet released.
 
 ## What it aims to do
 - **Run each task in its own boundary.** Every agent gets its own git worktree and a per-task sandbox: a private home and temp directories, its task workspace and the system resources it is allowed, and network only to the hosts it needs. Unrelated files, credentials and processes on your machine, and other tasks, are restricted.
@@ -63,7 +63,7 @@ The agent works in its own git worktree under `.igris/worktrees/` (which IGris a
 
 **Child tasks.** Claude Code can hand separate parts of a task to other agents that work at the same time; ask for it, or let it decide. Each part becomes a child task with its own worktree, sandbox and log, which Home shows as `working · for <parent task>`. A child starts from the commit its parent started from. When it is done, the parent's agent gets its report and a patch, applies what it wants, and answers for the whole: a child never lands by itself, and you review one change, the parent's. Children's permission requests come to you like any other. A task can start up to 8 children, and a child can't start its own. Children still at work when their parent's run ends are stopped, and finished ones close when the parent lands or is dropped; the unfinished files of a stopped or failed child go then too.
 
-Two agents work at a time and more wait their turn; one that waits for its child leaves its place to it.
+Two agents of each kind work at a time and more wait their turn; one that waits for its child leaves its place to it.
 
 **Don't run git inside a task's worktree.** Its files are the agent's, and an agent can leave a repo there whose settings run commands when you run git in that folder. IGris's own git never reads them, and after each run IGris removes the repos it finds, but that is best effort. Look at a task's changes through IGris (or `git log -p igris/<task>` in your own checkout), and consider `git config --global safe.bareRepository explicit`.
 
