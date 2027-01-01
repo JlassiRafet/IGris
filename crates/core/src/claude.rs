@@ -564,6 +564,14 @@ async fn probe_check(
 fn policy_is_the_tasks(l: &Launch, cfg: &Config, task: &str) -> Result<(), String> {
     let p = &l.policy;
     let home = task_dir(cfg, task).join("home");
+    // Worked out here again, not taken from what built the policy.
+    let config = home.join(l.kind.config);
+    let mut read = vec![l.install.clone(), l.igris.clone(), l.link_marker.clone()];
+    read.extend(l.login_file.clone());
+    read.extend(l.tools.read.clone());
+    let mut deny: Vec<PathBuf> = l.kind.protected.iter().map(|n| config.join(n)).collect();
+    deny.extend(Some(l.install.clone()).filter(|i| i.is_dir()));
+    deny.extend(l.tools.read.clone());
     let hosts: Vec<String> = l.kind.hosts.iter().map(|h| (*h).to_owned()).collect();
     let wrong = [
         ("system", p.os != Os::current()),
@@ -571,9 +579,10 @@ fn policy_is_the_tasks(l: &Launch, cfg: &Config, task: &str) -> Result<(), Strin
         ("home", p.home != home),
         ("mailbox", p.mailbox != l.mailbox.dir()),
         ("srt", p.srt_vendor != l.srt.vendor()),
-        ("read", p.read != l.reads()),
+        ("program", !l.program.starts_with(&l.install)),
+        ("read", p.read != read),
         ("PATH", p.path != l.tools.path),
-        ("read-only files", p.deny_write != l.read_only()),
+        ("read-only files", p.deny_write != deny),
         ("network", p.hosts != hosts),
         ("secrets", !p.masked.is_empty()),
     ];

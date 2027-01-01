@@ -36,7 +36,10 @@ fn waiting_for_a_sub_agent_is_shown() {
 #[test]
 fn a_run_starts_says_what_it_does_once_and_ends_with_its_usage() {
     let ev = events(include_str!("fixtures/codex/add-a-file.jsonl"));
-    let text = |t: &str| AgentEvent::Text { delta: t.into() };
+    // Each of Codex's messages is a whole one: it ends its line.
+    let text = |t: &str| AgentEvent::Text {
+        delta: format!("{t}\n"),
+    };
     let tool = |kind, title: &str, detail: &str| AgentEvent::ToolUse {
         kind,
         title: title.into(),
@@ -254,4 +257,43 @@ fn a_sign_in_that_names_no_mode_is_chatgpt_unless_it_holds_an_api_key() {
     let key = r#"{"OPENAI_API_KEY":"sk-very-secret","tokens":{"access_token":"a"}}"#;
     let e = codex::sign_in(key).unwrap_err();
     assert!(e.contains("ChatGPT") && !e.contains("very-secret"), "{e}");
+}
+
+/// A ChatGPT login also stores a billable API key, and Codex's file has room for more
+/// credentials. The task's copy is built from what Codex needs, and nothing else.
+#[test]
+fn the_copy_of_the_sign_in_holds_no_other_credential() {
+    let auth = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-very-secret",
+        "personal_access_token":"very-secret","bedrock_api_key":{"api_key":"very-secret"},
+        "agent_identity":"very-secret","a_later_credential":"very-secret",
+        "tokens":{"id_token":"i","access_token":"a","refresh_token":"very-secret",
+            "account_id":"c","a_later_token":"very-secret"},
+        "last_refresh":"2026-01-01T00:00:00Z"}"#;
+    let copy = codex::sign_in(auth).unwrap().copy;
+    assert!(!copy.contains("very-secret"), "{copy}");
+    let got: serde_json::Value = serde_json::from_str(&copy).unwrap();
+    assert_eq!(
+        got,
+        serde_json::json!({
+            "auth_mode": "chatgpt", "OPENAI_API_KEY": null,
+            "tokens": {"id_token": "i", "access_token": "a", "refresh_token": "", "account_id": "c"},
+            "last_refresh": "2026-01-01T00:00:00Z"
+        })
+    );
+}
+
+/// A relative or empty `PATH` entry would take a program out of whatever repo IGris is in.
+#[test]
+fn a_codex_named_by_a_relative_path_entry_is_not_run() {
+    let d = tempfile::tempdir_in(".").unwrap();
+    let name = Path::new(d.path().file_name().unwrap());
+    program(&name.join("codex"), b"\x7fELF");
+    let path = std::env::join_paths([name, Path::new("")]).unwrap();
+    let found = codex::locate(None, Some(&path));
+    assert!(matches!(found, Err(AgentError::NotFound(_))), "{found:?}");
+    let absolute = std::env::current_dir().unwrap().join(name);
+    assert_eq!(
+        codex::locate(None, Some(absolute.as_os_str())).unwrap(),
+        absolute.join("codex").canonicalize().unwrap()
+    );
 }

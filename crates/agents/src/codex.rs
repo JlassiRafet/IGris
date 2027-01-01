@@ -58,8 +58,9 @@ pub fn parse_line(line: &str) -> Result<Vec<AgentEvent>, AgentError> {
             version: None,
             capabilities: Value::Null,
         }],
+        // A whole message each time: the line it ends keeps the next one apart in the log.
         ("item.completed", Some("agent_message")) => vec![AgentEvent::Text {
-            delta: s(&item["text"]),
+            delta: s(&item["text"]) + "\n",
         }],
         ("item.completed", Some("reasoning")) => vec![AgentEvent::Thought {
             text: s(&item["text"]),
@@ -152,8 +153,8 @@ pub fn args(model: Option<&str>, resume: Option<&str>) -> Result<Vec<String>, Ag
 
 /// A task's own copy of the user's sign-in.
 pub struct SignIn {
-    /// `auth.json` without the token that renews it: two copies renewing would end each other's
-    /// sign-in, and a task has no use for one that outlives it.
+    /// `auth.json` with the tokens of the run only. Without the one that renews them: two copies
+    /// renewing would end each other's sign-in. Without any other credential the file holds.
     pub copy: String,
     /// When its access token ends (Unix time), if it says.
     pub expires: Option<i64>,
@@ -167,7 +168,7 @@ impl fmt::Debug for SignIn {
 
 /// Reads the user's `auth.json`. No error quotes any of it.
 pub fn sign_in(auth: &str) -> Result<SignIn, String> {
-    let mut v: Value = serde_json::from_str(auth)
+    let v: Value = serde_json::from_str(auth)
         .map_err(|_| "Codex's sign-in can't be read. Run `codex login`".to_owned())?;
     // Older Codex versions wrote no mode and meant ChatGPT, unless there is an API key.
     let chatgpt = match v["auth_mode"].as_str() {
@@ -184,9 +185,24 @@ pub fn sign_in(auth: &str) -> Result<SignIn, String> {
         Some(token) => expiry(token),
         None => return Err("Codex isn't signed in. Run `codex login`".into()),
     };
-    v["tokens"]["refresh_token"] = "".into();
+    // Built from what Codex needs and nothing else: the file also holds the API key a ChatGPT
+    // login makes, and may hold other credentials.
+    let tokens = &v["tokens"];
+    let mut copy = serde_json::json!({
+        "auth_mode": "chatgpt",
+        "OPENAI_API_KEY": null,
+        "tokens": {"refresh_token": ""},
+    });
+    for name in ["id_token", "access_token", "account_id"] {
+        if let Some(value) = tokens[name].as_str() {
+            copy["tokens"][name] = value.into();
+        }
+    }
+    if let Some(at) = v["last_refresh"].as_str() {
+        copy["last_refresh"] = at.into();
+    }
     Ok(SignIn {
-        copy: v.to_string(),
+        copy: copy.to_string(),
         expires,
     })
 }
@@ -222,6 +238,8 @@ pub fn locate(explicit: Option<&Path>, path_var: Option<&OsStr>) -> Result<PathB
         None => path_var
             .into_iter()
             .flat_map(std::env::split_paths)
+            // A relative entry would be looked up in the repo IGris is in.
+            .filter(|d| d.is_absolute())
             .map(|d| d.join("codex"))
             .collect(),
     };

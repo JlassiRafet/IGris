@@ -235,7 +235,9 @@ fn observe_runs(
         match event {
             TaskEvent::Note(n) => seen.push(format!("note: {n}")),
             TaskEvent::Agent(AgentEvent::Started { .. }) => seen.push("started".into()),
-            TaskEvent::Agent(AgentEvent::Text { delta }) => seen.push(format!("text: {delta}")),
+            TaskEvent::Agent(AgentEvent::Text { delta }) => {
+                seen.push(format!("text: {}", delta.trim_end_matches('\n')))
+            }
             TaskEvent::State(TaskState::Failed) => {
                 seen.push("failed".into());
                 break;

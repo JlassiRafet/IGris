@@ -48,9 +48,21 @@ const RENEW_WAIT: Duration = Duration::from_secs(30);
 
 /// Removes a task's copy of the sign-in, beneath its home, whatever the agent made of it.
 pub(crate) fn remove_copy(home: &Path) -> io::Result<()> {
-    let login = Path::new(codex::CONFIG).join(codex::LOGIN);
-    match Root::open(home).and_then(|home| home.remove_file(&login)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let (Some(task), Some(name)) = (home.parent(), home.file_name()) else {
+        return Ok(());
+    };
+    if matches!(home.join(codex::CONFIG).symlink_metadata(), Err(e) if gone(&e)) {
+        return Ok(());
+    }
+    let config = Path::new(name).join(codex::CONFIG);
+    let removed = Root::open(task).and_then(|task| {
+        // Back to owner-only first: the agent may have locked its own folders.
+        task.create_private_dir_all(&config)?;
+        task.remove_file(&config.join(codex::LOGIN))
+    });
+    match removed {
+        Err(e) if !gone(&e) => Err(e),
         _ => Ok(()),
     }
 }
@@ -152,7 +164,11 @@ fn sign_in(program: &Path, login: &Path) -> Result<(SignIn, Option<String>), Str
     let read = || {
         let text = fs::read_to_string(&file).map_err(|e| {
             let file = file.display();
-            format!("Codex's sign-in, {file}, can't be read ({e}). Run `codex login`.")
+            format!(
+                "Codex's sign-in, {file}, can't be read ({e}). Run `codex login`. If Codex keeps \
+                 it in your keyring, set cli_auth_credentials_store = \"file\" in its config.toml \
+                 first: IGris reads it only from the file."
+            )
         })?;
         codex::sign_in(&text).map_err(|why| format!("{why}."))
     };
@@ -395,6 +411,38 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn a_folder_the_agent_locked_still_gives_up_its_copy_of_the_sign_in() {
+        let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        for (folder, locked) in [
+            ("home/.codex", 0o500),
+            ("home/.codex", 0o000),
+            ("home", 0o000),
+        ] {
+            let task = tempfile::tempdir().unwrap();
+            let home = task.path().join("home");
+            let copy = home.join(".codex/auth.json");
+            fs::create_dir_all(home.join(".codex")).unwrap();
+            fs::write(&copy, "a copy").unwrap();
+            mode(&task.path().join(folder), locked);
+
+            let removed = remove_copy(&home);
+
+            mode(&task.path().join(folder), 0o700);
+            assert!(removed.is_ok(), "{folder} {locked:o}: {removed:?}");
+            assert!(!copy.exists(), "{folder} {locked:o}");
+        }
+    }
+
+    #[test]
+    fn a_sign_in_that_isnt_in_a_file_says_how_to_put_it_there() {
+        let login = tempfile::tempdir().unwrap();
+        let why = sign_in(Path::new("/bin/false"), login.path())
+            .err()
+            .unwrap();
+        assert!(why.contains("cli_auth_credentials_store"), "{why}");
+    }
 
     /// Cutting Codex off between getting the new sign-in and saving it would lose the user's.
     #[test]
