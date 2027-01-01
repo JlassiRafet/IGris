@@ -410,7 +410,7 @@ struct CardBox {
     height: u16,
 }
 
-/// The card above the input: the focused one, else the newest; and how many more there are.
+/// The card above the input: the focused one, else `cards::lead`; and how many more there are.
 /// Text too long for the screen scrolls, so the buttons never leave it.
 fn card_box(m: &Model, area: Rect) -> Option<CardBox> {
     let shown = cards::visible(m);
@@ -420,7 +420,7 @@ fn card_box(m: &Model, area: Rect) -> Option<CardBox> {
     };
     let s: Shown = match &focused_id {
         Some(id) => *shown.iter().find(|s| s.id() == *id)?,
-        None => *shown.last()?,
+        None => *shown.get(cards::lead(m, &shown))?,
     };
     let focused = focused_id.is_some();
     let inner = usize::from(area.width.saturating_sub(4)).max(1);
@@ -1498,6 +1498,53 @@ mod tests {
         assert!(reversed(x, y), "the picked button stands out");
         assert!(!reversed(x - 16, y), "[a] isn't picked");
         insta::assert_snapshot!("permission_card_focused_120x40", s);
+    }
+
+    #[test]
+    fn home_shows_the_selected_tasks_card_and_ctrl_n_goes_to_the_one_shown() {
+        let mut m = model();
+        m.size = (120, 30);
+        update(
+            &mut m,
+            Msg::Tasks(vec![
+                summary("a-1", TaskState::NeedsYou, None, 0),
+                summary("b-2", TaskState::NeedsYou, None, 0),
+                summary("c-3", TaskState::Running, None, 0),
+            ]),
+        );
+        for c in [
+            perm_card("a-1", 1),
+            perm_card("a-1", 2),
+            perm_card("b-2", 1),
+        ] {
+            update(&mut m, Msg::from(CoreMsg::Card(c)));
+        }
+        // c-3 has no card of its own: the longest waiting one shows.
+        for (row, task) in [(0, "a-1"), (1, "b-2"), (2, "a-1")] {
+            pressed(&mut m, &[KeyCode::Esc, KeyCode::Tab, KeyCode::Home]);
+            pressed(&mut m, &vec![KeyCode::Down; row]);
+            let s = text(&m, 120, 30);
+            assert!(s.contains(&format!("┌ ! {task} ·")), "{row}: {s}");
+            ctrl_n(&mut m);
+            assert_eq!(m.focus, Focus::Card(format!("{task}:1")));
+        }
+    }
+
+    #[test]
+    fn a_card_read_to_its_end_stays_there_when_the_window_changes() {
+        let mut m = with_cards(vec![long_card("t-1")]);
+        for (from, to) in [((120, 30), (80, 24)), ((80, 24), (120, 30))] {
+            m.size = from;
+            ctrl_n(&mut m);
+            pressed(&mut m, &[KeyCode::End]);
+            assert!(text(&m, from.0, from.1).contains("THE-END"));
+            update(
+                &mut m,
+                Msg::Term(crossterm::event::Event::Resize(to.0, to.1)),
+            );
+            let s = text(&m, to.0, to.1);
+            assert!(s.contains("THE-END"), "{from:?} to {to:?}: {s}");
+        }
     }
 
     #[test]

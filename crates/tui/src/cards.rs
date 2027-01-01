@@ -108,6 +108,15 @@ pub fn visible(m: &Model) -> Vec<Shown<'_>> {
     shown(m, |task| m.active.as_deref().is_none_or(|a| a == task))
 }
 
+/// Of the `visible` cards, the one that shows before any has focus, and the one Ctrl+N goes to:
+/// on Home the selected task's, so it belongs to the details beside it; else the longest open.
+pub fn lead(m: &Model, visible: &[Shown]) -> usize {
+    let selected = m.active.is_none().then(|| m.selected_task()).flatten();
+    selected
+        .and_then(|t| visible.iter().position(|c| c.task() == t.s.id))
+        .unwrap_or(0)
+}
+
 /// Every task's cards, whatever tab is shown.
 pub fn open(m: &Model) -> usize {
     shown(m, |_| true).len()

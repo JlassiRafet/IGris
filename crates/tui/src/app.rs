@@ -382,7 +382,13 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
             }
         }
         Msg::Term(Event::Resize(w, h)) => {
+            let at_end = m.card_top > 0
+                && view::card_rows(m).is_some_and(|(rows, total)| m.card_top + rows >= total);
             m.size = (w, h);
+            // The text is cut anew for the width, so a card read to its end stays at its end.
+            if at_end && let Some((rows, total)) = view::card_rows(m) {
+                m.card_top = total - rows;
+            }
             fill_log(m);
         }
         Msg::Term(Event::Mouse(e)) => match e.kind {
@@ -913,10 +919,12 @@ pub fn next_waiting_tab(m: &Model) -> Option<TaskId> {
 /// Focuses the shown tab's next card. After a task's last one it goes on to the next task that
 /// has a card, and with none elsewhere back to the first. It picks nothing.
 fn next_card(m: &mut Model) -> Option<Cmd> {
-    let ids: Vec<String> = cards::visible(m).iter().map(|c| c.id()).collect();
+    let shown = cards::visible(m);
+    let lead = cards::lead(m, &shown);
+    let ids: Vec<String> = shown.iter().map(|c| c.id()).collect();
     let next = match &m.focus {
         Focus::Card(id) => ids.iter().position(|i| i == id).map_or(0, |i| i + 1),
-        Focus::Input | Focus::Tasks => 0,
+        Focus::Input | Focus::Tasks => lead,
     };
     let (to, cmd) = match (ids.get(next), next_waiting_tab(m)) {
         (Some(id), _) => (Some(id.clone()), None),
