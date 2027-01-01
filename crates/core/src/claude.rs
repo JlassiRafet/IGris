@@ -887,6 +887,7 @@ pub(crate) async fn finish(
         }
     };
     let stderr = tail.await.unwrap_or_default();
+    let last = stderr.lines().rev().find(|l| !l.trim().is_empty());
     let outcome = match (end.failure, end.stopped, status, end.result) {
         (Some(message), ..) => TurnOutcome::Failed { message },
         (_, true, ..) => TurnOutcome::Interrupted,
@@ -895,19 +896,18 @@ pub(crate) async fn finish(
         },
         (_, _, _, Some(outcome @ TurnOutcome::Failed { .. })) => outcome,
         (_, _, Some(s), _) if !s.success() => TurnOutcome::Failed {
-            message: format!("{name} ended with {s}"),
+            message: match last {
+                Some(last) => format!("{name} ended with {s}: {last}"),
+                None => format!("{name} ended with {s}"),
+            },
         },
         (_, _, _, Some(outcome)) => outcome,
-        _ => {
-            let last = stderr
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("");
-            TurnOutcome::Failed {
-                message: format!("{name} ended without finishing its turn: {last}"),
-            }
-        }
+        _ => TurnOutcome::Failed {
+            message: format!(
+                "{name} ended without finishing its turn: {}",
+                last.unwrap_or("")
+            ),
+        },
     };
     Ok((outcome, status.and_then(|s| s.code())))
 }

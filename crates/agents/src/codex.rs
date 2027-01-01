@@ -95,11 +95,21 @@ pub fn parse_line(line: &str) -> Result<Vec<AgentEvent>, AgentError> {
         ],
         ("turn.failed", _) => vec![AgentEvent::TurnEnded {
             outcome: TurnOutcome::Failed {
-                message: s(&v["error"]["message"]).chars().take(1000).collect(),
+                message: why_failed(&s(&v["error"]["message"])),
             },
         }],
         _ => Vec::new(),
     })
+}
+
+/// Codex's reason, and what to do about a sign-in the server refused: Codex then also tries to
+/// renew the task's copy, which reads like a network fault.
+fn why_failed(message: &str) -> String {
+    let mut why: String = message.chars().take(1000).collect();
+    if message.contains("unauthorized") || message.contains("auth.openai.com/oauth/token") {
+        why += ". Your Codex sign-in was refused; run `codex login`";
+    }
+    why
 }
 
 /// Codex's arguments for one turn: JSON events, nothing of the user's or the repo's settings,
@@ -252,18 +262,27 @@ pub fn locate(explicit: Option<&Path>, path_var: Option<&OsStr>) -> Result<PathB
             continue;
         }
         // Named explicitly, any program is the user's choice.
-        if explicit.is_some() || !crate::is_script(&found) {
+        if explicit.is_some() {
             return Ok(found);
         }
-        if let Some(program) = behind(&found).filter(runs) {
-            return Ok(program);
+        if crate::is_script(&found) {
+            if let Some(program) = behind(&found).filter(runs) {
+                return Ok(program);
+            }
+        } else if found
+            .file_name()
+            .is_some_and(|n| n.as_encoded_bytes().starts_with(b"codex"))
+        {
+            return Ok(found);
         }
+        // A script of another kind, or the link of a version manager (mise, asdf), whose one
+        // program runs as Codex only under that link's name.
         wrapper.get_or_insert(found);
     }
     Err(match wrapper {
         Some(w) => AgentError::Spawn(format!(
-            "{} is a script that starts Codex, not Codex's own program, so it can't run inside \
-             the sandbox; set IGRIS_CODEX to the program it starts",
+            "{} is a script or shim that starts Codex, not Codex's own program, so it can't run \
+             inside the sandbox; set IGRIS_CODEX to the program it starts",
             w.display()
         )),
         None => AgentError::NotFound(explicit.map_or_else(|| "codex".into(), Path::to_owned)),

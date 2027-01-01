@@ -297,3 +297,49 @@ fn a_codex_named_by_a_relative_path_entry_is_not_run() {
         absolute.join("codex").canonicalize().unwrap()
     );
 }
+
+/// What Codex 0.175.0 says when the server refuses its sign-in, or when it then tries to renew
+/// the task's copy.
+#[test]
+fn a_refused_sign_in_says_how_to_sign_in_again() {
+    let failed = |message: &str| {
+        let line = serde_json::json!({"type": "turn.failed", "error": {"message": message}});
+        match &parse_line(&line.to_string()).unwrap()[..] {
+            [
+                AgentEvent::TurnEnded {
+                    outcome: TurnOutcome::Failed { message },
+                },
+            ] => message.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    for refused in [
+        "workspace routing discovery unauthorized (401)",
+        "error sending request for url (https://auth.openai.com/oauth/token)",
+    ] {
+        let said = failed(refused);
+        assert!(
+            said.starts_with(refused) && said.contains("`codex login`"),
+            "{said}"
+        );
+    }
+    assert_eq!(failed("out of credits"), "out of credits");
+}
+
+/// A mise or asdf shim is one program for every tool: run by its own path, it isn't Codex.
+#[test]
+fn a_shim_on_path_gives_way_to_codex_itself() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    program(&root.join("usr/mise"), b"\x7fELF");
+    fs::create_dir(root.join("shims")).unwrap();
+    symlink(root.join("usr/mise"), root.join("shims/codex")).unwrap();
+    program(&root.join("real/codex"), b"\x7fELF");
+    let find = |dirs: &[&str]| {
+        let path = std::env::join_paths(dirs.iter().map(|d| root.join(d))).unwrap();
+        codex::locate(None, Some(&path))
+    };
+    assert_eq!(find(&["shims", "real"]).unwrap(), root.join("real/codex"));
+    let only = find(&["shims"]).unwrap_err().to_string();
+    assert!(only.contains("IGRIS_CODEX"), "{only}");
+}

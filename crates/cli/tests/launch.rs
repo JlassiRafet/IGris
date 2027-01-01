@@ -978,6 +978,10 @@ fn a_codex_turn_that_fails_or_a_codex_that_dies_never_commits() {
         ),
         ("echo why it broke >&2; exit 0", "why it broke"),
         (&format!("{end}; exit 17"), "exit status: 17"),
+        (
+            "echo a flag it refuses >&2; exit 2",
+            "exit status: 2: a flag it refuses",
+        ),
     ] {
         let env = common::env("");
         let seen = run_codex(&env, srt, &CODEX.replace(end, last), 240, 1, |_, _| {});
