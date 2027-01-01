@@ -2657,3 +2657,45 @@ async fn a_task_stopped_before_its_agent_starts_ends_stopped() {
         assert_eq!(state, TaskState::Stopped, "stopped after {} ms", i * 2);
     }
 }
+
+/// The TUI asks this at every start, so it mustn't grow with the tasks times their cards.
+#[tokio::test(flavor = "multi_thread")]
+async fn watching_every_task_stays_quick_after_thousands_of_them() {
+    let e = env(SLOW);
+    std::fs::create_dir_all(&e.cfg.paths.data).unwrap();
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    let db = rusqlite::Connection::open(e.cfg.paths.db()).unwrap();
+    db.execute_batch(
+        r#"BEGIN;
+        INSERT INTO repos (id, path) VALUES (1, '/nowhere');
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+        INSERT INTO tasks (id, repo_id, text, mode_sent, agent, state, created_at, updated_at)
+        SELECT printf('task-%06d', i), 1, 'x', 'build', '{"type":"fake"}', 'landed', 't', 't' FROM n;
+        INSERT INTO cards (id, task_id, kind, body, opened_at, answer)
+        SELECT id || ':' || c.column1, id, 'land', '{}', 't', 'allow_once'
+        FROM tasks, (VALUES (1), (2)) AS c;
+        COMMIT;"#,
+    )
+    .unwrap();
+    let open = Card {
+        id: "task-001500:open".into(),
+        task: "task-001500".into(),
+        kind: CardKind::Risk,
+    };
+    store.open_card(&open, "t").unwrap();
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+
+    let from = std::time::Instant::now();
+    c.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: u64::MAX,
+    })
+    .await;
+    // The `ok` comes first, then what is waiting.
+    let got = c.recv().await;
+
+    let took = from.elapsed();
+    assert_eq!(got, Some(CoreMsg::Card(open)));
+    assert!(took < Duration::from_secs(2), "it took {took:?}");
+}
