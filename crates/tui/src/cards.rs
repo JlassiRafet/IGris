@@ -8,6 +8,7 @@ use igris_contracts::{
 use igris_core::text::{clean, clean_clip};
 
 use crate::app::{Cmd, Focus, Model, Overlay};
+use crate::diff::Diff;
 
 /// A subject or branch name is cut to this many characters on a card.
 const SUBJECT_MAX: usize = 64;
@@ -207,12 +208,17 @@ fn answer(card: &Card, a: Answer) -> Option<Cmd> {
     }))
 }
 
-fn diff_overlay(title: String, diff: &str) -> Overlay {
+/// The diff view; `intro`, cleaned lines, comes before the diff.
+fn diff_overlay(m: &Model, title: String, intro: Vec<String>, diff: &str) -> Overlay {
+    let mut diff = Diff::new(intro, diff);
+    let lines = diff.lay(m.size.0);
+    diff.read(0);
     Overlay {
         title,
-        lines: diff.lines().map(clean).collect(),
+        lines,
         top: 0,
         log: None,
+        diff: Some(diff),
     }
 }
 
@@ -257,7 +263,6 @@ pub fn act(m: &mut Model, s: Owned, b: Button) -> Option<Cmd> {
             },
         ) => {
             let (t, mg) = (clean(&view.target.short), clean(&view.merge.short));
-            let mut o = diff_overlay(format!("the commits, then git diff {t} {mg}"), &view.diff);
             let mut lines = details(
                 view,
                 [commit, task_commit, target_commit],
@@ -266,19 +271,28 @@ pub fn act(m: &mut Model, s: Owned, b: Button) -> Option<Cmd> {
             );
             lines.push(String::new());
             lines.push(format!("git diff {t} {mg}"));
-            lines.append(&mut o.lines);
-            o.lines = lines;
-            m.overlay = Some(o);
+            let title = format!("the commits, then git diff {t} {mg}");
+            m.overlay = Some(diff_overlay(m, title, lines, &view.diff));
             None
         }
         (Button::ViewDiff, CardKind::Automation { diff, .. }) => {
-            m.overlay = Some(diff_overlay("the automation changes".into(), diff));
+            m.overlay = Some(diff_overlay(
+                m,
+                "the automation changes".into(),
+                vec![],
+                diff,
+            ));
             None
         }
         (Button::Review, _) => {
             let auto = automation_open(m, &task)?.clone();
             if let CardKind::Automation { diff, .. } = &auto.kind {
-                m.overlay = Some(diff_overlay("the automation changes".into(), diff));
+                m.overlay = Some(diff_overlay(
+                    m,
+                    "the automation changes".into(),
+                    vec![],
+                    diff,
+                ));
             }
             m.focus = Focus::Card(auto.id);
             None

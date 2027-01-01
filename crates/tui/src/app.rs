@@ -15,6 +15,7 @@ use ratatui::style::Style;
 use ratatui_textarea::TextArea;
 
 use crate::cards::{self, Button};
+use crate::diff::Diff;
 use crate::log::Log;
 use crate::view;
 
@@ -109,6 +110,35 @@ pub struct Overlay {
     pub top: usize,
     /// The task whose live log this is; its lines are then kept up to date.
     pub log: Option<TaskId>,
+    /// The diff this is, if it is one: what each line is, and its files.
+    pub diff: Option<Diff>,
+}
+
+impl Overlay {
+    /// Scrolls to this line, or as far as a page this high goes. The file then at the top is
+    /// the one being read; at the very end, the last one.
+    fn scroll_to(&mut self, top: usize, page: usize) {
+        let last = self.lines.len().saturating_sub(page);
+        let top = top.min(last);
+        if top == self.top {
+            return;
+        }
+        self.top = top;
+        if let Some(d) = &mut self.diff {
+            d.read(if top == last {
+                self.lines.len() - 1
+            } else {
+                top
+            });
+        }
+    }
+
+    /// Goes to a file of the diff. Near the end it may not reach the top, but it is marked.
+    fn jump_to(&mut self, i: usize, page: usize) {
+        if let Some(row) = self.diff.as_mut().and_then(|d| d.jump(i)) {
+            self.top = row.min(self.lines.len().saturating_sub(page));
+        }
+    }
 }
 
 /// `/model`'s list of offers; `at` is the highlighted one, always one that can be picked.
@@ -384,6 +414,7 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
         Msg::Term(Event::Resize(w, h)) => {
             m.size = (w, h);
             fill_log(m);
+            fit_diff(m);
         }
         Msg::Term(Event::Mouse(e)) => match e.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -398,7 +429,12 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
             }
             // A click focuses a card or selects a task; like a letter, it never answers.
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(id) = view::card_at(m, e.row) {
+                let page = m.overlay_rows();
+                if let Some(i) = view::file_at(m, e.column, e.row)
+                    && let Some(o) = &mut m.overlay
+                {
+                    o.jump_to(i, page);
+                } else if let Some(id) = view::card_at(m, e.row) {
                     m.focus = Focus::Card(id);
                     m.pick = None;
                 } else if let Some(at) = view::task_at(m, e.column, e.row)
@@ -689,8 +725,7 @@ fn quit_key(m: &mut Model, k: KeyEvent) -> Option<Cmd> {
 fn overlay_key(m: &mut Model, k: KeyEvent) {
     let page = m.overlay_rows();
     let Some(o) = &mut m.overlay else { return };
-    let last = o.lines.len().saturating_sub(page);
-    o.top = match k.code {
+    let to = match k.code {
         KeyCode::Esc => {
             m.overlay = None;
             return;
@@ -700,10 +735,16 @@ fn overlay_key(m: &mut Model, k: KeyEvent) {
         KeyCode::PageUp => o.top.saturating_sub(page),
         KeyCode::PageDown => o.top + page,
         KeyCode::Home => 0,
-        KeyCode::End => last,
-        _ => o.top,
-    }
-    .min(last);
+        KeyCode::End => o.lines.len(),
+        KeyCode::Char(c @ ('n' | 'p')) if k.modifiers.is_empty() => {
+            if let Some(i) = o.diff.as_ref().and_then(|d| d.step(c == 'n')) {
+                o.jump_to(i, page);
+            }
+            return;
+        }
+        _ => return,
+    };
+    o.scroll_to(to, page);
 }
 
 /// The picker opens on the agent in use.
@@ -799,6 +840,7 @@ fn card_key(m: &mut Model, id: &str, k: KeyEvent) -> Option<Cmd> {
                 lines: vec![],
                 top: 0,
                 log: Some(task.clone()),
+                diff: None,
             });
             fill_log(m);
             return subscribe(m, &task);
@@ -897,6 +939,16 @@ fn fill_log(m: &mut Model) {
     }
 }
 
+/// Lays the open diff out for the window's new size, at the same line and file.
+fn fit_diff(m: &mut Model) {
+    let (width, page) = (m.size.0, m.overlay_rows());
+    let Some(o) = &mut m.overlay else { return };
+    let Some(d) = &mut o.diff else { return };
+    let line = d.line_at(o.top);
+    o.lines = d.lay(width);
+    o.top = d.row_of(line).min(o.lines.len().saturating_sub(page));
+}
+
 /// The next tab after the shown task's, going round, whose task has a card open.
 pub fn next_waiting_tab(m: &Model) -> Option<TaskId> {
     let active = m.active.as_ref()?;
@@ -942,6 +994,10 @@ fn scroll_card(m: &mut Model, by: isize) -> bool {
 }
 
 fn scroll(m: &mut Model, by: isize) {
+    let page = m.overlay_rows();
+    if let Some(o) = &mut m.overlay {
+        return o.scroll_to(o.top.saturating_add_signed(by), page);
+    }
     if matches!(m.focus, Focus::Card(_)) && scroll_card(m, by) {
         return;
     }
