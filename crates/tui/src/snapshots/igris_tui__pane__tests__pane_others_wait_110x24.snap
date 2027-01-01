@@ -1,0 +1,28 @@
+---
+source: crates/tui/src/pane.rs
+expression: "screen(&m).join(\"\\n\")"
+---
+ IGris 0.x   Home  add-csv-export ✓  fix-login-redi !  docs-typos-77a ●                           1 needs you 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   Tasks (3)   Tab / click  Status               │ Inspector   Activity   Diff                                
+ ✓ add-csv-export-1a2b      ready · Check passed │ docs-typos-77aa · cost –                                   
+ ! fix-login-redirect-9f3c  needs you            │ working · repo: /home/me/code/app                          
+›● docs-typos-77aa          working              │ Build · fake · host, no isolation                          
+                                                 │ The task's diff shows here when it is ready to land.       
+                                                 │                                                            
+                                                 │                                                            
+                                                 │                                                            
+                                                 │                                                            
+                                                 │                                                            
+                                                 │                                                            
+                                                 │                                                            
+                                                 │                                                            
+                                                 │                                                            
+                                                 │                                                            
+                                                 │                                                            
+                                                 │                                                            
+ 1 task waits for you · Ctrl+N goes to it                                                                     
+ ▎  Describe a task…                                                                                          
+ ▎ Build · fake                                                  repo: /home/me/code/app · host, no isolation 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ↑/↓ select · ←/→ activity/diff · ↵ open · type a new task · esc input · ctrl+n go to card

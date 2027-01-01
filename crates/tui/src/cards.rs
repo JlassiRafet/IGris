@@ -118,6 +118,28 @@ pub fn lead(m: &Model, visible: &[Shown]) -> usize {
         .unwrap_or(0)
 }
 
+/// How many tasks have a card open while Home's selected one has none, and none is in focus.
+pub fn elsewhere(m: &Model) -> usize {
+    let selected = m.selected_task().map_or("", |t| &t.s.id);
+    if matches!(m.focus, Focus::Card(_)) || waiting(m, selected) {
+        return 0;
+    }
+    let shown = visible(m);
+    let tasks: std::collections::HashSet<&str> = shown.iter().map(Shown::task).collect();
+    tasks.len()
+}
+
+/// The land card this task shows, whose diff is the task's.
+pub fn land<'a>(m: &'a Model, task: &str) -> Option<(&'a Card, &'a str)> {
+    shown(m, |t| t == task).into_iter().find_map(|s| match s {
+        Shown::Core(c) => match &c.kind {
+            CardKind::Land { view, .. } => Some((c, view.diff.as_str())),
+            _ => None,
+        },
+        Shown::Nothing(_) => None,
+    })
+}
+
 /// Every task's cards, whatever tab is shown.
 pub fn open(m: &Model) -> usize {
     shown(m, |_| true).len()

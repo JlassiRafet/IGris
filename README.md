@@ -55,7 +55,7 @@ $ igris
 
 `igris` opens a full-screen terminal interface and starts IGris's background core if it isn't running. Type what the agent should do in the input line and press Enter. The task runs Claude Code once it is set up (see [Running Claude Code](#running-claude-code)); otherwise it runs the built-in fake agent, which spends no tokens. Home lists every task with its state; each task also gets a tab with its live log (Ctrl+←/→ or Alt+1…9 switch tabs).
 
-On Home, Tab moves between the input and the task list. In the list, ↑/↓ (or Home/End) select a task and Enter opens it; Tab in a task goes back to the list. Clicking a task selects it too, and the mouse wheel over the list moves the selection. In a window at least 110 columns wide, the selected task's details and log show beside the list, and PgUp/PgDn scroll that log. Typing in the list goes to the input, so you can always start a new task.
+On Home, Tab moves between the input and the task list. In the list, ↑/↓ (or Home/End) select a task and Enter opens it; Tab in a task goes back to the list. Clicking a task selects it too, and the mouse wheel over the list moves the selection. In a window at least 110 columns wide, the selected task has a pane beside the list, with two tabs: **Activity**, its log, and **Diff**, the changes its land card would land, file by file. In the list ←/→ switch between them, as does a click on a tab, and PgUp/PgDn or the mouse wheel over the pane scroll what it shows. Typing in the list goes to the input, so you can always start a new task.
 
 In a running task's tab, type a follow-up and press Enter. The core queues up to 16 messages in order. Each starts a new turn in the same session after the previous turn succeeds. The task log records when a message is queued and when its turn starts. Stopping the task discards any waiting messages.
 
@@ -69,13 +69,13 @@ Two agents work at a time and more wait their turn; one that waits for its child
 
 **Don't run git inside a task's worktree.** Its files are the agent's, and an agent can leave a repo there whose settings run commands when you run git in that folder. IGris's own git never reads them, and after each run IGris removes the repos it finds, but that is best effort. Look at a task's changes through IGris (or `git log -p igris/<task>` in your own checkout), and consider `git config --global safe.bareRepository explicit`.
 
-**Cards.** When IGris needs your answer, a card appears above the input. Nothing is ever approved for you:
+**Cards.** When IGris needs your answer, a card appears above the input, or at the bottom of the selected task's pane in a wide window. There, if only other tasks have cards, a line above the input says how many wait. Nothing is ever approved for you:
 
 1. press Ctrl+N, or click the card, to give it focus (↑/↓ move between cards). Home shows the selected task's card first. Ctrl+N again goes on to the next card; in a task's tab it goes on to the next task that has one;
 2. pick a button with ←/→ or its letter. A letter only picks, and nothing is picked at first;
 3. press Enter to confirm. Esc returns to the input and leaves the card open.
 
-A request too long for the window is cut, and the card's lower border says which lines show. With the card in focus, PgUp/PgDn, Home/End or the mouse wheel scroll it; its buttons always stay on screen. Tab opens the task's log over the screen without answering, and Esc returns to the card.
+A request too long for the window is cut, and the card's lower border says which lines show. With the card in focus, PgUp/PgDn, Home/End or the mouse wheel scroll it; its buttons always stay on screen. In a wide window the wheel scrolls the log or diff instead while it is over that, and PgUp/PgDn do when the card shows whole. Tab opens the task's log over the screen without answering, and Esc returns to the card.
 
 **Permissions.** When the agent asks before acting, the card shows the request whole: the command or paths, the folder and any network hosts. Its buttons:
 
