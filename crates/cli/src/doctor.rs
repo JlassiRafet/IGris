@@ -12,7 +12,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use igris_agents::claude;
+use igris_agents::{claude, codex};
 use igris_contracts::{AgentError, Problem};
 use igris_core::Paths;
 use igris_core::paths::{LINUX_SOCKET_MAX, LONGEST_TASK_ID, SOCKET_PATH_MAX};
@@ -67,6 +67,9 @@ struct Host {
     claude: Option<PathBuf>,
     /// `IGRIS_CLAUDE`: Claude Code's program, chosen explicitly.
     igris_claude: Option<PathBuf>,
+    /// `IGRIS_CODEX`, and Codex's config folder.
+    igris_codex: Option<PathBuf>,
+    codex: Option<PathBuf>,
     proc_sys: PathBuf,
     /// Standard input and output are a terminal, so the doctor may ask.
     interactive: bool,
@@ -75,19 +78,22 @@ struct Host {
 impl Host {
     fn from_env() -> io::Result<Host> {
         let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
-        let claude = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| Path::new(h).join(".claude")));
+        let named = |name: &str| {
+            let v = std::env::var_os(name).filter(|v| !v.is_empty());
+            v.map(PathBuf::from)
+        };
+        let config = |name: &str, default: &str| {
+            named(name).or_else(|| home.as_ref().map(|h| Path::new(h).join(default)))
+        };
         Ok(Host {
             os: Os::current(),
             path: std::env::var_os("PATH"),
-            home,
             paths: Paths::from_env()?,
-            claude,
-            igris_claude: std::env::var_os("IGRIS_CLAUDE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from),
+            claude: config("CLAUDE_CONFIG_DIR", ".claude"),
+            igris_claude: named("IGRIS_CLAUDE"),
+            igris_codex: named("IGRIS_CODEX"),
+            codex: config("CODEX_HOME", codex::CONFIG),
+            home,
             proc_sys: PathBuf::from("/proc/sys"),
             interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),
         })
@@ -146,6 +152,7 @@ fn checks(h: &Host) -> Vec<Check> {
         runtime(h),
         claude_code(h),
         sign_in(h),
+        codex_check(h),
     ]);
     out
 }
@@ -602,7 +609,7 @@ fn claude_code(h: &Host) -> Check {
             clean(&e.to_string()),
             format!("Set IGRIS_CLAUDE to Claude Code's own program, {again}"),
         )),
-        Ok(bin) => match claude_version(h, &bin) {
+        Ok(bin) => match program_version(h, &bin, "") {
             Err(why) => Outcome::Fail(problem_of(
                 format!(
                     "Claude Code at {} didn't report its version.",
@@ -634,10 +641,50 @@ fn claude_code(h: &Host) -> Check {
     Check { name, outcome }
 }
 
-/// `claude --version` as a launch runs it (updates off, a plain `PATH`, `HOME`), but through
-/// [`run_briefly`], so nothing it starts outlives the doctor: its first word when that is an
-/// `x.y.z` version, or why not.
-fn claude_version(h: &Host, bin: &Path) -> Result<String, String> {
+/// Codex, for those who use it: found, its version read and its sign-in there the way a launch
+/// needs them. Nobody has to have it, so what is missing isn't a ✗.
+fn codex_check(h: &Host) -> Check {
+    let ready = || -> Result<String, String> {
+        if h.os == Os::Macos {
+            return Err("on macOS: Codex runs only on Linux in this version of IGris".into());
+        }
+        let bin = codex::locate(h.igris_codex.as_deref(), h.path.as_deref()).map_err(|e| {
+            let why = match e {
+                AgentError::NotFound(_) => "it wasn't found; install it, or set IGRIS_CODEX".into(),
+                e => clean(&e.to_string()),
+            };
+            format!("further: {why}")
+        })?;
+        let v = program_version(h, &bin, "codex-cli ")
+            .map_err(|why| format!("further: {}", why.trim_end_matches('.')))?;
+        codex::supported(&v).map_err(|why| format!("further: {}", clean(&why)))?;
+        // Its kind only: the file itself is never opened here.
+        let login = h.codex.as_ref().map(|dir| dir.join(codex::LOGIN));
+        if !login.is_some_and(|f| fs::metadata(f).is_ok_and(|m| m.is_file())) {
+            return Err(format!(
+                "further: Codex {v} isn't signed in; run `codex login`"
+            ));
+        }
+        let tested = if v == codex::TESTED_VERSION {
+            String::new()
+        } else {
+            format!("; IGris was tested with {}", codex::TESTED_VERSION)
+        };
+        Ok(format!("{v} ({}), signed in{tested}", bin.display()))
+    };
+    Check {
+        name: "Codex",
+        outcome: match ready() {
+            Ok(found) => Outcome::Pass(found),
+            Err(why) => Outcome::NotChecked(format!("{why} (only tasks for Codex need it)")),
+        },
+    }
+}
+
+/// `<agent> --version` as a launch runs it (updates off, a plain `PATH`, `HOME`), but through
+/// [`run_briefly`], so nothing it starts outlives the doctor: its first word after `prefix` when
+/// that is an `x.y.z` version, or why not.
+fn program_version(h: &Host, bin: &Path, prefix: &str) -> Result<String, String> {
     let mut cmd = Command::new(bin);
     cmd.arg("--version")
         .env_clear()
@@ -657,7 +704,8 @@ fn claude_version(h: &Host, bin: &Path) -> Result<String, String> {
             ));
         }
     };
-    let word = printed.split_whitespace().next().unwrap_or("");
+    let rest = printed.trim_start().strip_prefix(prefix).unwrap_or("");
+    let word = rest.split_whitespace().next().unwrap_or("");
     let numbers = word.split('.').collect::<Vec<_>>();
     if numbers.len() == 3
         && numbers
@@ -872,6 +920,8 @@ mod tests {
             },
             claude: None,
             igris_claude: None,
+            igris_codex: None,
+            codex: None,
             proc_sys: proc_sys.to_owned(),
             interactive: false,
         }

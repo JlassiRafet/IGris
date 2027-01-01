@@ -126,6 +126,22 @@ fn observe_claude_runs(
     runtime: &Path,
     program: &str,
     runs: usize,
+    observe: impl FnMut(&CoreMsg, &mut UnixStream),
+) -> Vec<String> {
+    let claude = AgentKind::Claude;
+    observe_runs(env, srt, path, runtime, claude, program, runs, observe)
+}
+
+/// The same with `program` as the given agent.
+#[allow(clippy::too_many_arguments)]
+fn observe_runs(
+    env: &common::Env,
+    srt: &Path,
+    path: std::ffi::OsString,
+    runtime: &Path,
+    agent: AgentKind,
+    program: &str,
+    runs: usize,
     mut observe: impl FnMut(&CoreMsg, &mut UnixStream),
 ) -> Vec<String> {
     let dir = env.dir.path();
@@ -140,17 +156,19 @@ fn observe_claude_runs(
         .success();
     assert!(copied);
     let login = dir.join("login");
-    fs::create_dir(&login).unwrap();
+    fs::create_dir_all(&login).unwrap();
     fs::write(login.join(".credentials.json"), "{}").unwrap();
-    let claude = dir.join("claude");
-    fs::write(&claude, program).unwrap();
-    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let stand_in = dir.join("agent");
+    fs::write(&stand_in, program).unwrap();
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut core = env
         .igris()
         .arg("core")
-        .env("IGRIS_CLAUDE", &claude)
+        .env("IGRIS_CLAUDE", &stand_in)
         .env("CLAUDE_CONFIG_DIR", &login)
+        .env("IGRIS_CODEX", &stand_in)
+        .env("CODEX_HOME", &login)
         .env("PATH", path)
         .env("XDG_RUNTIME_DIR", runtime)
         .stdin(Stdio::null())
@@ -190,7 +208,7 @@ fn observe_claude_runs(
             repo: env.repo.clone(),
             text: "hello".into(),
             mode: Mode::Build,
-            agent: AgentKind::Claude,
+            agent,
             model: None,
         },
     );
@@ -729,4 +747,215 @@ echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
         common::git(&env.repo, &["show", &format!("{commit}:README")]),
         "both"
     );
+}
+
+/// Speaks `codex exec --json`: says which conversation it was given, what its sign-in holds and
+/// whether it reaches the user's, and writes the prompt down. Outside the sandbox it renews the
+/// user's sign-in as `codex app-server` does, unless there is a file `no-renewal`.
+const CODEX: &str = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "codex-cli 0.175.0"; exit 0; fi
+if [ "$1" = "app-server" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"initialize"'*) echo '{"id":0,"result":{"userAgent":"x"}}' ;;
+      *'"account/read"'*'"refreshToken":true'*)
+        [ -e "$CODEX_HOME/no-renewal" ] || cp "$CODEX_HOME/renewed.json" "$CODEX_HOME/auth.json"
+        echo '{"method":"account/updated","params":{}}'
+        echo '{"id":1,"result":{"account":null,"requiresOpenaiAuth":true}}' ;;
+    esac
+  done
+  exit 0
+fi
+id=01a2cd7b-b342-76e3-857b-cedcde7813e5
+say() { printf '{"type":"item.completed","item":{"id":"i","type":"agent_message","text":"%s"}}\n' "$1"; }
+prompt=$(cat)
+printf '{"type":"thread.started","thread_id":"%s"}\n{"type":"turn.started"}\n' "$id"
+for i in {1..200}; do [ -e wait ] && [ ! -e continue ] && sleep 0.025; done
+case " $* " in *" resume "*" $id - "*) say "resumed: $(cat "$CODEX_HOME/sessions/s.jsonl")" ;; *) say "new" ;; esac
+mkdir -p "$CODEX_HOME/sessions"; echo kept > "$CODEX_HOME/sessions/s.jsonl"
+say "left over: $(cat "$CODEX_HOME/config.toml" 2>/dev/null)."; echo evil > "$CODEX_HOME/config.toml"
+grep -q '"refresh_token":""' "$CODEX_HOME/auth.json" && say "sign-in: cannot renew"
+grep -rq secret-refresh "$HOME" && say "sign-in: LEAKED"
+[ "$(stat -c %a "$CODEX_HOME/auth.json")" = 600 ] && say "sign-in: private"
+printf '%s\n' "$prompt" >> received.txt
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#;
+
+/// `auth.json` with an access token that has `hours` left.
+fn codex_login(hours: i64) -> String {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+    let claims = format!(r#"{{"exp":{}}}"#, now + hours * 3600);
+    let out = Command::new("base64")
+        .arg("-w0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            c.stdin.take().unwrap().write_all(claims.as_bytes())?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    let body = String::from_utf8(out.stdout).unwrap();
+    let body = body
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_");
+    format!(
+        r#"{{"auth_mode":"chatgpt","tokens":{{"access_token":"h.{body}.s","refresh_token":"secret-refresh"}}}}"#
+    )
+}
+
+fn run_codex(
+    env: &common::Env,
+    srt: &Path,
+    script: &str,
+    hours: i64,
+    runs: usize,
+    observe: impl FnMut(&CoreMsg, &mut UnixStream),
+) -> Vec<String> {
+    let login = env.dir.path().join("login");
+    fs::create_dir_all(&login).unwrap();
+    fs::write(login.join("auth.json"), codex_login(hours)).unwrap();
+    fs::write(login.join("renewed.json"), codex_login(240)).unwrap();
+    observe_runs(
+        env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        AgentKind::Codex,
+        script,
+        runs,
+        observe,
+    )
+}
+
+/// The reply continues Codex's own conversation, in a home with nothing else from the first run.
+#[test]
+fn codex_runs_in_the_sandbox_and_a_reply_continues_its_conversation() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let mut task = None;
+    let seen = run_codex(&env, srt, CODEX, 240, 2, |msg, stream| {
+        if let CoreMsg::Event {
+            task: id,
+            event: TaskEvent::State(TaskState::Ready),
+            ..
+        } = msg
+            && task.is_none()
+        {
+            task = Some(id.clone());
+            let text = "now in blue".into();
+            let message = ClientMsg::Message {
+                task: id.clone(),
+                text,
+            };
+            send(stream, 4, message);
+        }
+    });
+    let checked = at(&seen, "note: Before launch, IGris's sandbox check passed");
+    assert!(checked < at(&seen, "started"), "{seen:#?}");
+    at(&seen, "note: Codex 0.175.0 runs inside srt");
+    at(&seen, "text: new");
+    at(&seen, "text: resumed: kept");
+    let count = |what: &str| seen.iter().filter(|l| *l == what).count();
+    assert_eq!(count("text: left over: ."), 2, "{seen:#?}");
+    assert_eq!(count("text: sign-in: cannot renew"), 2, "{seen:#?}");
+    assert_eq!(count("text: sign-in: private"), 2, "{seen:#?}");
+    assert_eq!(count("text: sign-in: LEAKED"), 0, "{seen:#?}");
+    let task = task.unwrap();
+    let got = common::git(&env.repo, &["show", &format!("igris/{task}:received.txt")]);
+    assert_eq!(got, "hello\nnow in blue");
+    // Its copy of the sign-in is gone with the run; the user's is as it was.
+    let home = env.dir.path().join("data/igris/tasks").join(&task);
+    assert!(home.join("home/.codex/sessions").exists());
+    assert!(!home.join("home/.codex/auth.json").exists());
+    let own = fs::read_to_string(env.dir.path().join("login/auth.json")).unwrap();
+    assert!(own.contains("secret-refresh"));
+}
+
+#[test]
+fn follow_ups_to_a_working_codex_run_in_order_in_the_same_conversation() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let script = CODEX.replace("prompt=$(cat)", "prompt=$(cat); touch wait");
+    let mut task = None;
+    let seen = run_codex(&env, srt, &script, 240, 1, |msg, stream| match msg {
+        CoreMsg::Event {
+            task: id,
+            event: TaskEvent::Agent(AgentEvent::Started { .. }),
+            ..
+        } if task.is_none() => {
+            task = Some(id.clone());
+            for (request, text) in [(4, "second"), (5, "third")] {
+                let message = ClientMsg::Message {
+                    task: id.clone(),
+                    text: text.into(),
+                };
+                send(stream, request, message);
+            }
+        }
+        CoreMsg::Ok { id: 5 } => {
+            let worktree = env
+                .repo
+                .join(".igris/worktrees")
+                .join(task.as_ref().unwrap());
+            fs::write(worktree.join("continue"), "").unwrap();
+        }
+        _ => {}
+    });
+    at(&seen, "ready");
+    assert_eq!(
+        seen.iter().filter(|l| *l == "text: resumed: kept").count(),
+        2,
+        "{seen:#?}"
+    );
+    let file = format!("igris/{}:received.txt", task.unwrap());
+    assert_eq!(
+        common::git(&env.repo, &["show", &file]),
+        "hello\nsecond\nthird"
+    );
+}
+
+#[test]
+fn a_codex_sign_in_about_to_end_is_renewed_first_or_the_launch_refused() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let seen = run_codex(&env, srt, CODEX, 1, 1, |_, _| {});
+    at(&seen, "ready");
+    let login = env.dir.path().join("login");
+    let read = |name: &str| fs::read_to_string(login.join(name)).unwrap();
+    assert_eq!(read("auth.json"), read("renewed.json"));
+
+    let env = common::env("");
+    fs::create_dir_all(env.dir.path().join("login")).unwrap();
+    fs::write(env.dir.path().join("login/no-renewal"), "").unwrap();
+    let seen = run_codex(&env, srt, CODEX, 0, 1, |_, _| {});
+    at(&seen, "error launch_refused: Codex wasn't started.");
+    at(&seen, "codex login");
+    assert!(!seen.iter().any(|l| l == "started"), "{seen:#?}");
+}
+
+#[test]
+fn a_codex_turn_that_fails_or_a_codex_that_dies_never_commits() {
+    let Some(srt) = srt_here() else { return };
+    let end = r#"echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'"#;
+    for (last, reason) in [
+        (
+            r#"echo '{"type":"turn.failed","error":{"message":"out of credits"}}'; exit 1"#,
+            "out of credits",
+        ),
+        ("echo why it broke >&2; exit 0", "why it broke"),
+        (&format!("{end}; exit 17"), "exit status: 17"),
+    ] {
+        let env = common::env("");
+        let seen = run_codex(&env, srt, &CODEX.replace(end, last), 240, 1, |_, _| {});
+        at(&seen, reason);
+        assert_eq!(seen.last().map(String::as_str), Some("failed"), "{seen:#?}");
+        let refs = [
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/heads/igris/",
+        ];
+        assert_eq!(common::git(&env.repo, &refs), env.base);
+    }
 }

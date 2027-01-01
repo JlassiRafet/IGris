@@ -279,20 +279,7 @@ pub fn login_folder(config_dir_var: Option<&OsStr>, home: &Path) -> PathBuf {
 /// run ([`login_link_intact`]). A link or file in the folder's place is removed, never
 /// followed. Returns the folder.
 pub fn rebuild_config(home: &Root, login: &Path) -> io::Result<PathBuf> {
-    let at = home.path().join(CONFIG);
-    match fs::symlink_metadata(&at) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => home.remove_file(Path::new(CONFIG))?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    home.create_private_dir_all(Path::new(CONFIG))?;
-    let cfg = home.open_dir(Path::new(CONFIG))?;
-    for name in cfg.entries(Path::new(""))? {
-        if name != "projects" {
-            cfg.remove_dir_all(Path::new(&name))?;
-        }
-    }
+    let cfg = crate::fresh_config(home, CONFIG, "projects")?;
     for name in ["settings.json", ".claude.json"] {
         cfg.write(Path::new(name))?.write_all(b"{}\n")?;
     }
@@ -307,7 +294,7 @@ pub fn rebuild_config(home: &Root, login: &Path) -> io::Result<PathBuf> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    Ok(at)
+    Ok(cfg.path().to_owned())
 }
 
 /// The login file's name in a config folder.
@@ -380,7 +367,7 @@ pub fn locate(
             .next()
             .ok_or_else(|| AgentError::NotFound(candidates[0].clone()));
     }
-    match found.iter().find(|c| !is_script(c)) {
+    match found.iter().find(|c| !crate::is_script(c)) {
         Some(program) => Ok(program.clone()),
         None => match found.first() {
             Some(wrapper) => Err(AgentError::Spawn(format!(
@@ -393,15 +380,6 @@ pub fn locate(
             )),
         },
     }
-}
-
-/// A file that starts with `#!`.
-fn is_script(path: &Path) -> bool {
-    use std::io::Read;
-    let mut head = [0u8; 2];
-    fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .is_ok_and(|()| &head == b"#!")
 }
 
 /// How long `claude --version` may take before it's stopped.
@@ -474,20 +452,7 @@ pub fn version(bin: &Path) -> Result<String, AgentError> {
 /// Claude Code `version` can run: [`TESTED_VERSION`] or newer. Otherwise why, as a sentence
 /// without its full stop.
 pub fn supported(version: &str) -> Result<(), String> {
-    let triple = |v: &str| -> Option<(u32, u32, u32)> {
-        let mut p = v.split('.').map(|n| n.parse::<u32>().ok());
-        let t = (p.next()??, p.next()??, p.next()??);
-        p.next().is_none().then_some(t)
-    };
-    match (triple(version), triple(TESTED_VERSION)) {
-        (Some(have), Some(tested)) if have >= tested => Ok(()),
-        (Some(_), _) => Err(format!(
-            "Claude Code {version} is older than the tested {TESTED_VERSION}; update Claude Code"
-        )),
-        (None, _) => Err(format!(
-            "Claude Code reported its version as {version:?}, which IGris can't read"
-        )),
-    }
+    crate::tested_or_newer("Claude Code", version, TESTED_VERSION)
 }
 
 fn is_version(v: &str) -> bool {
