@@ -108,6 +108,15 @@ impl Shared {
     pub fn open(cfg: Config) -> Result<Arc<Shared>, igris_store::StoreError> {
         let store = Store::open(&cfg.paths.db())?;
         store.recover(&now())?;
+        // A core that was killed mid-run left its task's copy of the Codex sign-in.
+        for t in store.tasks()? {
+            if t.agent == AgentKind::Codex {
+                let home = crate::claude::task_dir(&cfg, &t.id).join("home");
+                if let Err(e) = crate::codex::remove_copy(&home) {
+                    eprintln!("IGris could not remove task {}'s sign-in copy: {e}", t.id);
+                }
+            }
+        }
         Ok(Arc::new(Shared {
             cfg,
             store: Mutex::new(store),
@@ -323,6 +332,27 @@ fn refused(sh: &Shared, p: Problem) -> String {
     text
 }
 
+fn not_started(name: &str, why: String) -> Problem {
+    problem(
+        format!("{name} wasn't started."),
+        why,
+        "Fix that, then start a new task.",
+    )
+}
+
+/// D82: the sandbox is checked under this task's policy, or nothing launches.
+async fn checked(sh: &Shared, id: &str, launch: &crate::claude::Launch) -> Result<(), String> {
+    sh.emit(id, TaskEvent::Note(launch.record.clone()))?;
+    if let Some(warning) = &launch.warning {
+        sh.emit(id, TaskEvent::Note(warning.clone()))?;
+    }
+    let passed = crate::claude::check(launch, &sh.cfg, id)
+        .await
+        .map_err(|p| refused(sh, p))?;
+    sh.emit(id, TaskEvent::Note(passed))?;
+    Ok(())
+}
+
 /// The `error` code of a refused launch, sent without a request id.
 pub(crate) const LAUNCH_REFUSED: &str = "launch_refused";
 
@@ -440,25 +470,37 @@ async fn run_task(sh: &Arc<Shared>, rec: &TaskRecord, reply: Option<&str>) -> Re
                 crate::claude::prepare(&cfg, &host, &task, &w, model, resume, delegate)
             })
             .await
-            .map_err(|why| {
-                refused(
-                    sh,
-                    problem(
-                        "Claude Code wasn't started.",
-                        why,
-                        "Fix that, then start a new task.",
-                    ),
-                )
-            })?;
-            sh.emit(id, TaskEvent::Note(launch.record.clone()))?;
-            // D82: the sandbox is checked under this task's policy, or nothing launches.
-            let checked = crate::claude::check(&launch, &sh.cfg, id)
-                .await
-                .map_err(|p| refused(sh, p))?;
-            sh.emit(id, TaskEvent::Note(checked))?;
+            .map_err(|why| refused(sh, not_started("Claude Code", why)))?;
+            checked(sh, id, &launch).await?;
             let shared = sh.clone();
             let task = rec.id.clone();
             crate::claude::spawn(launch, etx, move |completed| {
+                shared.next_message(&task, completed)
+            })
+        }
+        AgentKind::Codex => {
+            let w = Worktree {
+                base: start.clone(),
+                ..wt.clone()
+            };
+            let resume = match reply {
+                Some(_) => Some(
+                    rec.agent_session
+                        .clone()
+                        .ok_or("Codex never named its conversation")?,
+                ),
+                None => None,
+            };
+            let (cfg, task, resumes) = (sh.cfg.clone(), rec.id.clone(), resume.is_some());
+            let launch = blocking(move || {
+                let host = crate::claude::Host::from_env()?;
+                crate::codex::prepare(&cfg, &host, &task, &w, resumes)
+            })
+            .await
+            .map_err(|why| refused(sh, not_started("Codex", why)))?;
+            checked(sh, id, &launch).await?;
+            let (shared, task) = (sh.clone(), rec.id.clone());
+            crate::codex::spawn(launch, rec.model.clone(), resume, etx, move |completed| {
                 shared.next_message(&task, completed)
             })
         }

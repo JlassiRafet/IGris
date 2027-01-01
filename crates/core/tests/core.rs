@@ -2658,6 +2658,38 @@ async fn a_task_stopped_before_its_agent_starts_ends_stopped() {
     }
 }
 
+/// A core that was killed mid-run never removed the task's copy of the Codex sign-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_removes_a_sign_in_copy_a_killed_core_left() {
+    let e = env(NOTHING);
+    e.cfg.paths.ensure().unwrap();
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    let new = igris_store::NewTask {
+        id: "killed-0001".into(),
+        repo: e.repo.clone(),
+        text: "x".into(),
+        mode_guessed: None,
+        mode_sent: Mode::Build,
+        agent: AgentKind::Codex,
+        model: None,
+        tier: None,
+        created_at: "t".into(),
+        parent: None,
+    };
+    store.insert_task(&new).unwrap();
+    store
+        .set_state("killed-0001", TaskState::Running, "t")
+        .unwrap();
+    let config = e.cfg.paths.data.join("tasks/killed-0001/home/.codex");
+    std::fs::create_dir_all(config.join("sessions")).unwrap();
+    std::fs::write(config.join("auth.json"), "a copy").unwrap();
+
+    start_core(&e.cfg).await;
+
+    assert!(!config.join("auth.json").exists());
+    assert!(config.join("sessions").exists());
+}
+
 /// The TUI asks this at every start, so it mustn't grow with the tasks times their cards.
 #[tokio::test(flavor = "multi_thread")]
 async fn watching_every_task_stays_quick_after_thousands_of_them() {

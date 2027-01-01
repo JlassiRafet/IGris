@@ -7,6 +7,7 @@
 mod checks;
 mod child;
 mod claude;
+mod codex;
 mod conn;
 mod engine;
 mod land;
@@ -40,9 +41,9 @@ pub const REMEMBERED: &str = "Allowed again by your earlier \"allow for this tas
 
 /// Where an agent's tasks run, in the words the screens show. One place, so the words change
 /// when the sandbox arrives (M4) and never stay as fixed text in a client.
-pub fn runs_where(agent: &igris_contracts::AgentKind) -> &'static str {
+pub fn runs_where(agent: &AgentKind) -> &'static str {
     match agent {
-        igris_contracts::AgentKind::Claude => "sandboxed (srt)",
+        AgentKind::Claude | AgentKind::Codex => "sandboxed (srt)",
         _ => "host, no isolation",
     }
 }
@@ -124,6 +125,26 @@ pub fn offers(m: &Machine) -> Vec<Offer> {
     ]
 }
 
+/// Codex, offered on Linux with the pinned srt and Codex at its tested version or newer.
+fn codex_offer(os: Os, srt: &Result<String, String>, codex: Result<String, String>) -> Offer {
+    let version = match (os, srt, codex) {
+        (Os::Macos, ..) => Err("Codex is tested only on Linux".to_owned()),
+        (_, Err(why), _) => Err(why.clone()),
+        (_, _, codex) => codex,
+    };
+    let tested = igris_agents::codex::TESTED_VERSION;
+    Offer {
+        agent: AgentKind::Codex,
+        label: match &version {
+            Ok(v) => format!("Codex {v}"),
+            Err(_) => "Codex".into(),
+        },
+        note: (version.as_ref().is_ok_and(|v| v != tested))
+            .then(|| format!("tested with {tested}")),
+        why_not: version.err().map(|why| format!("{why}.")),
+    }
+}
+
 /// The first way `m` differs from [`TESTED`], as a sentence.
 fn mismatch(m: &Machine) -> Option<String> {
     let t = TESTED;
@@ -144,18 +165,23 @@ fn mismatch(m: &Machine) -> Option<String> {
     Some(format!("{why}."))
 }
 
-/// [`offers`] for this machine: the srt the core runs (`<data>/srt`), and Claude Code found
-/// the way a launch finds it. Runs `claude --version`, so keep it off a screen's loop.
+/// [`offers`] for this machine, with Codex after Claude Code: the srt the core runs
+/// (`<data>/srt`), and each agent found the way a launch finds it. Runs their `--version`, so
+/// keep it off a screen's loop.
 pub fn agent_offers() -> Vec<Offer> {
     let srt = Paths::from_env()
         .map_err(|e| format!("IGris's data folder: {e}"))
         .and_then(|p| srt_version(&p));
-    let claude = claude::Host::from_env().and_then(|h| claude_version(&h));
-    offers(&Machine {
+    let host = claude::Host::from_env();
+    let codex = (host.as_ref().map_err(String::clone)).and_then(|h| Ok(codex::found(h)?.1));
+    let codex = codex_offer(Os::current(), &srt, codex);
+    let mut list = offers(&Machine {
         os: Os::current(),
         srt,
-        claude,
-    })
+        claude: host.and_then(|h| claude_version(&h)),
+    });
+    list.insert(1, codex);
+    list
 }
 
 /// The version of the Claude Code a launch would find, or why there's none.
@@ -167,7 +193,8 @@ fn claude_version(h: &claude::Host) -> Result<String, String> {
             }
             other => other.to_string(),
         })?;
-    claude::claude_version(&bin).map_err(|e| format!("Claude Code's version: {e}"))
+    claude::program_version(&bin, "Claude Code", "")
+        .map_err(|e| format!("Claude Code's version: {e}"))
 }
 
 /// The version of the srt a launch runs: only the pinned one is ever accepted.
@@ -362,6 +389,39 @@ mod tests {
     }
 
     #[test]
+    fn codex_is_offered_at_its_tested_version_or_newer_and_else_says_why() {
+        let srt = Ok(srt::VERSION.to_owned());
+        let c = codex_offer(Os::Linux, &srt, Ok("0.175.0".into()));
+        assert_eq!((c.agent, c.why_not, c.note), (AgentKind::Codex, None, None));
+        assert_eq!(c.label, "Codex 0.175.0");
+        let c = codex_offer(Os::Linux, &srt, Ok("0.180.0".into()));
+        assert_eq!(c.note.as_deref(), Some("tested with 0.175.0"));
+        for (os, srt, codex, why) in [
+            (
+                Os::Linux,
+                &srt,
+                Err("Codex wasn't found".into()),
+                "Codex wasn't found.",
+            ),
+            (
+                Os::Linux,
+                &Err("no srt".into()),
+                Ok("0.175.0".into()),
+                "no srt.",
+            ),
+            (
+                Os::Macos,
+                &srt,
+                Ok("0.175.0".into()),
+                "Codex is tested only on Linux.",
+            ),
+        ] {
+            assert_eq!(codex_offer(os, srt, codex).why_not.as_deref(), Some(why));
+        }
+        assert_eq!(runs_where(&AgentKind::Codex), "sandboxed (srt)");
+    }
+
+    #[test]
     fn another_srt_version_is_not_offered() {
         let m = Machine {
             srt: Ok("0.0.84".into()),
@@ -453,6 +513,8 @@ mod tests {
             path: Some(d.path().as_os_str().to_owned()),
             claude: None,
             claude_config_dir: None,
+            codex: None,
+            codex_home: None,
             igris: PathBuf::from("/usr/bin/true"),
         };
         let why = claude_version(&host).unwrap_err();

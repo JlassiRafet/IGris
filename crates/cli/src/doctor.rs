@@ -12,7 +12,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use igris_agents::claude;
+use igris_agents::{claude, codex};
 use igris_contracts::{AgentError, Problem};
 use igris_core::Paths;
 use igris_core::paths::{LINUX_SOCKET_MAX, LONGEST_TASK_ID, SOCKET_PATH_MAX};
@@ -67,6 +67,9 @@ struct Host {
     claude: Option<PathBuf>,
     /// `IGRIS_CLAUDE`: Claude Code's program, chosen explicitly.
     igris_claude: Option<PathBuf>,
+    /// `IGRIS_CODEX`, and Codex's config folder.
+    igris_codex: Option<PathBuf>,
+    codex: Option<PathBuf>,
     proc_sys: PathBuf,
     /// Standard input and output are a terminal, so the doctor may ask.
     interactive: bool,
@@ -75,19 +78,22 @@ struct Host {
 impl Host {
     fn from_env() -> io::Result<Host> {
         let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
-        let claude = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| Path::new(h).join(".claude")));
+        let named = |name: &str| {
+            let v = std::env::var_os(name).filter(|v| !v.is_empty());
+            v.map(PathBuf::from)
+        };
+        let config = |name: &str, default: &str| {
+            named(name).or_else(|| home.as_ref().map(|h| Path::new(h).join(default)))
+        };
         Ok(Host {
             os: Os::current(),
             path: std::env::var_os("PATH"),
-            home,
             paths: Paths::from_env()?,
-            claude,
-            igris_claude: std::env::var_os("IGRIS_CLAUDE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from),
+            claude: config("CLAUDE_CONFIG_DIR", ".claude"),
+            igris_claude: named("IGRIS_CLAUDE"),
+            igris_codex: named("IGRIS_CODEX"),
+            codex: config("CODEX_HOME", codex::CONFIG),
+            home,
             proc_sys: PathBuf::from("/proc/sys"),
             interactive: io::stdin().is_terminal() && io::stdout().is_terminal(),
         })
@@ -146,6 +152,7 @@ fn checks(h: &Host) -> Vec<Check> {
         runtime(h),
         claude_code(h),
         sign_in(h),
+        codex_check(h),
     ]);
     out
 }
@@ -476,7 +483,7 @@ fn bwrap_makes_two(h: &Host, bwrap: &Path) -> Result<(), String> {
         cmd.env("PATH", path);
     }
     let said = match run_briefly(cmd) {
-        Ran::Said(_) => return Ok(()),
+        Ran::Said(..) => return Ok(()),
         Ran::Failed(said) => said,
         Ran::NotStarted(why) => format!("it couldn't start ({why})"),
         Ran::Hung => return Err(format!("it didn't finish within {} s", WAIT.as_secs())),
@@ -602,7 +609,7 @@ fn claude_code(h: &Host) -> Check {
             clean(&e.to_string()),
             format!("Set IGRIS_CLAUDE to Claude Code's own program, {again}"),
         )),
-        Ok(bin) => match claude_version(h, &bin) {
+        Ok(bin) => match program_version(h, &bin, "") {
             Err(why) => Outcome::Fail(problem_of(
                 format!(
                     "Claude Code at {} didn't report its version.",
@@ -634,10 +641,70 @@ fn claude_code(h: &Host) -> Check {
     Check { name, outcome }
 }
 
-/// `claude --version` as a launch runs it (updates off, a plain `PATH`, `HOME`), but through
-/// [`run_briefly`], so nothing it starts outlives the doctor: its first word when that is an
-/// `x.y.z` version, or why not.
-fn claude_version(h: &Host, bin: &Path) -> Result<String, String> {
+/// Codex, for those who use it: found, its version read and its sign-in there the way a launch
+/// needs them. Nobody has to have it, so what is missing isn't a ✗.
+/// Whether Codex holds a ChatGPT sign-in in a file, the only kind a launch takes. Its answer
+/// is only compared: for an API key it prints a part of it.
+fn chatgpt_sign_in(h: &Host, bin: &Path) -> bool {
+    let Some(dir) = &h.codex else {
+        return false;
+    };
+    if !fs::metadata(dir.join(codex::LOGIN)).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut cmd = Command::new(bin);
+    cmd.args(["login", "status"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("CODEX_HOME", dir);
+    if let Some(home) = &h.home {
+        cmd.env("HOME", home);
+    }
+    matches!(run_briefly(cmd), Ran::Said(out, err)
+        if [&out, &err].iter().any(|said| said.lines().any(|l| l == "Logged in using ChatGPT")))
+}
+
+fn codex_check(h: &Host) -> Check {
+    let ready = || -> Result<String, String> {
+        if h.os == Os::Macos {
+            return Err("on macOS: Codex runs only on Linux in this version of IGris".into());
+        }
+        let bin = codex::locate(h.igris_codex.as_deref(), h.path.as_deref()).map_err(|e| {
+            let why = match e {
+                AgentError::NotFound(_) => "it wasn't found; install it, or set IGRIS_CODEX".into(),
+                e => clean(&e.to_string()),
+            };
+            format!("further: {why}")
+        })?;
+        let v = program_version(h, &bin, "codex-cli ")
+            .map_err(|why| format!("further: {}", why.trim_end_matches('.')))?;
+        codex::supported(&v).map_err(|why| format!("further: {}", clean(&why)))?;
+        // IGris never opens the file here: Codex says what kind of sign-in it holds.
+        if !chatgpt_sign_in(h, &bin) {
+            return Err(format!(
+                "further: Codex {v} isn't signed in with ChatGPT; run `codex login`"
+            ));
+        }
+        let tested = if v == codex::TESTED_VERSION {
+            String::new()
+        } else {
+            format!("; IGris was tested with {}", codex::TESTED_VERSION)
+        };
+        Ok(format!("{v} ({}), signed in{tested}", bin.display()))
+    };
+    Check {
+        name: "Codex",
+        outcome: match ready() {
+            Ok(found) => Outcome::Pass(found),
+            Err(why) => Outcome::NotChecked(format!("{why} (only tasks for Codex need it)")),
+        },
+    }
+}
+
+/// `<agent> --version` as a launch runs it (updates off, a plain `PATH`, `HOME`), but through
+/// [`run_briefly`], so nothing it starts outlives the doctor: its first word after `prefix` when
+/// that is an `x.y.z` version, or why not.
+fn program_version(h: &Host, bin: &Path, prefix: &str) -> Result<String, String> {
     let mut cmd = Command::new(bin);
     cmd.arg("--version")
         .env_clear()
@@ -647,7 +714,7 @@ fn claude_version(h: &Host, bin: &Path) -> Result<String, String> {
         cmd.env("HOME", home);
     }
     let printed = match run_briefly(cmd) {
-        Ran::Said(text) => text,
+        Ran::Said(text, _) => text,
         Ran::Failed(_) => return Err(format!("`{} --version` failed.", bin.display())),
         Ran::NotStarted(why) => return Err(format!("It couldn't start ({}).", clean(&why))),
         Ran::Hung => {
@@ -657,7 +724,8 @@ fn claude_version(h: &Host, bin: &Path) -> Result<String, String> {
             ));
         }
     };
-    let word = printed.split_whitespace().next().unwrap_or("");
+    let rest = printed.trim_start().strip_prefix(prefix).unwrap_or("");
+    let word = rest.split_whitespace().next().unwrap_or("");
     let numbers = word.split('.').collect::<Vec<_>>();
     if numbers.len() == 3
         && numbers
@@ -720,8 +788,8 @@ const WAIT: Duration = Duration::from_secs(5);
 
 /// What a program the doctor ran did.
 enum Ran {
-    /// It exited 0 within [`WAIT`], printing this.
-    Said(String),
+    /// It exited 0 within [`WAIT`], printing this to stdout and stderr.
+    Said(String, String),
     /// It exited otherwise; what it printed to stderr.
     Failed(String),
     /// It couldn't start, and why.
@@ -794,7 +862,7 @@ fn run_briefly(mut cmd: Command) -> Ran {
         String::from_utf8_lossy(&all).into_owned()
     };
     let ran = if status.success() {
-        Ran::Said(text(out))
+        Ran::Said(text(out), text(err))
     } else {
         Ran::Failed(text(err))
     };
@@ -819,7 +887,7 @@ fn version_of(h: &Host, program: &Path) -> Result<((u32, u32, u32), String), Str
         )
     };
     match run_briefly(cmd) {
-        Ran::Said(text) => match (parse_version(&text), version_word(&text)) {
+        Ran::Said(text, _) => match (parse_version(&text), version_word(&text)) {
             (Some(v), Some(word)) => Ok((v, word.to_owned())),
             _ => Err(no_version()),
         },
@@ -872,6 +940,8 @@ mod tests {
             },
             claude: None,
             igris_claude: None,
+            igris_codex: None,
+            codex: None,
             proc_sys: proc_sys.to_owned(),
             interactive: false,
         }
