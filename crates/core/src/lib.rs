@@ -27,6 +27,7 @@ use igris_sandbox::srt;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
+use tokio::signal::unix::{SignalKind, signal};
 
 pub use igris_sandbox::srt::Os;
 pub use paths::Paths;
@@ -249,8 +250,12 @@ impl Core {
         })
     }
 
-    /// Serves clients until a `shutdown` request, then removes the socket.
+    /// Serves clients until a `shutdown` request, SIGTERM or SIGINT, then removes the socket.
     pub async fn run(self) -> io::Result<()> {
+        // `pkill` and a logout send SIGTERM. Ending on it like on `shutdown` takes every agent
+        // and check along: their processes have groups of their own and would go on without us.
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
         engine::schedule(&self.shared);
         tokio::spawn(land::reopen_cards(self.shared.clone()));
         loop {
@@ -260,6 +265,8 @@ impl Core {
                     tokio::spawn(conn::serve(self.shared.clone(), stream));
                 }
                 () = self.shared.shutdown.notified() => break,
+                _ = term.recv() => break,
+                _ = int.recv() => break,
             }
         }
         let _ = std::fs::remove_file(self.shared.cfg.paths.socket());
