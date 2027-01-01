@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use crate::app::{Model, Overlay, Task};
 use crate::cards;
 use crate::diff::{Diff, Kind};
-use crate::view::{self, DIM, cols};
+use crate::view::{self, DIM, SHOWN, cols};
 
 /// Rows above the log or diff: the tabs, then the facts.
 pub const HEAD: u16 = 1 + FACTS;
@@ -199,11 +199,7 @@ pub fn draw(m: &Model, f: &mut Frame, pane: Rect, card: u16) {
     f.render_widget(Line::styled(TITLE, DIM), at.tabs);
     let tabs = labels(at.tabs);
     for (tab, area) in tabs {
-        let style = if tab == m.tab {
-            Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-        } else {
-            Style::new()
-        };
+        let style = if tab == m.tab { SHOWN } else { Style::new() };
         f.render_widget(Line::styled(tab.label(), style), area);
     }
     let used = tabs[1].1.right() + 2;
@@ -549,8 +545,8 @@ mod tests {
                 .iter()
                 .enumerate()
             {
-                // Each task has two rows.
-                let row = &rows[2 * i + 1].0;
+                // Each task has two rows, and an empty one after them.
+                let row = &rows[3 * i + 1].0;
                 assert!(row.contains(word), "{w}: {row:?}");
             }
             let (child, rows) = list(w, &working, Some("a-parent-with-a-long-name-1a2b"));
@@ -586,19 +582,22 @@ mod tests {
             assert!(l[1].starts_with("›✓ Export every report"), "{l:#?}");
             assert!(l[1].contains(" ready · Check passed"), "{l:#?}");
             assert_eq!(l[2].trim_end(), "   claude · 1m", "no land card yet");
-            assert!(l[3].starts_with(" ! Fix the login redirect "), "{l:#?}");
-            assert!(l[3].contains("needs you"), "{l:#?}");
-            assert_eq!(l[4].trim_end(), "   fake", "no time yet");
-            assert!(l[5].starts_with(" ● Fix typos "), "{l:#?}");
-            assert_eq!(l[6].trim_end(), "   fake · 5s");
+            assert_eq!(l[3].trim(), "", "an empty row sets them apart");
+            assert!(l[4].starts_with(" ! Fix the login redirect "), "{l:#?}");
+            assert!(l[4].contains("needs you"), "{l:#?}");
+            assert_eq!(l[5].trim_end(), "   fake", "no time yet");
+            assert_eq!(l[6].trim(), "");
+            assert!(l[7].starts_with(" ● Fix typos "), "{l:#?}");
+            assert_eq!(l[8].trim_end(), "   fake · 5s");
             let b = draw(&m);
             let is = |x, y, style| b[(x, y)].modifier.contains(style);
-            for y in [4, 6, 8] {
+            for y in [7, 10] {
                 assert!(is(3, y, Modifier::DIM) && !is(3, y - 1, Modifier::DIM));
             }
-            // Both rows of the selected task stand out while the list has focus.
-            let on: Vec<bool> = (3..9).map(|y| is(3, y, Modifier::REVERSED)).collect();
-            assert_eq!(on, [true, true, false, false, false, false]);
+            // Both rows of the selected task stand out, as one block: dimming one would break it.
+            assert!(!is(3, 3, Modifier::DIM) && !is(3, 4, Modifier::DIM));
+            let on: Vec<bool> = (3..11).map(|y| is(3, y, Modifier::REVERSED)).collect();
+            assert_eq!(on, [true, true, false, false, false, false, false, false]);
 
             card(&mut m, land(CSV, &diff(1, 1)));
             assert_eq!(list(&m)[2].trim_end(), "   claude · 1m · +40 -3");
@@ -606,6 +605,58 @@ mod tests {
             let s = titled(CSV, TITLE, TaskState::Running);
             update(&mut m, Msg::from(CoreMsg::Task(s)));
             assert!(!list(&m)[2].contains('+'), "{:#?}", list(&m));
+        }
+    }
+
+    #[test]
+    fn the_tab_shown_has_the_accent() {
+        let mut m = three((120, 40));
+        for (k, on, off) in [
+            (KeyCode::Left, "Activity", "Diff"),
+            (KeyCode::Right, "Diff", "Activity"),
+        ] {
+            key(&mut m, k);
+            let b = draw(&m);
+            let fg = |tab| {
+                let (x, y) = find(&m, tab);
+                b[(x as u16, y as u16)].fg
+            };
+            assert_eq!(Some(fg(on)), crate::view::SHOWN.fg);
+            assert_eq!(fg(off), ratatui::style::Color::Reset);
+        }
+    }
+
+    /// 110×24 has 17 rows for the list: six tasks fit with an empty row between them.
+    #[test]
+    fn tasks_are_set_apart_while_all_of_them_fit_and_take_clicks_and_the_wheel() {
+        let with = |n: usize, h: u16| {
+            let tasks = (1..=n).map(|i| summary(&format!("t-{i}"), TaskState::Failed, None, 0));
+            let mut m = home((110, h), tasks.collect());
+            key(&mut m, KeyCode::Tab);
+            m
+        };
+        for (n, h, each) in [(6, 24, 3), (7, 24, 2), (7, 27, 3), (7, 26, 2), (1, 24, 3)] {
+            for from_end in [false, true] {
+                let mut m = with(n, h);
+                if from_end {
+                    key(&mut m, KeyCode::End);
+                }
+                for i in 1..=n {
+                    let y = 3 + (i - 1) * each;
+                    let name = format!("✗ t-{i} ");
+                    assert_eq!(find(&m, &name).1, y, "{n} in {h} rows");
+                    for row in [y, y + 1] {
+                        click(&mut m, (10, row));
+                        assert_eq!(m.selected, Some(format!("t-{i}")), "row {row}");
+                    }
+                }
+                // The wheel works anywhere between them, the empty rows too.
+                key(&mut m, KeyCode::Home);
+                for i in 2..=n {
+                    mouse(&mut m, MouseEventKind::ScrollDown, (10, 5));
+                    assert_eq!(m.selected, Some(format!("t-{i}")));
+                }
+            }
         }
     }
 
@@ -940,7 +991,7 @@ mod tests {
         let rows = halves(&m);
         let first = rows
             .iter()
-            .position(|r| r.1.contains("diff --git"))
+            .position(|r| r.1.contains(".rs  +60 -0"))
             .unwrap();
         assert!(rows[first].1.contains("src/f2.rs"), "{}", pane(&m));
         assert!(first <= 4, "{}", pane(&m));
@@ -1177,7 +1228,7 @@ mod tests {
         click(&mut m, at);
         let top = |m: &Model| {
             let p = pane(m);
-            let l = p.lines().find(|l| l.contains("diff --git"));
+            let l = p.lines().find(|l| l.contains(".rs  +60 -0"));
             assert!(
                 l.is_some_and(|l| l.contains("src/f2.rs")),
                 "{:?}\n{p}",

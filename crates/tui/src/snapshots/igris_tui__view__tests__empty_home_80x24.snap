@@ -1,6 +1,5 @@
 ---
 source: crates/tui/src/view.rs
-assertion_line: 718
 expression: "text(&model(), 80, 24)"
 ---
 " IGris 0.x   Home                                                               "
@@ -26,4 +25,4 @@ expression: "text(&model(), 80, 24)"
 " ▎  Describe a task…                                                            "
 " ▎ Build · fake                    repo: /home/me/code/app · host, no isolation "
 "────────────────────────────────────────────────────────────────────────────────"
-" ↵ send · alt+↵ new line · shift+tab mode · ctrl+←/→ tabs · ctrl+c twice to quit"
+" ↵ send · alt+↵ new line │ shift+tab mode · ctrl+←/→ tabs │ ctrl+c twice to quit"
