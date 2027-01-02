@@ -806,6 +806,77 @@ echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
     );
 }
 
+/// A core that is killed can't take its agent along, so the next one ends it: a message may then
+/// send another agent to the same worktree.
+#[test]
+fn the_next_core_ends_the_agent_a_killed_core_left() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    // Bounded, so an agent left behind by a failing run ends by itself.
+    let script = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+trap '' PIPE
+IFS= read -r frame || exit 3
+printf '{"type":"system","subtype":"init","session_id":"s1","model":"stand-in"}\n'
+for i in {1..600}; do echo . >> alive; sleep 0.05; done
+"#;
+    let run = env.dir.path().join("run");
+    let mut left = None;
+    observe_claude_task(
+        &env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &run,
+        script,
+        |msg, _| {
+            let CoreMsg::Event {
+                task,
+                event: TaskEvent::Agent(AgentEvent::Started { .. }),
+                ..
+            } = msg
+            else {
+                return;
+            };
+            let worktree = env.repo.join(".igris/worktrees").join(task);
+            let t = Instant::now();
+            while !worktree.join("alive").exists() {
+                assert!(t.elapsed() < Duration::from_secs(10), "no agent at work");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let pid = fs::read_to_string(env.dir.path().join("core.pid")).unwrap();
+            let killed = Command::new("kill").arg("-KILL").arg(pid).status().unwrap();
+            assert!(killed.success());
+            left = Some(worktree);
+        },
+    );
+    let left = left.expect("the agent never started");
+    let size = || fs::metadata(left.join("alive")).unwrap().len();
+    let before = size();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(size() > before, "the agent should have outlived its core");
+    let mut core = env
+        .igris()
+        .arg("core")
+        .env("XDG_RUNTIME_DIR", &run)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    while UnixStream::connect(run.join("igris/core.sock")).is_err() {
+        assert!(t.elapsed() < Duration::from_secs(10), "no core");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // It answers only once it has dealt with the last one's tasks.
+    std::thread::sleep(Duration::from_millis(3000));
+    let before = size();
+    std::thread::sleep(Duration::from_millis(500));
+    let after = size();
+    let _ = core.kill();
+    let _ = core.wait();
+    assert_eq!(after, before, "the agent still works");
+    assert!(!left.join(".bashrc").exists(), "its sandbox cleaned up");
+}
+
 /// `pkill -f "igris core"`, which IGris itself suggests, and a logout send `SIGTERM`.
 #[test]
 fn a_core_told_to_end_takes_its_agent_with_it() {

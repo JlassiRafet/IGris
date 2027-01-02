@@ -92,6 +92,23 @@ pub(crate) fn task_dir(cfg: &Config, task: &str) -> PathBuf {
     cfg.paths.data.join("tasks").join(task)
 }
 
+/// Ends the sandboxes a killed core left at work, before a new agent can get their worktree. Only
+/// a core starts srt with settings from its data folder, and it holds the lock. Blocking.
+pub(crate) fn end_leftovers(cfg: &Config) -> io::Result<()> {
+    let ps = std::process::Command::new("/bin/ps")
+        .args(["-axww", "-o", "pgid=,args="])
+        .output()?;
+    let ours = format!("--settings {}/", cfg.paths.data.join("tasks").display());
+    let mut groups: Vec<i32> = String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter(|l| l.contains(&ours))
+        .filter_map(|l| l.split_whitespace().next()?.parse().ok())
+        .collect();
+    groups.dedup();
+    igris_sandbox::process::end_groups(&groups, GRACE);
+    Ok(())
+}
+
 /// After a run: the login link IGris made in the task's config folder is still the same. Its
 /// name isn't protected inside the sandbox the way a file is, so a changed link means the
 /// agent tampered with its config, and the run's work isn't trusted.

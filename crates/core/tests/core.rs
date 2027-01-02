@@ -1223,6 +1223,80 @@ async fn a_continued_task_with_nothing_to_add_offers_what_was_committed() {
     }
 }
 
+/// srt leaves empty files in the worktree while an agent runs, and a killed one never removes them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_task_doesnt_commit_what_a_killed_sandbox_left() {
+    let e = env("not a recording");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "job")).await).id;
+    until_task(&mut c, &id, TaskState::Failed).await;
+    let wt = e.repo.join(".igris/worktrees").join(&id);
+    for f in [".mcp.json", ".vscode", ".bashrc"] {
+        std::fs::write(wt.join(f), "").unwrap();
+    }
+    std::fs::write(wt.join(".profile"), "the agent's own\n").unwrap();
+    next_run(&e, MORE);
+    c.call(reply(&id, "go on")).await;
+    until_task(&mut c, &id, TaskState::Ready).await;
+    let files = git(
+        &e.repo,
+        &["diff", "--name-only", &e.base, &format!("igris/{id}")],
+    );
+    assert_eq!(files, ".profile\nmore.txt");
+}
+
+/// A core killed while git made the worktree leaves half of it, locked, and the branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_whose_worktree_was_never_finished_can_be_continued() {
+    let e = env("not a recording");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    for half_made in [true, false] {
+        next_run(&e, "not a recording");
+        let id = task_of(&c.call(start(&e.repo, "job")).await).id;
+        until_task(&mut c, &id, TaskState::Failed).await;
+        let wt = e.repo.join(".igris/worktrees").join(&id);
+        git(&e.repo, &["worktree", "lock", wt.to_str().unwrap()]);
+        if !half_made {
+            std::fs::remove_dir_all(&wt).unwrap();
+        }
+        rusqlite::Connection::open(e.cfg.paths.db())
+            .unwrap()
+            .execute("UPDATE tasks SET worktree = NULL, branch = NULL", [])
+            .unwrap();
+        next_run(&e, MORE);
+        c.call(reply(&id, "go on")).await;
+        until_task(&mut c, &id, TaskState::Ready).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_task_that_cant_land_yet_says_why() {
+    let e = env("not a recording");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "job")).await).id;
+    until_task(&mut c, &id, TaskState::Failed).await;
+    let wt = e.repo.join(".igris/worktrees").join(&id);
+    std::fs::write(wt.join("out.txt"), "done\n").unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "done"]);
+    git(&e.repo, &["checkout", "-q", "--detach"]);
+    next_run(&e, NOTHING);
+    c.call(reply(&id, "go on")).await;
+    until_task(&mut c, &id, TaskState::Ready).await;
+    let log = igris_store::Store::open(&e.cfg.paths.db())
+        .unwrap()
+        .events_since(&id, 0)
+        .unwrap();
+    assert!(
+        log.iter().any(|e| matches!(&e.event,
+            TaskEvent::Note(n) if n.starts_with("No land card yet") && n.contains("branch"))),
+        "{log:#?}"
+    );
+}
+
 /// A continued task that still waits for a slot goes back to how it ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_continued_task_waiting_for_a_slot_can_be_taken_back() {
@@ -1240,6 +1314,10 @@ async fn a_continued_task_waiting_for_a_slot_can_be_taken_back() {
     until_task(&mut c, &id, TaskState::Queued).await;
     c.call(ClientMsg::Stop { task: id.clone() }).await;
     until_task(&mut c, &id, TaskState::Failed).await;
+    c.call(reply(&id, "again")).await;
+    c.call(ClientMsg::Drop { task: id.clone() }).await;
+    until_task(&mut c, &id, TaskState::Dropped).await;
+    assert!(!e.repo.join(".igris/worktrees").join(&id).exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

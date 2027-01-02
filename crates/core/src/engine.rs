@@ -122,6 +122,9 @@ pub type Reply = Result<Vec<CoreMsg>, (String, Problem)>;
 impl Shared {
     pub fn open(cfg: Config) -> Result<Arc<Shared>, igris_store::StoreError> {
         let store = Store::open(&cfg.paths.db())?;
+        if let Err(e) = crate::claude::end_leftovers(&cfg) {
+            eprintln!("IGris could not look for agents the last core left at work: {e}");
+        }
         store.recover(&now())?;
         // A core that was killed mid-run left its task's copy of the Codex sign-in.
         for t in store.tasks()? {
@@ -358,7 +361,7 @@ fn not_started(name: &str, why: String) -> Problem {
     problem(
         format!("{name} wasn't started."),
         why,
-        "Fix that, then try again: a message to the task continues it.",
+        "Fix that, then try again.",
     )
 }
 
@@ -448,9 +451,15 @@ async fn run_task(
         let task = rec.id.clone();
         // A child starts where its parent did, wherever the user's checkout is by now.
         let base = rec.base_commit.clone();
-        let wt = blocking(move || match base {
-            Some(base) => igris_workspace::create_at(&repo, &task, &base),
-            None => igris_workspace::create(&repo, &task, BaseChoice::LastCommit),
+        let again = reply.is_some();
+        let wt = blocking(move || {
+            if again {
+                igris_workspace::discard(&repo, &task)?;
+            }
+            match base {
+                Some(base) => igris_workspace::create_at(&repo, &task, &base),
+                None => igris_workspace::create(&repo, &task, BaseChoice::LastCommit),
+            }
         })
         .await?;
         sh.store()
@@ -460,6 +469,8 @@ async fn run_task(
     };
     let (mut merge, mut unmerged) = (None, None);
     if continues {
+        let path = wt.path.clone();
+        blocking(move || igris_workspace::remove_stand_ins(&path)).await?;
         let (repo, w) = (rec.repo.clone(), wt.clone());
         let note = match blocking(move || crate::land::merge_target(&repo, &w)).await {
             Ok(m) => {
@@ -832,8 +843,12 @@ async fn run_task(
                     TaskEvent::Note("The agent changed nothing, so there is no commit.".into()),
                 )?;
                 // What a run before this one committed, before it ended early, still lands.
-                if reply.is_some() && !was_ready && rec.parent.is_none() {
-                    crate::land::offer_committed(sh, id).await;
+                if reply.is_some()
+                    && !was_ready
+                    && rec.parent.is_none()
+                    && crate::land::lacks_card(sh, id).await
+                {
+                    show_land_card(sh, id, None).await?;
                 }
             }
             sh.set_state(id, TaskState::Ready)
@@ -1334,7 +1349,8 @@ async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
     let _guard = sh.landing.lock().await;
     sh.store().task(task).map_err(|_| not_found(task))?;
     // One that never ran has nothing to clean up. A reply can't come back: it needs the guard.
-    if take_back(sh, task, TaskState::Dropped).map_err(store_err)? == Some(TaskState::Dropped) {
+    let waited = take_back(sh, task, TaskState::Dropped).map_err(store_err)?;
+    if waited == Some(TaskState::Dropped) {
         // It waits for the guard held here.
         let (sh, task) = (sh.clone(), task.to_owned());
         tokio::spawn(async move { crate::child::ended(&sh, &task).await });
@@ -1351,7 +1367,8 @@ async fn drop_task(sh: &Arc<Shared>, task: &str) -> Reply {
             ),
         ));
     }
-    if igris_store::is_end_state(rec.state) {
+    // One that waited to go on is dropped for good.
+    if igris_store::is_end_state(rec.state) && waited.is_none() {
         return Err((
             "ended".into(),
             problem(
