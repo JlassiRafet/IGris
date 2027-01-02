@@ -2,7 +2,7 @@
 
 IGris is a dependable, local-first, terminal-native coding-agent orchestrator written in Rust. Its job is to help developers run and supervise multiple coding agents on real software projects, understand what each one is doing, and integrate work with confidence. Task state and logs stay local, IGris collects no telemetry, and developers control sensitive actions and integration.
 
-This is an evolving product reference. Use implementation experience and developer feedback to refine it. See [README.md](README.md) for the user-facing workflow and [AGENTS.md](AGENTS.md) for repository rules and security invariants.
+This is an evolving product reference. Use implementation experience and developer feedback to refine it. See [README.md](../README.md) for the user-facing workflow and [AGENTS.md](../AGENTS.md) for repository rules and security invariants.
 
 ## Tasks and delegation
 

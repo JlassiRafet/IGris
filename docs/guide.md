@@ -133,7 +133,7 @@ IGris runs Claude Code inside each task's sandbox. It offers Claude Code on the 
 
 | | Tested |
 |---|---|
-| System | Linux (x86_64) with unprivileged user namespaces ([Ubuntu 24.04 and later](#ubuntu-2404-and-later) need one step first) |
+| System | Linux (x86_64) with unprivileged user namespaces ([Ubuntu 24.04 and later](../README.md#ubuntu-2404-and-later) need one step first) |
 | Sandbox | srt 0.0.83 (bubblewrap) |
 | Claude Code | 2.1.355; a newer version runs, marked "tested with 2.1.355" |
 | Node.js (runs srt) | 22.12.0 or newer |
@@ -162,28 +162,3 @@ What differs from Claude Code:
 - **It never asks for permission.** Codex can't ask while it works for IGris, so there are no permission cards: what the sandbox doesn't allow just doesn't work. Its writes reach only its worktree and its own private home (elsewhere they fail, or go to a throwaway folder that ends with the run), and it can connect only to chatgpt.com. Its web search is off, because it runs at OpenAI, outside the sandbox. You still review the whole change before it lands.
 - **It can't start child tasks** yet. Codex's own sub-agents work, inside the task's sandbox; the log shows only that Codex waits for them.
 - **Your sign-in.** IGris reads Codex's `auth.json` and gives the task a copy of the run's tokens only: not the token that renews them, nor an API key or any other credential in the file; the copy is deleted when the run ends. When your sign-in has less than 12 hours left, IGris first has your own Codex renew it. If that doesn't work and more than an hour is left, the task starts and its log says so; otherwise it doesn't start. Your Codex settings aren't used, but your `~/.codex/AGENTS.md` is.
-
-### Ubuntu 24.04 and later
-Ubuntu limits user namespaces through AppArmor, which stops the sandbox until you allow them for bubblewrap. IGris changes nothing on your system, so this step is yours:
-
-```sh
-sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
-abi <abi/4.0>,
-include <tunables/global>
-
-profile bwrap /usr/bin/bwrap flags=(unconfined) {
-  userns,
-  include if exists <local/bwrap>
-}
-EOF
-# Newer releases ship a stricter profile for bwrap, which would win over this one.
-if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
-  sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
-  sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
-fi
-sudo systemctl reload apparmor
-```
-
-The profile is the one [Claude Code's own docs](https://code.claude.com/docs/en/sandbox-troubleshooting) give. Ubuntu's limit stays on for every other program, but any program you run can then use `bwrap` to get a user namespace, and what Flatpak and others run through `bwrap` loses that stricter profile. `igris doctor` tells you whether it worked.
-
-To undo it, delete `/etc/apparmor.d/bwrap` and `/etc/apparmor.d/disable/bwrap-userns-restrict`, then restart.
