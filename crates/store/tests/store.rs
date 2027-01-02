@@ -164,6 +164,20 @@ fn recover_interrupts_only_unfinished_tasks() {
     assert!(s.recover(T1).unwrap().is_empty());
 }
 
+/// A message continues a task that ended, so its end is the last one.
+#[test]
+fn a_task_that_runs_again_has_not_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&db(&dir)).unwrap();
+    s.insert_task(&new_task("again", AgentKind::Claude))
+        .unwrap();
+    s.set_state("again", TaskState::Stopped, T0).unwrap();
+    s.set_state("again", TaskState::Queued, T0).unwrap();
+    assert_eq!(s.task("again").unwrap().ended_at, None);
+    s.set_state("again", TaskState::Failed, T1).unwrap();
+    assert_eq!(s.task("again").unwrap().ended_at.as_deref(), Some(T1));
+}
+
 #[test]
 fn recovery_returns_a_task_that_was_ready_before_to_ready() {
     let dir = tempfile::tempdir().unwrap();

@@ -118,7 +118,7 @@ fn observe_claude_task(
     observe_claude_runs(env, srt, path, runtime, program, 1, observe)
 }
 
-/// [`observe_claude_task`] until the task is Ready for the `runs`th time.
+/// [`observe_claude_task`] until the task is Ready or Failed for the `runs`th time.
 fn observe_claude_runs(
     env: &common::Env,
     srt: &Path,
@@ -215,6 +215,7 @@ fn observe_runs(
     );
     s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
     let mut seen: Vec<String> = Vec::new();
+    let mut ended = 0;
     for line in BufReader::new(s.try_clone().unwrap()).lines() {
         let line = line.expect("the core went quiet");
         let Ok(msg) = serde_json::from_str::<CoreMsg>(&line) else {
@@ -241,18 +242,19 @@ fn observe_runs(
             }
             TaskEvent::State(TaskState::Failed) => {
                 seen.push("failed".into());
-                break;
+                ended += 1;
             }
             TaskEvent::Agent(AgentEvent::Exited { .. }) => {
                 seen.push("exited".into());
             }
             TaskEvent::State(TaskState::Ready) => {
                 seen.push("ready".into());
-                if seen.iter().filter(|l| *l == "ready").count() == runs {
-                    break;
-                }
+                ended += 1;
             }
             _ => {}
+        }
+        if ended == runs {
+            break;
         }
     }
     let _ = core.kill();
@@ -384,6 +386,58 @@ echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
         let got = common::git(&env.repo, &["show", &format!("{branch}:{file}")]);
         assert_eq!(got, content);
     }
+}
+
+/// A run that failed is taken up by a message: from the start if Claude did nothing yet, when the
+/// file it has for the conversation can't be resumed, and in the conversation after that.
+#[test]
+fn a_message_takes_up_a_failed_task_where_claude_left_it() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let script = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+id=ee940bc9-25bd-4d9f-ad3d-7d767e417ca6
+say() { printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$1"; }
+IFS= read -r frame || exit 3
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in"}\n' "$id"
+case " $* " in *" --resume $id "*) how=resumed ;; *) how=new ;; esac
+case "$frame" in *hello*) task=told ;; *) task=untold ;; esac
+mkdir -p "$CLAUDE_CONFIG_DIR/projects/p"
+case "$frame" in
+  *"try again"*)
+    say "second: $how, $task, $(cat work.txt)"
+    echo kept > "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl"
+    exit 1 ;;
+  *"and again"*)
+    say "third: $how, $task, $(cat "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl")"
+    echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}' ;;
+  *) echo half > work.txt; echo owner > "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl"; exit 1 ;;
+esac
+"#;
+    let mut messages = ["try again", "and again"].into_iter();
+    let seen = observe_claude_runs(
+        &env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        script,
+        3,
+        |msg, stream| {
+            if let CoreMsg::Event {
+                task,
+                event: TaskEvent::State(TaskState::Failed),
+                ..
+            } = msg
+            {
+                let text = messages.next().expect("failed too often").into();
+                let task = task.clone();
+                send(stream, 4, ClientMsg::Message { task, text });
+            }
+        },
+    );
+    at(&seen, "text: second: new, told, half");
+    at(&seen, "text: third: resumed, untold, kept");
+    at(&seen, "ready");
 }
 
 #[test]
@@ -750,6 +804,99 @@ echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
         common::git(&env.repo, &["show", &format!("{commit}:README")]),
         "both"
     );
+}
+
+/// A core that is killed can't take its agent along, so the next one ends it: a message may then
+/// send another agent to the same worktree.
+#[test]
+fn the_next_core_ends_the_agent_a_killed_core_left() {
+    let Some(srt) = srt_here() else { return };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    the_next_core_ends_the_agent(srt, &common::env(""), path);
+}
+
+/// The `node` of mise and the like is a program that turns into the real one by its full path,
+/// and that path is then all that `ps` shows.
+#[test]
+fn the_next_core_ends_the_agent_of_a_node_behind_a_shim() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let shims = env.dir.path().join("shims");
+    let real = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    fs::create_dir(&shims).unwrap();
+    fs::write(
+        shims.join("node"),
+        format!("#!/bin/sh\nexec '{}' \"$@\"\n", real.trim()),
+    )
+    .unwrap();
+    fs::set_permissions(shims.join("node"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = std::ffi::OsString::from(&shims);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    the_next_core_ends_the_agent(srt, &env, path);
+}
+
+fn the_next_core_ends_the_agent(srt: &Path, env: &common::Env, path: std::ffi::OsString) {
+    // Bounded, so an agent left behind by a failing run ends by itself.
+    let script = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+trap '' PIPE
+IFS= read -r frame || exit 3
+printf '{"type":"system","subtype":"init","session_id":"s1","model":"stand-in"}\n'
+for i in {1..600}; do echo . >> alive; sleep 0.05; done
+"#;
+    let run = env.dir.path().join("run");
+    let mut left = None;
+    observe_claude_task(env, srt, path, &run, script, |msg, _| {
+        let CoreMsg::Event {
+            task,
+            event: TaskEvent::Agent(AgentEvent::Started { .. }),
+            ..
+        } = msg
+        else {
+            return;
+        };
+        let worktree = env.repo.join(".igris/worktrees").join(task);
+        let t = Instant::now();
+        while !worktree.join("alive").exists() {
+            assert!(t.elapsed() < Duration::from_secs(10), "no agent at work");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = fs::read_to_string(env.dir.path().join("core.pid")).unwrap();
+        let killed = Command::new("kill").arg("-KILL").arg(pid).status().unwrap();
+        assert!(killed.success());
+        left = Some(worktree);
+    });
+    let left = left.expect("the agent never started");
+    let size = || fs::metadata(left.join("alive")).unwrap().len();
+    let before = size();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(size() > before, "the agent should have outlived its core");
+    let mut core = env
+        .igris()
+        .arg("core")
+        .env("XDG_RUNTIME_DIR", &run)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    while UnixStream::connect(run.join("igris/core.sock")).is_err() {
+        assert!(t.elapsed() < Duration::from_secs(10), "no core");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // It answers only once it has dealt with the last one's tasks.
+    std::thread::sleep(Duration::from_millis(3000));
+    let before = size();
+    std::thread::sleep(Duration::from_millis(500));
+    let after = size();
+    let _ = core.kill();
+    let _ = core.wait();
+    assert_eq!(after, before, "the agent still works");
+    assert!(!left.join(".bashrc").exists(), "its sandbox cleaned up");
 }
 
 /// `pkill -f "igris core"`, which IGris itself suggests, and a logout send `SIGTERM`.

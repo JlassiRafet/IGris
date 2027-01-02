@@ -31,6 +31,8 @@ use crate::tools::{Tools, tools};
 /// How long Claude gets to end once stopped before its process group is killed.
 pub(crate) const GRACE: Duration = Duration::from_secs(2);
 pub(crate) const EXIT_WAIT: Duration = Duration::from_secs(10);
+/// How long a continued task waits for the git of an earlier core.
+const OLD_GIT_WAIT: Duration = Duration::from_secs(60);
 /// How often the mailbox is scanned when file notifications are missed.
 const POLL: Duration = Duration::from_millis(200);
 /// How long Claude waits on one call to IGris, about 24 days: the most a JavaScript timer
@@ -90,6 +92,62 @@ pub(crate) struct Launch {
 /// `<data>/tasks/<task>`: the task's srt settings and its home.
 pub(crate) fn task_dir(cfg: &Config, task: &str) -> PathBuf {
     cfg.paths.data.join("tasks").join(task)
+}
+
+/// Ends the sandboxes a killed core left at work, before a new agent can get their worktree. The
+/// caller holds the data folder's lock, so a srt with settings in there is no other core's.
+/// Blocking.
+pub(crate) fn end_leftovers(cfg: &Config) -> io::Result<()> {
+    let tasks = match cfg.paths.data.join("tasks").canonicalize() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        tasks => tasks?,
+    };
+    let left: Vec<i32> = crate::util::processes()?
+        .into_iter()
+        .filter(|p| p.pid == p.group)
+        .filter(|p| {
+            settings_of(&p.args).is_some_and(|file| {
+                // Its folder, since the file itself may be gone.
+                let task = file.parent().and_then(|d| d.canonicalize().ok());
+                task.is_some_and(|d| d.starts_with(&tasks))
+            })
+        })
+        .map(|p| p.group)
+        .collect();
+    igris_sandbox::process::end_groups(&left, GRACE);
+    Ok(())
+}
+
+/// The settings file of a srt as `Srt` starts it: `node <cli.js> --settings <file> -- <program>`.
+/// A `node` behind a shim shows as its full path. A shell or an editor with such a line in its
+/// arguments is no srt.
+fn settings_of(args: &str) -> Option<&Path> {
+    let (srt, rest) = args.split_once(" --settings ")?;
+    let (file, _) = rest.split_once(" -- ")?;
+    let (node, _) = srt.strip_suffix(".js")?.rsplit_once(" /")?;
+    let named = node.starts_with('/') && node.ends_with("/node") && !node.contains(" -");
+    (node == "node" || named).then(|| Path::new(file))
+}
+
+/// Waits while the git of a killed core still makes this task's worktree: were it replaced now,
+/// that git would fail and remove the new one from under the agent. Blocking.
+pub(crate) fn wait_for_old_git(task: &str) -> Result<(), String> {
+    let branch = format!(" igris/{task} ");
+    let deadline = std::time::Instant::now() + OLD_GIT_WAIT;
+    loop {
+        let all = crate::util::processes()
+            .map_err(|e| format!("IGris couldn't look for an unfinished git: {e}"))?;
+        let works = |p: &crate::util::Process| {
+            p.args.contains(" worktree add ") && p.args.contains(&branch)
+        };
+        if !all.iter().any(works) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("git still makes the task's worktree from before; try again later".into());
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 /// After a run: the login link IGris made in the task's config folder is still the same. Its
@@ -1144,6 +1202,34 @@ mod tests {
     use igris_contracts::BaseChoice;
 
     use super::*;
+
+    #[test]
+    fn an_old_srt_is_told_from_what_only_names_one() {
+        let rest = "/d/my data/srt/dist/cli.js --settings /d/tasks/t/srt.json -- claude -p";
+        for srt in [
+            "node",
+            "/usr/bin/node",
+            "/home/me/my tools/node/26.15.0/bin/node",
+            "/bin/sh /home/me/bin/node",
+        ] {
+            let file = settings_of_line(srt, rest);
+            assert_eq!(file.as_deref(), Some("/d/tasks/t/srt.json"), "{srt}");
+        }
+        for other in [
+            "grep",
+            "/usr/bin/grep",
+            "vim",
+            "bash -c node",
+            "/bin/bash -c /usr/bin/node",
+            "bash -c sleep 9; /usr/bin/node",
+        ] {
+            assert_eq!(settings_of_line(other, rest), None, "{other}");
+        }
+    }
+
+    fn settings_of_line(program: &str, rest: &str) -> Option<String> {
+        settings_of(&format!("{program} {rest}")).map(|f| f.display().to_string())
+    }
     use crate::Paths;
 
     const STAND_IN: &str = r#"#!/bin/bash

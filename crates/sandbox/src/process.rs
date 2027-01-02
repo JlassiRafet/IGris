@@ -113,6 +113,25 @@ impl Group {
     }
 }
 
+/// Ends process groups this process didn't start: SIGTERM, then SIGKILL to what is left after
+/// `grace`. Blocking.
+pub fn end_groups(pgids: &[i32], grace: Duration) {
+    // 0 and 1 would be our own group and everything there is.
+    let left = || {
+        let groups = pgids.iter().filter(|p| **p > 1).map(|p| Pid::from_raw(*p));
+        groups.filter(|p| killpg(*p, None) != Err(Errno::ESRCH))
+    };
+    for sig in [Signal::SIGTERM, Signal::SIGKILL] {
+        for group in left() {
+            let _ = killpg(group, sig);
+        }
+        let deadline = Instant::now() + grace;
+        while left().next().is_some() && Instant::now() < deadline {
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
 impl Drop for Group {
     /// Best effort for a group nobody stopped: SIGKILL to all of it, not just the leader.
     fn drop(&mut self) {
