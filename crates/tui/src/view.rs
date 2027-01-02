@@ -112,8 +112,8 @@ pub fn view(m: &Model, f: &mut Frame) {
     f.render_widget(Line::from(rule.as_str()), rule2);
     let has_cards = !cards::visible(m).is_empty();
     let others_wait = next_waiting_tab(m).is_some();
-    // A task tab offers only what works now (D120): a message needs its running agent, a
-    // stop a task that is still going.
+    // A task tab offers only what works now (D120): a message needs an agent at work or
+    // a task it can continue, a stop a task that is still going.
     let task_tab = || {
         let parts = [
             (m.can_message(), "↵ message"),
@@ -1666,7 +1666,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_task_tab_offers_neither_message_nor_stop() {
+    fn a_stopped_task_tab_offers_a_message_and_no_stop() {
         let mut m = model();
         update(
             &mut m,
@@ -1685,7 +1685,7 @@ mod tests {
             ))),
         );
         let h = hint(&m);
-        assert!(!h.contains("stop task") && !h.contains("message"), "{h}");
+        assert!(!h.contains("stop task") && h.contains("message"), "{h}");
         assert!(h.contains("pgup/pgdn scroll"), "{h}");
     }
 

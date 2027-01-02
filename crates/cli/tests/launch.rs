@@ -118,12 +118,28 @@ fn observe_claude_task(
     observe_claude_runs(env, srt, path, runtime, program, 1, observe)
 }
 
-/// [`observe_claude_task`] until the task is Ready for the `runs`th time.
+/// [`observe_claude_task`] until the task is Ready or Failed for the `runs`th time.
 fn observe_claude_runs(
     env: &common::Env,
     srt: &Path,
     path: std::ffi::OsString,
     runtime: &Path,
+    program: &str,
+    runs: usize,
+    observe: impl FnMut(&CoreMsg, &mut UnixStream),
+) -> Vec<String> {
+    let claude = AgentKind::Claude;
+    observe_runs(env, srt, path, runtime, claude, program, runs, observe)
+}
+
+/// The same with `program` as the given agent.
+#[allow(clippy::too_many_arguments)]
+fn observe_runs(
+    env: &common::Env,
+    srt: &Path,
+    path: std::ffi::OsString,
+    runtime: &Path,
+    agent: AgentKind,
     program: &str,
     runs: usize,
     mut observe: impl FnMut(&CoreMsg, &mut UnixStream),
@@ -140,23 +156,26 @@ fn observe_claude_runs(
         .success();
     assert!(copied);
     let login = dir.join("login");
-    fs::create_dir(&login).unwrap();
+    fs::create_dir_all(&login).unwrap();
     fs::write(login.join(".credentials.json"), "{}").unwrap();
-    let claude = dir.join("claude");
-    fs::write(&claude, program).unwrap();
-    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let stand_in = dir.join("agent");
+    fs::write(&stand_in, program).unwrap();
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut core = env
         .igris()
         .arg("core")
-        .env("IGRIS_CLAUDE", &claude)
+        .env("IGRIS_CLAUDE", &stand_in)
         .env("CLAUDE_CONFIG_DIR", &login)
+        .env("IGRIS_CODEX", &stand_in)
+        .env("CODEX_HOME", &login)
         .env("PATH", path)
         .env("XDG_RUNTIME_DIR", runtime)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
+    fs::write(dir.join("core.pid"), core.id().to_string()).unwrap();
     let t = Instant::now();
     let mut s = loop {
         match UnixStream::connect(runtime.join("igris/core.sock")) {
@@ -190,12 +209,13 @@ fn observe_claude_runs(
             repo: env.repo.clone(),
             text: "hello".into(),
             mode: Mode::Build,
-            agent: AgentKind::Claude,
+            agent,
             model: None,
         },
     );
     s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
     let mut seen: Vec<String> = Vec::new();
+    let mut ended = 0;
     for line in BufReader::new(s.try_clone().unwrap()).lines() {
         let line = line.expect("the core went quiet");
         let Ok(msg) = serde_json::from_str::<CoreMsg>(&line) else {
@@ -217,21 +237,24 @@ fn observe_claude_runs(
         match event {
             TaskEvent::Note(n) => seen.push(format!("note: {n}")),
             TaskEvent::Agent(AgentEvent::Started { .. }) => seen.push("started".into()),
-            TaskEvent::Agent(AgentEvent::Text { delta }) => seen.push(format!("text: {delta}")),
+            TaskEvent::Agent(AgentEvent::Text { delta }) => {
+                seen.push(format!("text: {}", delta.trim_end_matches('\n')))
+            }
             TaskEvent::State(TaskState::Failed) => {
                 seen.push("failed".into());
-                break;
+                ended += 1;
             }
             TaskEvent::Agent(AgentEvent::Exited { .. }) => {
                 seen.push("exited".into());
             }
             TaskEvent::State(TaskState::Ready) => {
                 seen.push("ready".into());
-                if seen.iter().filter(|l| *l == "ready").count() == runs {
-                    break;
-                }
+                ended += 1;
             }
             _ => {}
+        }
+        if ended == runs {
+            break;
         }
     }
     let _ = core.kill();
@@ -363,6 +386,58 @@ echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
         let got = common::git(&env.repo, &["show", &format!("{branch}:{file}")]);
         assert_eq!(got, content);
     }
+}
+
+/// A run that failed is taken up by a message: from the start if Claude did nothing yet, when the
+/// file it has for the conversation can't be resumed, and in the conversation after that.
+#[test]
+fn a_message_takes_up_a_failed_task_where_claude_left_it() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let script = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+id=ee940bc9-25bd-4d9f-ad3d-7d767e417ca6
+say() { printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$1"; }
+IFS= read -r frame || exit 3
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in"}\n' "$id"
+case " $* " in *" --resume $id "*) how=resumed ;; *) how=new ;; esac
+case "$frame" in *hello*) task=told ;; *) task=untold ;; esac
+mkdir -p "$CLAUDE_CONFIG_DIR/projects/p"
+case "$frame" in
+  *"try again"*)
+    say "second: $how, $task, $(cat work.txt)"
+    echo kept > "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl"
+    exit 1 ;;
+  *"and again"*)
+    say "third: $how, $task, $(cat "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl")"
+    echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}' ;;
+  *) echo half > work.txt; echo owner > "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl"; exit 1 ;;
+esac
+"#;
+    let mut messages = ["try again", "and again"].into_iter();
+    let seen = observe_claude_runs(
+        &env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        script,
+        3,
+        |msg, stream| {
+            if let CoreMsg::Event {
+                task,
+                event: TaskEvent::State(TaskState::Failed),
+                ..
+            } = msg
+            {
+                let text = messages.next().expect("failed too often").into();
+                let task = task.clone();
+                send(stream, 4, ClientMsg::Message { task, text });
+            }
+        },
+    );
+    at(&seen, "text: second: new, told, half");
+    at(&seen, "text: third: resumed, untold, kept");
+    at(&seen, "ready");
 }
 
 #[test]
@@ -729,4 +804,416 @@ echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
         common::git(&env.repo, &["show", &format!("{commit}:README")]),
         "both"
     );
+}
+
+/// A core that is killed can't take its agent along, so the next one ends it: a message may then
+/// send another agent to the same worktree.
+#[test]
+fn the_next_core_ends_the_agent_a_killed_core_left() {
+    let Some(srt) = srt_here() else { return };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    the_next_core_ends_the_agent(srt, &common::env(""), path);
+}
+
+/// The `node` of mise and the like is a program that turns into the real one by its full path,
+/// and that path is then all that `ps` shows.
+#[test]
+fn the_next_core_ends_the_agent_of_a_node_behind_a_shim() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let shims = env.dir.path().join("shims");
+    let real = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    fs::create_dir(&shims).unwrap();
+    fs::write(
+        shims.join("node"),
+        format!("#!/bin/sh\nexec '{}' \"$@\"\n", real.trim()),
+    )
+    .unwrap();
+    fs::set_permissions(shims.join("node"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = std::ffi::OsString::from(&shims);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    the_next_core_ends_the_agent(srt, &env, path);
+}
+
+fn the_next_core_ends_the_agent(srt: &Path, env: &common::Env, path: std::ffi::OsString) {
+    // Bounded, so an agent left behind by a failing run ends by itself.
+    let script = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+trap '' PIPE
+IFS= read -r frame || exit 3
+printf '{"type":"system","subtype":"init","session_id":"s1","model":"stand-in"}\n'
+for i in {1..600}; do echo . >> alive; sleep 0.05; done
+"#;
+    let run = env.dir.path().join("run");
+    let mut left = None;
+    observe_claude_task(env, srt, path, &run, script, |msg, _| {
+        let CoreMsg::Event {
+            task,
+            event: TaskEvent::Agent(AgentEvent::Started { .. }),
+            ..
+        } = msg
+        else {
+            return;
+        };
+        let worktree = env.repo.join(".igris/worktrees").join(task);
+        let t = Instant::now();
+        while !worktree.join("alive").exists() {
+            assert!(t.elapsed() < Duration::from_secs(10), "no agent at work");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = fs::read_to_string(env.dir.path().join("core.pid")).unwrap();
+        let killed = Command::new("kill").arg("-KILL").arg(pid).status().unwrap();
+        assert!(killed.success());
+        left = Some(worktree);
+    });
+    let left = left.expect("the agent never started");
+    let size = || fs::metadata(left.join("alive")).unwrap().len();
+    let before = size();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(size() > before, "the agent should have outlived its core");
+    let mut core = env
+        .igris()
+        .arg("core")
+        .env("XDG_RUNTIME_DIR", &run)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    while UnixStream::connect(run.join("igris/core.sock")).is_err() {
+        assert!(t.elapsed() < Duration::from_secs(10), "no core");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // It answers only once it has dealt with the last one's tasks.
+    std::thread::sleep(Duration::from_millis(3000));
+    let before = size();
+    std::thread::sleep(Duration::from_millis(500));
+    let after = size();
+    let _ = core.kill();
+    let _ = core.wait();
+    assert_eq!(after, before, "the agent still works");
+    assert!(!left.join(".bashrc").exists(), "its sandbox cleaned up");
+}
+
+/// `pkill -f "igris core"`, which IGris itself suggests, and a logout send `SIGTERM`.
+#[test]
+fn a_core_told_to_end_takes_its_agent_with_it() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    // Bounded, so an agent left behind by a failing run ends by itself.
+    let script = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+IFS= read -r frame || exit 3
+printf '{"type":"system","subtype":"init","session_id":"s1","claude_code_version":"2.1.355","model":"stand-in","permissionMode":"default","apiKeySource":"none"}\n'
+for i in {1..600}; do echo . >> alive; sleep 0.05; done
+"#;
+    let mut alive = None;
+    observe_claude_task(
+        &env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        script,
+        |msg, _| {
+            let CoreMsg::Event {
+                task,
+                event: TaskEvent::Agent(AgentEvent::Started { .. }),
+                ..
+            } = msg
+            else {
+                return;
+            };
+            let file = env.repo.join(".igris/worktrees").join(task).join("alive");
+            let t = Instant::now();
+            while !file.exists() {
+                assert!(
+                    t.elapsed() < Duration::from_secs(10),
+                    "the agent isn't working"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let pid = fs::read_to_string(env.dir.path().join("core.pid")).unwrap();
+            let told = Command::new("kill").arg("-TERM").arg(pid).status().unwrap();
+            assert!(told.success());
+            // Let it end by itself: the harness kills what is left once this returns.
+            let stat = Path::new("/proc")
+                .join(fs::read_to_string(env.dir.path().join("core.pid")).unwrap())
+                .join("stat");
+            let t = Instant::now();
+            while fs::read_to_string(&stat).is_ok_and(|s| !s.contains(") Z ")) {
+                assert!(t.elapsed() < Duration::from_secs(15), "the core didn't end");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            alive = Some(file);
+        },
+    );
+    let alive = alive.expect("the agent never started");
+    let size = || fs::metadata(&alive).unwrap().len();
+    std::thread::sleep(Duration::from_millis(500));
+    let before = size();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(size(), before, "the agent outlived its core");
+}
+
+/// Speaks `codex exec --json`: says which conversation it was given, what its sign-in holds and
+/// whether it reaches the user's, and writes the prompt down. Outside the sandbox it renews the
+/// user's sign-in as `codex app-server` does, unless there is a file `no-renewal`.
+const CODEX: &str = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "codex-cli 0.175.0"; exit 0; fi
+if [ "$1" = "app-server" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"initialize"'*) echo '{"id":0,"result":{"userAgent":"x"}}' ;;
+      *'"account/read"'*'"refreshToken":true'*)
+        [ -e "$CODEX_HOME/no-renewal" ] || cp "$CODEX_HOME/renewed.json" "$CODEX_HOME/auth.json"
+        echo '{"method":"account/updated","params":{}}'
+        echo '{"id":1,"result":{"account":null,"requiresOpenaiAuth":true}}' ;;
+    esac
+  done
+  exit 0
+fi
+id=01a2cd7b-b342-76e3-857b-cedcde7813e5
+say() { printf '{"type":"item.completed","item":{"id":"i","type":"agent_message","text":"%s"}}\n' "$1"; }
+prompt=$(cat)
+printf '{"type":"thread.started","thread_id":"%s"}\n{"type":"turn.started"}\n' "$id"
+for i in {1..200}; do [ -e wait ] && [ ! -e continue ] && sleep 0.025; done
+case " $* " in *" resume "*" $id - "*) say "resumed: $(cat "$CODEX_HOME/sessions/s.jsonl")" ;; *) say "new" ;; esac
+mkdir -p "$CODEX_HOME/sessions"; echo kept > "$CODEX_HOME/sessions/s.jsonl"
+say "left over: $(cat "$CODEX_HOME/config.toml" 2>/dev/null)."; echo evil > "$CODEX_HOME/config.toml"
+grep -q '"refresh_token":""' "$CODEX_HOME/auth.json" && say "sign-in: cannot renew"
+grep -rq secret-refresh "$HOME" && say "sign-in: LEAKED"
+[ "$(stat -c %a "$CODEX_HOME/auth.json")" = 600 ] && say "sign-in: private"
+printf '%s\n' "$prompt" >> received.txt
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#;
+
+/// `auth.json` with an access token that has `hours` left.
+fn codex_login(hours: i64) -> String {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+    let claims = format!(r#"{{"exp":{}}}"#, now + hours * 3600);
+    let out = Command::new("base64")
+        .arg("-w0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            c.stdin.take().unwrap().write_all(claims.as_bytes())?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    let body = String::from_utf8(out.stdout).unwrap();
+    let body = body
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_");
+    format!(
+        r#"{{"auth_mode":"chatgpt","tokens":{{"access_token":"h.{body}.s","refresh_token":"secret-refresh"}}}}"#
+    )
+}
+
+fn run_codex(
+    env: &common::Env,
+    srt: &Path,
+    script: &str,
+    hours: i64,
+    runs: usize,
+    observe: impl FnMut(&CoreMsg, &mut UnixStream),
+) -> Vec<String> {
+    let login = env.dir.path().join("login");
+    fs::create_dir_all(&login).unwrap();
+    fs::write(login.join("auth.json"), codex_login(hours)).unwrap();
+    fs::write(login.join("renewed.json"), codex_login(240)).unwrap();
+    observe_runs(
+        env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        AgentKind::Codex,
+        script,
+        runs,
+        observe,
+    )
+}
+
+/// The reply continues Codex's own conversation, in a home with nothing else from the first run.
+#[test]
+fn codex_runs_in_the_sandbox_and_a_reply_continues_its_conversation() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let mut task = None;
+    let seen = run_codex(&env, srt, CODEX, 240, 2, |msg, stream| {
+        if let CoreMsg::Event {
+            task: id,
+            event: TaskEvent::State(TaskState::Ready),
+            ..
+        } = msg
+            && task.is_none()
+        {
+            task = Some(id.clone());
+            let text = "now in blue".into();
+            let message = ClientMsg::Message {
+                task: id.clone(),
+                text,
+            };
+            send(stream, 4, message);
+        }
+    });
+    let checked = at(&seen, "note: Before launch, IGris's sandbox check passed");
+    assert!(checked < at(&seen, "started"), "{seen:#?}");
+    at(&seen, "note: Codex 0.175.0 runs inside srt");
+    at(&seen, "text: new");
+    at(&seen, "text: resumed: kept");
+    let count = |what: &str| seen.iter().filter(|l| *l == what).count();
+    assert_eq!(count("text: left over: ."), 2, "{seen:#?}");
+    assert_eq!(count("text: sign-in: cannot renew"), 2, "{seen:#?}");
+    assert_eq!(count("text: sign-in: private"), 2, "{seen:#?}");
+    assert_eq!(count("text: sign-in: LEAKED"), 0, "{seen:#?}");
+    let task = task.unwrap();
+    let got = common::git(&env.repo, &["show", &format!("igris/{task}:received.txt")]);
+    assert_eq!(got, "hello\nnow in blue");
+    // Its copy of the sign-in is gone with the run; the user's is as it was.
+    let home = env.dir.path().join("data/igris/tasks").join(&task);
+    assert!(home.join("home/.codex/sessions").exists());
+    assert!(!home.join("home/.codex/auth.json").exists());
+    let own = fs::read_to_string(env.dir.path().join("login/auth.json")).unwrap();
+    assert!(own.contains("secret-refresh"));
+}
+
+#[test]
+fn follow_ups_to_a_working_codex_run_in_order_in_the_same_conversation() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let script = CODEX.replace("prompt=$(cat)", "prompt=$(cat); touch wait");
+    let mut task = None;
+    let seen = run_codex(&env, srt, &script, 240, 1, |msg, stream| match msg {
+        CoreMsg::Event {
+            task: id,
+            event: TaskEvent::Agent(AgentEvent::Started { .. }),
+            ..
+        } if task.is_none() => {
+            task = Some(id.clone());
+            for (request, text) in [(4, "second"), (5, "third")] {
+                let message = ClientMsg::Message {
+                    task: id.clone(),
+                    text: text.into(),
+                };
+                send(stream, request, message);
+            }
+        }
+        CoreMsg::Ok { id: 5 } => {
+            let worktree = env
+                .repo
+                .join(".igris/worktrees")
+                .join(task.as_ref().unwrap());
+            fs::write(worktree.join("continue"), "").unwrap();
+        }
+        _ => {}
+    });
+    at(&seen, "ready");
+    assert_eq!(
+        seen.iter().filter(|l| *l == "text: resumed: kept").count(),
+        2,
+        "{seen:#?}"
+    );
+    let file = format!("igris/{}:received.txt", task.unwrap());
+    assert_eq!(
+        common::git(&env.repo, &["show", &file]),
+        "hello\nsecond\nthird"
+    );
+}
+
+#[test]
+fn a_codex_sign_in_about_to_end_is_renewed_first_or_the_launch_refused() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let seen = run_codex(&env, srt, CODEX, 1, 1, |_, _| {});
+    at(&seen, "ready");
+    let login = env.dir.path().join("login");
+    let read = |name: &str| fs::read_to_string(login.join(name)).unwrap();
+    assert_eq!(read("auth.json"), read("renewed.json"));
+
+    let env = common::env("");
+    fs::create_dir_all(env.dir.path().join("login")).unwrap();
+    fs::write(env.dir.path().join("login/no-renewal"), "").unwrap();
+    let seen = run_codex(&env, srt, CODEX, 0, 1, |_, _| {});
+    at(&seen, "error launch_refused: Codex wasn't started.");
+    at(&seen, "codex login");
+    assert!(!seen.iter().any(|l| l == "started"), "{seen:#?}");
+}
+
+#[test]
+fn a_renewal_that_fails_with_hours_left_starts_the_task_and_says_so() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    fs::create_dir_all(env.dir.path().join("login")).unwrap();
+    fs::write(env.dir.path().join("login/no-renewal"), "").unwrap();
+    let seen = run_codex(&env, srt, CODEX, 3, 1, |_, _| {});
+    let said = at(&seen, "note: IGris couldn't renew your Codex sign-in");
+    assert!(said < at(&seen, "started"), "{seen:#?}");
+    at(&seen, "ready");
+}
+
+#[test]
+fn a_refused_codex_launch_leaves_no_copy_of_the_sign_in() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    common::git(&env.repo, &["config", "igris.read", "/nowhere/at/all"]);
+    let seen = run_codex(&env, srt, CODEX, 240, 1, |_, _| {});
+    at(&seen, "error launch_refused: Codex wasn't started.");
+    let tasks = env.dir.path().join("data/igris/tasks");
+    let mut homes = 0;
+    for task in fs::read_dir(tasks).unwrap() {
+        let config = task.unwrap().path().join("home/.codex");
+        homes += 1;
+        assert!(config.is_dir(), "the copy was never made: {config:?}");
+        assert!(!config.join("auth.json").exists(), "{config:?}");
+    }
+    assert_eq!(homes, 1);
+}
+
+#[test]
+fn a_codex_turn_that_fails_or_a_codex_that_dies_never_commits() {
+    let Some(srt) = srt_here() else { return };
+    let end = r#"echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'"#;
+    for (last, reason) in [
+        (
+            r#"echo '{"type":"turn.failed","error":{"message":"out of credits"}}'; exit 1"#,
+            "out of credits",
+        ),
+        ("echo why it broke >&2; exit 0", "why it broke"),
+        (&format!("{end}; exit 17"), "exit status: 17"),
+        (
+            "echo a flag it refuses >&2; exit 2",
+            "exit status: 2: a flag it refuses",
+        ),
+        (
+            r#"echo '{"type":"turn.failed","error":{"message":""}}'; echo why >&2; exit 1"#,
+            "exit status: 1: why",
+        ),
+        (
+            "echo 'unexpected status 401 Unauthorized' >&2; exit 1",
+            "run `codex login`",
+        ),
+        (r#"cat "$CODEX_HOME/auth.json" >&2; exit 1"#, "[hidden]"),
+        (r#"cat "$CODEX_HOME/auth.json" >&2; exit 0"#, "[hidden]"),
+    ] {
+        let env = common::env("");
+        let seen = run_codex(&env, srt, &CODEX.replace(end, last), 240, 1, |_, _| {});
+        at(&seen, reason);
+        assert_eq!(seen.last().map(String::as_str), Some("failed"), "{seen:#?}");
+        let auth = fs::read(env.dir.path().join("login/auth.json")).unwrap();
+        let auth: serde_json::Value = serde_json::from_slice(&auth).unwrap();
+        let token = auth["tokens"]["access_token"].as_str().unwrap();
+        assert!(!seen.iter().any(|l| l.contains(token)), "{last}");
+        let refs = [
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/heads/igris/",
+        ];
+        assert_eq!(common::git(&env.repo, &refs), env.base);
+    }
 }

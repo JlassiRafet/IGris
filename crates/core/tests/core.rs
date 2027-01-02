@@ -1,4 +1,5 @@
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -475,6 +476,20 @@ async fn cores_started_together_leave_exactly_one_running() {
     assert_eq!(won.len(), 1);
     tokio::spawn(won.pop().unwrap().run());
     Client::connect(&e.cfg).await;
+}
+
+/// Whatever runtime folder it has: two cores on the same tasks would end each other's agents.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_folder_has_one_core() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let mut other = e.cfg.clone();
+    other.paths.runtime = e.cfg.paths.data.with_file_name("run-2");
+    let err = Core::bind(other)
+        .await
+        .err()
+        .expect("a second core started");
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
 }
 
 /// One `permission` line for a fake recording.
@@ -1112,6 +1127,264 @@ async fn a_reply_that_fails_or_is_stopped_leaves_the_task_ready() {
         }
         c.call(land(&id, &card.commit)).await;
         assert!(e.repo.join("out.txt").exists());
+    }
+}
+
+/// Leaves the running task as a core that was killed in the middle does, and starts another core.
+async fn interrupt(e: &Env, mut c: Client, id: &str) -> Client {
+    c.call(ClientMsg::Stop { task: id.into() }).await;
+    until_task(&mut c, id, TaskState::Stopped).await;
+    igris_store::Store::open(&e.cfg.paths.db())
+        .unwrap()
+        .set_state(id, TaskState::Running, "t")
+        .unwrap();
+    restart(e, &mut c).await;
+    Client::connect(&e.cfg).await
+}
+
+const HALF: &str = r#"{"write": {"path": "half.txt", "content": "half\n"}}"#;
+const MORE: &str = r#"{"write": {"path": "more.txt", "content": "more\n"}}"#;
+
+/// The work a run left unfinished isn't lost with it: a message takes it up where it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_continues_a_task_that_ended_without_being_ready() {
+    for ended in [
+        TaskState::Stopped,
+        TaskState::Interrupted,
+        TaskState::Failed,
+    ] {
+        let fails =
+            r#"{"event": {"type": "turn_ended", "outcome": {"type": "failed", "message": "no"}}}"#;
+        let then = match ended {
+            TaskState::Failed => fails.to_owned(),
+            _ => a("p1"),
+        };
+        let e = env(&format!("{HALF}\n{then}"));
+        start_core(&e.cfg).await;
+        let mut c = Client::connect(&e.cfg).await;
+        let id = task_of(&c.call(start(&e.repo, "the whole job")).await).id;
+        if ended != TaskState::Failed {
+            until_task(&mut c, &id, TaskState::NeedsYou).await;
+        }
+        match ended {
+            TaskState::Stopped => drop(c.call(ClientMsg::Stop { task: id.clone() }).await),
+            TaskState::Interrupted => c = interrupt(&e, c, &id).await,
+            _ => {}
+        }
+        until_task(&mut c, &id, ended).await;
+
+        next_run(&e, MORE);
+        c.call(reply(&id, "go on")).await;
+        until_task(&mut c, &id, TaskState::Ready).await;
+        let card = card_after_start(&e, &id).await;
+        c.call(land(&id, &card.commit)).await;
+        for f in ["half.txt", "more.txt"] {
+            assert!(e.repo.join(f).exists(), "{ended:?}: {f} didn't land");
+        }
+        let log = git(&e.repo, &["log", "-1", "--format=%s", &card.task_commit]);
+        assert_eq!(log, "igris: the whole job", "{ended:?}");
+    }
+}
+
+/// It was never Ready, so it has nothing to go back to: it ends as its first run could.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_task_that_ends_early_again_is_not_ready() {
+    let e = env("not a recording");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "job")).await).id;
+    until_task(&mut c, &id, TaskState::Failed).await;
+    next_run(&e, &a("p1"));
+    c.call(reply(&id, "again")).await;
+    until_task(&mut c, &id, TaskState::NeedsYou).await;
+    c.call(ClientMsg::Stop { task: id.clone() }).await;
+    until_task(&mut c, &id, TaskState::Stopped).await;
+    next_run(&e, "not a recording");
+    c.call(reply(&id, "and again")).await;
+    until_task(&mut c, &id, TaskState::Failed).await;
+    // A core that stops in the middle doesn't make it Ready either.
+    next_run(&e, &a("p1"));
+    c.call(reply(&id, "once more")).await;
+    until_task(&mut c, &id, TaskState::NeedsYou).await;
+    let mut c = interrupt(&e, c, &id).await;
+    until_task(&mut c, &id, TaskState::Interrupted).await;
+}
+
+/// A core that died right after committing leaves the work done: the agent has nothing to add,
+/// and the change is still offered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_task_with_nothing_to_add_offers_what_was_committed() {
+    for recorded in [true, false] {
+        let e = env("not a recording");
+        start_core(&e.cfg).await;
+        let mut c = Client::connect(&e.cfg).await;
+        let id = task_of(&c.call(start(&e.repo, "job")).await).id;
+        until_task(&mut c, &id, TaskState::Failed).await;
+        let wt = e.repo.join(".igris/worktrees").join(&id);
+        std::fs::write(wt.join("out.txt"), "done\n").unwrap();
+        git(&wt, &["add", "-A"]);
+        git(&wt, &["commit", "-q", "-m", "done"]);
+        if recorded {
+            let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+            let commit = git(&wt, &["rev-parse", "HEAD"]);
+            store.set_final_commit(&id, &commit, None, "t").unwrap();
+        }
+        next_run(&e, NOTHING);
+        c.call(reply(&id, "go on")).await;
+        until_task(&mut c, &id, TaskState::Ready).await;
+        let card = card_after_start(&e, &id).await;
+        c.call(land(&id, &card.commit)).await;
+        assert!(e.repo.join("out.txt").exists(), "recorded: {recorded}");
+    }
+}
+
+/// srt leaves empty files in the worktree while an agent runs, and a killed one never removes them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_task_doesnt_commit_what_a_killed_sandbox_left() {
+    let e = env("not a recording");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "job")).await).id;
+    until_task(&mut c, &id, TaskState::Failed).await;
+    let wt = e.repo.join(".igris/worktrees").join(&id);
+    for f in [".mcp.json", ".vscode", ".bashrc"] {
+        std::fs::write(wt.join(f), "").unwrap();
+    }
+    std::fs::write(wt.join(".profile"), "the agent's own\n").unwrap();
+    next_run(&e, MORE);
+    c.call(reply(&id, "go on")).await;
+    until_task(&mut c, &id, TaskState::Ready).await;
+    let files = git(
+        &e.repo,
+        &["diff", "--name-only", &e.base, &format!("igris/{id}")],
+    );
+    assert_eq!(files, ".profile\nmore.txt");
+}
+
+/// A core killed while git made the worktree leaves half of it, locked, and the branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_whose_worktree_was_never_finished_can_be_continued() {
+    let e = env("not a recording");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    for half_made in [true, false] {
+        next_run(&e, "not a recording");
+        let id = task_of(&c.call(start(&e.repo, "job")).await).id;
+        until_task(&mut c, &id, TaskState::Failed).await;
+        let wt = e.repo.join(".igris/worktrees").join(&id);
+        git(&e.repo, &["worktree", "lock", wt.to_str().unwrap()]);
+        if !half_made {
+            std::fs::remove_dir_all(&wt).unwrap();
+        }
+        rusqlite::Connection::open(e.cfg.paths.db())
+            .unwrap()
+            .execute("UPDATE tasks SET worktree = NULL, branch = NULL", [])
+            .unwrap();
+        next_run(&e, MORE);
+        c.call(reply(&id, "go on")).await;
+        until_task(&mut c, &id, TaskState::Ready).await;
+    }
+}
+
+/// git outlives a killed core. Were its worktree replaced while it works, it would fail and remove
+/// the new one from under the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_task_waits_for_the_git_that_still_makes_its_worktree() {
+    let e = env("not a recording");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "job")).await).id;
+    until_task(&mut c, &id, TaskState::Failed).await;
+    igris_workspace::discard(&e.repo, &id).unwrap();
+    rusqlite::Connection::open(e.cfg.paths.db())
+        .unwrap()
+        .execute("UPDATE tasks SET worktree = NULL, branch = NULL", [])
+        .unwrap();
+    std::fs::write(e.repo.join(".git/info/attributes"), "README filter=slow\n").unwrap();
+    // Shown as a full path, as behind a wrapper.
+    let mut old = Command::new("git")
+        .arg0("/opt/git/bin/git")
+        .arg("-C")
+        .arg(&e.repo)
+        .args(["-c", "filter.slow.smudge=sleep 2; cat", "worktree", "add"])
+        .args(["-q", "-b", &format!("igris/{id}")])
+        .arg(format!(".igris/worktrees/{id}"))
+        .spawn()
+        .unwrap();
+    let wt = e.repo.join(".igris/worktrees").join(&id);
+    while !wt.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    next_run(&e, MORE);
+    c.call(reply(&id, "go on")).await;
+    until_task(&mut c, &id, TaskState::Ready).await;
+    assert!(old.wait().unwrap().success(), "it was disturbed");
+    assert!(wt.join("more.txt").exists(), "the agent's work is gone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_task_that_cant_land_yet_says_why() {
+    let e = env("not a recording");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "job")).await).id;
+    until_task(&mut c, &id, TaskState::Failed).await;
+    let wt = e.repo.join(".igris/worktrees").join(&id);
+    std::fs::write(wt.join("out.txt"), "done\n").unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "done"]);
+    git(&e.repo, &["checkout", "-q", "--detach"]);
+    next_run(&e, NOTHING);
+    c.call(reply(&id, "go on")).await;
+    until_task(&mut c, &id, TaskState::Ready).await;
+    let log = igris_store::Store::open(&e.cfg.paths.db())
+        .unwrap()
+        .events_since(&id, 0)
+        .unwrap();
+    assert!(
+        log.iter().any(|e| matches!(&e.event,
+            TaskEvent::Note(n) if n.starts_with("No land card yet") && n.contains("branch"))),
+        "{log:#?}"
+    );
+}
+
+/// A continued task that still waits for a slot goes back to how it ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_task_waiting_for_a_slot_can_be_taken_back() {
+    let e = env("not a recording");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "job")).await).id;
+    until_task(&mut c, &id, TaskState::Failed).await;
+    next_run(&e, &a("p1"));
+    for t in ["one", "two"] {
+        let busy = task_of(&c.call(start(&e.repo, t)).await).id;
+        until_task(&mut c, &busy, TaskState::NeedsYou).await;
+    }
+    c.call(reply(&id, "again")).await;
+    until_task(&mut c, &id, TaskState::Queued).await;
+    c.call(ClientMsg::Stop { task: id.clone() }).await;
+    until_task(&mut c, &id, TaskState::Failed).await;
+    c.call(reply(&id, "again")).await;
+    c.call(ClientMsg::Drop { task: id.clone() }).await;
+    until_task(&mut c, &id, TaskState::Dropped).await;
+    assert!(!e.repo.join(".igris/worktrees").join(&id).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landed_or_dropped_task_takes_no_message() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let (_, mut c, landed, card) = ready_task(&e, "landed").await;
+    let (_, _, dropped, _) = ready_task(&e, "dropped").await;
+    c.call(land(&landed, &card.commit)).await;
+    c.call(ClientMsg::Drop {
+        task: dropped.clone(),
+    })
+    .await;
+    for id in [landed, dropped] {
+        let code = c.try_call(reply(&id, "more")).await.unwrap_err();
+        assert_eq!(code, "not_running");
     }
 }
 
@@ -2089,7 +2362,6 @@ async fn stopping_a_task_discards_its_bounded_queue_of_follow_ups() {
     assert_eq!(c.try_call(message()).await.unwrap_err(), "queue_full");
     c.call(ClientMsg::Stop { task: id.clone() }).await;
     until_state(&mut c, TaskState::Stopped).await;
-    assert_eq!(c.try_call(message()).await.unwrap_err(), "not_running");
     let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
     let history = store.events_since(&id, 0).unwrap();
     assert!(history.iter().any(|e| matches!(&e.event,
@@ -2670,4 +2942,84 @@ async fn a_task_stopped_before_its_agent_starts_ends_stopped() {
         let state = timeout(Duration::from_secs(20), ended).await.unwrap();
         assert_eq!(state, TaskState::Stopped, "stopped after {} ms", i * 2);
     }
+}
+
+/// A core that was killed mid-run never removed the task's copy of the Codex sign-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_removes_a_sign_in_copy_a_killed_core_left() {
+    let e = env(NOTHING);
+    e.cfg.paths.ensure().unwrap();
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    let new = igris_store::NewTask {
+        id: "killed-0001".into(),
+        repo: e.repo.clone(),
+        text: "x".into(),
+        mode_guessed: None,
+        mode_sent: Mode::Build,
+        agent: AgentKind::Codex,
+        model: None,
+        tier: None,
+        created_at: "t".into(),
+        parent: None,
+    };
+    store.insert_task(&new).unwrap();
+    store
+        .set_state("killed-0001", TaskState::Running, "t")
+        .unwrap();
+    let config = e.cfg.paths.data.join("tasks/killed-0001/home/.codex");
+    std::fs::create_dir_all(config.join("sessions")).unwrap();
+    std::fs::write(config.join("auth.json"), "a copy").unwrap();
+
+    start_core(&e.cfg).await;
+
+    assert!(!config.join("auth.json").exists());
+    assert!(config.join("sessions").exists());
+}
+
+/// The TUI asks this at every start, so it mustn't grow with the tasks times their cards.
+#[tokio::test(flavor = "multi_thread")]
+async fn watching_every_task_stays_quick_after_thousands_of_them() {
+    let e = env(SLOW);
+    std::fs::create_dir_all(&e.cfg.paths.data).unwrap();
+    let store = igris_store::Store::open(&e.cfg.paths.db()).unwrap();
+    let db = rusqlite::Connection::open(e.cfg.paths.db()).unwrap();
+    db.execute_batch(
+        r#"BEGIN;
+        INSERT INTO repos (id, path) VALUES (1, '/nowhere');
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+        INSERT INTO tasks (id, repo_id, text, mode_sent, agent, state, created_at, updated_at)
+        SELECT printf('task-%06d', i), 1, 'x', 'build', '{"type":"fake"}', 'landed', 't', 't' FROM n;
+        INSERT INTO cards (id, task_id, kind, body, opened_at, answer)
+        SELECT id || ':' || c.column1, id, 'land', '{}', 't', 'allow_once'
+        FROM tasks, (VALUES (1), (2)) AS c;
+        COMMIT;"#,
+    )
+    .unwrap();
+    let open = Card {
+        id: "task-001500:open".into(),
+        task: "task-001500".into(),
+        kind: CardKind::Risk,
+    };
+    let second = Card {
+        id: "task-002500:open".into(),
+        task: "task-002500".into(),
+        kind: CardKind::Risk,
+    };
+    store.open_card(&open, "t").unwrap();
+    store.open_card(&second, "t").unwrap();
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+
+    let from = std::time::Instant::now();
+    c.call(ClientMsg::Subscribe {
+        task: None,
+        since_seq: u64::MAX,
+    })
+    .await;
+    // The `ok` comes first, then what is waiting: each task's open cards, no answered one.
+    let got = [c.recv().await, c.recv().await];
+
+    let took = from.elapsed();
+    assert_eq!(got, [open, second].map(|card| Some(CoreMsg::Card(card))));
+    assert!(took < Duration::from_secs(2), "it took {took:?}");
 }
