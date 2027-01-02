@@ -68,12 +68,15 @@ pub(crate) fn remove_copy(home: &Path) -> io::Result<()> {
 }
 
 /// The task's copy of the sign-in, by its home: gone with its launch or run, however that ends.
-pub(crate) struct Copied(PathBuf);
+pub(crate) struct Copied {
+    home: PathBuf,
+    sign_in: SignIn,
+}
 
 impl Drop for Copied {
     fn drop(&mut self) {
-        if let Err(e) = remove_copy(&self.0) {
-            let home = self.0.display();
+        if let Err(e) = remove_copy(&self.home) {
+            let home = self.home.display();
             eprintln!("IGris could not remove the Codex sign-in copy in {home}: {e}");
         }
     }
@@ -92,12 +95,15 @@ pub(crate) fn prepare(
     let (sign_in, warning) = sign_in(&program, &login)?;
     let home = fresh_home(cfg, &CODEX, task, resumes)?;
     // Before the copy is written, so that a half-written one goes too.
-    let copied = Copied(task_dir(cfg, task).join("home"));
+    let copied = Copied {
+        home: task_dir(cfg, task).join("home"),
+        sign_in,
+    };
     let config = igris_agents::fresh_config(&home, codex::CONFIG, codex::SESSIONS)
         .and_then(|config| {
             let mut copy = config.write(Path::new(codex::LOGIN))?;
             copy.set_permissions(fs::Permissions::from_mode(0o600))?;
-            copy.write_all(sign_in.copy.as_bytes())?;
+            copy.write_all(copied.sign_in.copy.as_bytes())?;
             // What the user tells every Codex, as Claude Code gets their CLAUDE.md.
             match fs::read(login.join("AGENTS.md")) {
                 Ok(told) => config.write(Path::new("AGENTS.md"))?.write_all(&told)?,
@@ -403,7 +409,15 @@ async fn turn(
     } else {
         EXIT_WAIT
     };
-    finish(CODEX.name, &mut g, end, wait, tail).await
+    let (mut outcome, code) = finish(CODEX.name, &mut g, end, wait, tail).await?;
+    // The reason can be anything Codex printed, and it goes to the task's log.
+    if let TurnOutcome::Failed { message } = &mut outcome {
+        *message = codex::why_failed(message);
+        if let Some(copied) = &l.copy {
+            *message = copied.sign_in.hide(message);
+        }
+    }
+    Ok((outcome, code))
 }
 
 #[cfg(test)]
