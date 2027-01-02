@@ -477,6 +477,20 @@ async fn cores_started_together_leave_exactly_one_running() {
     Client::connect(&e.cfg).await;
 }
 
+/// Whatever runtime folder it has: two cores on the same tasks would end each other's agents.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_folder_has_one_core() {
+    let e = env(SLOW);
+    start_core(&e.cfg).await;
+    let mut other = e.cfg.clone();
+    other.paths.runtime = e.cfg.paths.data.with_file_name("run-2");
+    let err = Core::bind(other)
+        .await
+        .err()
+        .expect("a second core started");
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
+}
+
 /// One `permission` line for a fake recording.
 fn perm(
     id: &str,
@@ -1269,6 +1283,40 @@ async fn a_task_whose_worktree_was_never_finished_can_be_continued() {
         c.call(reply(&id, "go on")).await;
         until_task(&mut c, &id, TaskState::Ready).await;
     }
+}
+
+/// git outlives a killed core. Were its worktree replaced while it works, it would fail and remove
+/// the new one from under the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_task_waits_for_the_git_that_still_makes_its_worktree() {
+    let e = env("not a recording");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let id = task_of(&c.call(start(&e.repo, "job")).await).id;
+    until_task(&mut c, &id, TaskState::Failed).await;
+    igris_workspace::discard(&e.repo, &id).unwrap();
+    rusqlite::Connection::open(e.cfg.paths.db())
+        .unwrap()
+        .execute("UPDATE tasks SET worktree = NULL, branch = NULL", [])
+        .unwrap();
+    std::fs::write(e.repo.join(".git/info/attributes"), "README filter=slow\n").unwrap();
+    let mut old = Command::new("git")
+        .arg("-C")
+        .arg(&e.repo)
+        .args(["-c", "filter.slow.smudge=sleep 2; cat", "worktree", "add"])
+        .args(["-q", "-b", &format!("igris/{id}")])
+        .arg(format!(".igris/worktrees/{id}"))
+        .spawn()
+        .unwrap();
+    let wt = e.repo.join(".igris/worktrees").join(&id);
+    while !wt.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    next_run(&e, MORE);
+    c.call(reply(&id, "go on")).await;
+    until_task(&mut c, &id, TaskState::Ready).await;
+    assert!(old.wait().unwrap().success(), "it was disturbed");
+    assert!(wt.join("more.txt").exists(), "the agent's work is gone");
 }
 
 #[tokio::test(flavor = "multi_thread")]

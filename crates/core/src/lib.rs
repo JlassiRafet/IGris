@@ -237,13 +237,14 @@ impl Config {
 pub struct Core {
     listener: UnixListener,
     shared: Arc<engine::Shared>,
-    /// Held for the core's lifetime: one core per runtime folder.
-    _lock: Flock<std::fs::File>,
+    /// Held for the core's lifetime: one core per runtime folder and per data folder.
+    _locks: [Flock<std::fs::File>; 2],
 }
 
 impl Core {
     /// Opens the database (marking tasks left running by a crash `Interrupted`) and binds the
-    /// socket, owner-only. Fails with `AddrInUse` if another core holds the runtime folder.
+    /// socket, owner-only. Fails with `AddrInUse` if another core holds the runtime or the data
+    /// folder.
     pub async fn bind(mut cfg: Config) -> io::Result<Core> {
         cfg.paths.ensure()?;
         if cfg.fake_recording.is_none() {
@@ -251,19 +252,26 @@ impl Core {
         }
         // The lock, not the socket, decides who runs: two cores starting together could
         // otherwise each take the other's half-made socket for a stale one.
-        let lock = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(cfg.paths.runtime.join("core.lock"))?;
-        let lock =
+        let hold = |folder: &std::path::Path, held: &'static str| {
+            let lock = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(folder.join("core.lock"))?;
             Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| match e {
-                Errno::EWOULDBLOCK => {
-                    io::Error::new(io::ErrorKind::AddrInUse, "a core is already running")
-                }
+                Errno::EWOULDBLOCK => io::Error::new(io::ErrorKind::AddrInUse, held),
                 e => e.into(),
-            })?;
+            })
+        };
+        let locks = [
+            hold(&cfg.paths.runtime, "a core is already running")?,
+            // Two on the same tasks would end each other's agents.
+            hold(
+                &cfg.paths.data,
+                "another core, with another runtime folder, already runs these tasks",
+            )?,
+        ];
         let sock = cfg.paths.socket();
         if sock.exists() {
             // Left by a core that died: we hold the lock, and the folder is ours and private.
@@ -275,7 +283,7 @@ impl Core {
         Ok(Core {
             listener,
             shared,
-            _lock: lock,
+            _locks: locks,
         })
     }
 

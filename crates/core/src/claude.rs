@@ -31,6 +31,8 @@ use crate::tools::{Tools, tools};
 /// How long Claude gets to end once stopped before its process group is killed.
 pub(crate) const GRACE: Duration = Duration::from_secs(2);
 pub(crate) const EXIT_WAIT: Duration = Duration::from_secs(10);
+/// How long a continued task waits for the git of an earlier core.
+const OLD_GIT_WAIT: Duration = Duration::from_secs(60);
 /// How often the mailbox is scanned when file notifications are missed.
 const POLL: Duration = Duration::from_millis(200);
 /// How long Claude waits on one call to IGris, about 24 days: the most a JavaScript timer
@@ -92,21 +94,57 @@ pub(crate) fn task_dir(cfg: &Config, task: &str) -> PathBuf {
     cfg.paths.data.join("tasks").join(task)
 }
 
-/// Ends the sandboxes a killed core left at work, before a new agent can get their worktree. Only
-/// a core starts srt with settings from its data folder, and it holds the lock. Blocking.
+/// Ends the sandboxes a killed core left at work, before a new agent can get their worktree. The
+/// caller holds the data folder's lock, so a srt with settings in there is no other core's.
+/// Blocking.
 pub(crate) fn end_leftovers(cfg: &Config) -> io::Result<()> {
-    let ps = std::process::Command::new("/bin/ps")
-        .args(["-axww", "-o", "pgid=,args="])
-        .output()?;
-    let ours = format!("--settings {}/", cfg.paths.data.join("tasks").display());
-    let mut groups: Vec<i32> = String::from_utf8_lossy(&ps.stdout)
-        .lines()
-        .filter(|l| l.contains(&ours))
-        .filter_map(|l| l.split_whitespace().next()?.parse().ok())
+    let tasks = match cfg.paths.data.join("tasks").canonicalize() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        tasks => tasks?,
+    };
+    // As `Srt` starts it: `node <cli.js> --settings <file> -- <program>`, leading its own group.
+    let settings = |args: &str| {
+        let (srt, rest) = args.split_once(" --settings ")?;
+        let (file, _) = rest.split_once(" -- ")?;
+        (srt.starts_with("node ") && srt.ends_with(".js")).then(|| PathBuf::from(file))
+    };
+    let left: Vec<i32> = crate::util::processes()?
+        .into_iter()
+        .filter(|p| p.pid == p.group)
+        .filter(|p| {
+            settings(&p.args).is_some_and(|file| {
+                // Its folder, since the file itself may be gone.
+                let task = file.parent().and_then(|d| d.canonicalize().ok());
+                task.is_some_and(|d| d.starts_with(&tasks))
+            })
+        })
+        .map(|p| p.group)
         .collect();
-    groups.dedup();
-    igris_sandbox::process::end_groups(&groups, GRACE);
+    igris_sandbox::process::end_groups(&left, GRACE);
     Ok(())
+}
+
+/// Waits while the git of a killed core still makes this task's worktree: were it replaced now,
+/// that git would fail and remove the new one from under the agent. Blocking.
+pub(crate) fn wait_for_old_git(task: &str) -> Result<(), String> {
+    let branch = format!(" igris/{task} ");
+    let deadline = std::time::Instant::now() + OLD_GIT_WAIT;
+    loop {
+        let all = crate::util::processes()
+            .map_err(|e| format!("IGris couldn't look for an unfinished git: {e}"))?;
+        let works = |p: &crate::util::Process| {
+            p.args.starts_with("git ")
+                && p.args.contains(" worktree add ")
+                && p.args.contains(&branch)
+        };
+        if !all.iter().any(works) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("git still makes the task's worktree from before; try again later".into());
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 /// After a run: the login link IGris made in the task's config folder is still the same. Its

@@ -454,12 +454,14 @@ async fn run_task(
         let again = reply.is_some();
         let wt = blocking(move || {
             if again {
-                igris_workspace::discard(&repo, &task)?;
+                crate::claude::wait_for_old_git(&task)?;
+                igris_workspace::discard(&repo, &task).map_err(|e| e.to_string())?;
             }
             match base {
                 Some(base) => igris_workspace::create_at(&repo, &task, &base),
                 None => igris_workspace::create(&repo, &task, BaseChoice::LastCommit),
             }
+            .map_err(|e| e.to_string())
         })
         .await?;
         sh.store()
