@@ -297,3 +297,112 @@ fn a_codex_named_by_a_relative_path_entry_is_not_run() {
         absolute.join("codex").canonicalize().unwrap()
     );
 }
+
+/// What Codex 0.175.0 says when the server refuses its sign-in, or when it then tries to renew
+/// the task's copy.
+#[test]
+fn a_refused_sign_in_says_how_to_sign_in_again() {
+    let failed = |message: &str| {
+        let line = serde_json::json!({"type": "turn.failed", "error": {"message": message}});
+        match &parse_line(&line.to_string()).unwrap()[..] {
+            [
+                AgentEvent::TurnEnded {
+                    outcome: TurnOutcome::Failed { message },
+                },
+            ] => message.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    for refused in [
+        "workspace routing discovery unauthorized (401)",
+        "error sending request for url (https://auth.openai.com/oauth/token)",
+        "unexpected status 401 Unauthorized: {}, url: https://chatgpt.com/backend-api/codex/responses",
+        "Your access token could not be refreshed. Please log out and sign in again.",
+    ] {
+        let said = failed(refused);
+        assert!(
+            said.starts_with(refused) && said.contains("`codex login`"),
+            "{said}"
+        );
+    }
+    assert_eq!(failed("out of credits"), "out of credits");
+}
+
+/// What Codex prints can end up in a task's log, the task's own copy of the sign-in in it too.
+#[test]
+fn the_sign_ins_values_are_hidden_also_when_cut_off() {
+    let auth = serde_json::json!({
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "id_token": "idhead.idbody-aaaaaaaaaa.idsign",
+            "access_token": "achead.acbody_aaaaaaaaaa.acsign",
+            "refresh_token": "never-copied",
+            "account_id": "0b0e9a34-1111-2222-3333-444455556666",
+        },
+    });
+    let sign_in = codex::sign_in(&auth.to_string()).unwrap();
+    let said = sign_in.hide(
+        "body_aaaaaaaaaa.acsign\",\"id_token\":\"idhead.idbody-aaaaaaaaaa.idsign\", \
+         0b0e9a34-1111-2222-3333-444455556666 (os error 2) at /usr/lib/codex-0.175.0",
+    );
+    assert_eq!(
+        said,
+        "[hidden]\",\"id_token\":\"[hidden]\", [hidden] (os error 2) at /usr/lib/codex-0.175.0"
+    );
+}
+
+/// A real token is longer than a message may be, so the cut falls inside it and the advice follows.
+#[test]
+fn a_long_token_in_a_refusal_is_hidden() {
+    let digits = |from: u32| {
+        (from..from + 200)
+            .map(|i| i.to_string())
+            .collect::<String>()
+    };
+    let token = [digits(1000), digits(2000), digits(3000)].join(".");
+    let auth = serde_json::json!({
+        "auth_mode": "chatgpt",
+        "tokens": {"id_token": "a.b.c", "access_token": token, "refresh_token": "r"},
+    });
+    let sign_in = codex::sign_in(&auth.to_string()).unwrap();
+    for message in [
+        format!("401 Unauthorized for token {token}"),
+        format!("401 Unauthorized for token {}...", &token[..300]),
+        format!("401 Unauthorized for token_{token}_x"),
+    ] {
+        let said = sign_in.hide(&codex::why_failed(&message));
+        assert!(!said.contains("1001100210031004"), "{said}");
+        assert!(!said.contains("2001200220032004"), "{said}");
+        assert!(said.contains("`codex login`"), "{said}");
+    }
+}
+
+/// The reason goes through `why_failed` twice: as Codex gives it, and when the run is over.
+#[test]
+fn the_advice_to_sign_in_again_is_kept_and_reads_well() {
+    let twice = |m: &str| codex::why_failed(&codex::why_failed(m));
+    let late = twice(&format!("{} unauthorized", "x ".repeat(600)));
+    assert!(late.ends_with("run `codex login`"), "{late}");
+    assert_eq!(
+        twice("Please sign in again."),
+        "Please sign in again. Your Codex sign-in was refused; run `codex login`"
+    );
+}
+
+/// A mise or asdf shim is one program for every tool: run by its own path, it isn't Codex.
+#[test]
+fn a_shim_on_path_gives_way_to_codex_itself() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    program(&root.join("usr/mise"), b"\x7fELF");
+    fs::create_dir(root.join("shims")).unwrap();
+    symlink(root.join("usr/mise"), root.join("shims/codex")).unwrap();
+    program(&root.join("real/codex"), b"\x7fELF");
+    let find = |dirs: &[&str]| {
+        let path = std::env::join_paths(dirs.iter().map(|d| root.join(d))).unwrap();
+        codex::locate(None, Some(&path))
+    };
+    assert_eq!(find(&["shims", "real"]).unwrap(), root.join("real/codex"));
+    let only = find(&["shims"]).unwrap_err().to_string();
+    assert!(only.contains("IGRIS_CODEX"), "{only}");
+}

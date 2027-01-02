@@ -150,10 +150,26 @@ fn checks(h: &Host) -> Vec<Check> {
             "IGris lands work with `git merge-tree --write-tree`, new in git 2.38.",
         ),
         runtime(h),
-        claude_code(h),
-        sign_in(h),
-        codex_check(h),
     ]);
+    let (claude, codex) = (claude_code(h), codex_check(h));
+    // One agent is enough: without Claude Code nothing is broken once Codex can run.
+    let home = h.home.as_deref().map(PathBuf::from).unwrap_or_default();
+    let absent = claude::locate(h.igris_claude.as_deref(), &home, h.path.as_deref());
+    if matches!(absent, Err(AgentError::NotFound(_))) && matches!(codex.outcome, Outcome::Pass(_)) {
+        let why = match &h.igris_claude {
+            Some(named) => format!("IGRIS_CLAUDE names {}, which isn't there", named.display()),
+            None => "it wasn't found; install it, or set IGRIS_CLAUDE".into(),
+        };
+        out.push(Check {
+            outcome: Outcome::NotChecked(clean(&format!(
+                "further: {why} (only tasks for Claude Code need it)"
+            ))),
+            ..claude
+        });
+    } else {
+        out.extend([claude, sign_in(h)]);
+    }
+    out.push(codex);
     out
 }
 
@@ -681,8 +697,15 @@ fn codex_check(h: &Host) -> Check {
         codex::supported(&v).map_err(|why| format!("further: {}", clean(&why)))?;
         // IGris never opens the file here: Codex says what kind of sign-in it holds.
         if !chatgpt_sign_in(h, &bin) {
+            let in_file = (h.codex.as_ref()).is_some_and(|d| d.join(codex::LOGIN).exists());
+            let keyring = if in_file {
+                ""
+            } else {
+                ". If Codex keeps it in your keyring, first set cli_auth_credentials_store = \
+                 \"file\" in its config.toml"
+            };
             return Err(format!(
-                "further: Codex {v} isn't signed in with ChatGPT; run `codex login`"
+                "further: Codex {v} isn't signed in with ChatGPT; run `codex login`{keyring}"
             ));
         }
         let tested = if v == codex::TESTED_VERSION {

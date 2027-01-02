@@ -769,6 +769,11 @@ fn codex_is_a_tick_once_it_can_run_and_never_a_cross() {
         &out,
         "- Codex: not checked further: Codex 0.175.0 isn't signed in",
     );
+    assert!(
+        line(&out, "- Codex").contains("cli_auth_credentials_store"),
+        "a sign-in in the keyring: {out}"
+    );
+    line(&out, "✗ Claude Code wasn't found");
     fs::create_dir(&home).unwrap();
     fs::write(home.join("auth.json"), "secret").unwrap();
     let (_, out) = h.doctor(&env);
@@ -776,6 +781,13 @@ fn codex_is_a_tick_once_it_can_run_and_never_a_cross() {
         line(&out, "✓ Codex"),
         format!("✓ Codex: 0.175.0 ({}), signed in", codex.display())
     );
+    // One agent is enough: without Claude Code nothing is broken.
+    line(
+        &out,
+        "- Claude Code: not checked further: it wasn't found; install it, or set IGRIS_CLAUDE",
+    );
+    assert!(!out.contains("Claude sign-in"), "{out}");
+    assert!(!out.contains("✗ Claude"), "{out}");
     assert!(!out.contains("secret"));
     fs::write(home.join("auth.json"), r#"{"auth_mode":"apikey"}"#).unwrap();
     let (_, out) = h.doctor(&env);

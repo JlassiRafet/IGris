@@ -1039,11 +1039,29 @@ fn a_codex_turn_that_fails_or_a_codex_that_dies_never_commits() {
         ),
         ("echo why it broke >&2; exit 0", "why it broke"),
         (&format!("{end}; exit 17"), "exit status: 17"),
+        (
+            "echo a flag it refuses >&2; exit 2",
+            "exit status: 2: a flag it refuses",
+        ),
+        (
+            r#"echo '{"type":"turn.failed","error":{"message":""}}'; echo why >&2; exit 1"#,
+            "exit status: 1: why",
+        ),
+        (
+            "echo 'unexpected status 401 Unauthorized' >&2; exit 1",
+            "run `codex login`",
+        ),
+        (r#"cat "$CODEX_HOME/auth.json" >&2; exit 1"#, "[hidden]"),
+        (r#"cat "$CODEX_HOME/auth.json" >&2; exit 0"#, "[hidden]"),
     ] {
         let env = common::env("");
         let seen = run_codex(&env, srt, &CODEX.replace(end, last), 240, 1, |_, _| {});
         at(&seen, reason);
         assert_eq!(seen.last().map(String::as_str), Some("failed"), "{seen:#?}");
+        let auth = fs::read(env.dir.path().join("login/auth.json")).unwrap();
+        let auth: serde_json::Value = serde_json::from_slice(&auth).unwrap();
+        let token = auth["tokens"]["access_token"].as_str().unwrap();
+        assert!(!seen.iter().any(|l| l.contains(token)), "{last}");
         let refs = [
             "for-each-ref",
             "--format=%(objectname)",
