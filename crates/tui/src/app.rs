@@ -199,6 +199,8 @@ pub struct Model {
     pub pick: Option<Button>,
     /// The first row shown of the focused card's text, when it is too long to show whole.
     pub card_top: usize,
+    /// The letters just typed on the focused card: answers so far, or the start of a message.
+    letters: String,
     pub overlay: Option<Overlay>,
     pub quit: Option<QuitDialog>,
     /// "Quit and stop the core" was sent; the TUI quits when the core hangs up.
@@ -247,6 +249,7 @@ impl Model {
             focus: Focus::Input,
             pick: None,
             card_top: 0,
+            letters: String::new(),
             overlay: None,
             quit: None,
             stopping: false,
@@ -393,6 +396,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Option<Cmd> {
     // Each card is read from its first line.
     if m.focus != before {
         m.card_top = 0;
+        m.letters.clear();
     }
     // Reviewing a request on Home should show the requesting task's log, also when that task
     // is listed only after its card came.
@@ -418,6 +422,15 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
     match msg {
         Msg::Signal(n) => return Some(Cmd::Exit(Exit::Signal(n))),
         Msg::InputLost => return Some(Cmd::Exit(Exit::InputLost)),
+        // Nothing of the screen shows, so nothing on it is answered or typed: Ctrl+C leaves.
+        Msg::Term(Event::Key(KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            ..
+        })) if view::too_small(m.size) => return Some(Cmd::Exit(Exit::Quit)),
+        Msg::Term(Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) if view::too_small(m.size) => {
+        }
         Msg::Term(Event::Key(k)) if k.kind == KeyEventKind::Press => return key(m, k),
         Msg::Term(Event::Paste(s)) => {
             // Pasted text is typed text, never keys; control characters don't reach the screen.
@@ -428,8 +441,9 @@ fn step(m: &mut Model, msg: Msg) -> Option<Cmd> {
                 .collect();
             m.input.insert_str(s);
             m.hint = None;
-            if m.focus == Focus::Tasks {
+            if m.focus != Focus::Input {
                 m.focus = Focus::Input;
+                m.pick = None;
             }
         }
         Msg::Term(Event::Resize(w, h)) => {
@@ -847,6 +861,7 @@ fn card_key(m: &mut Model, id: &str, k: KeyEvent) -> Option<Cmd> {
     let target = shown[at].owned();
     let task = shown[at].task().to_owned();
     let pos = m.pick.and_then(|p| buttons.iter().position(|b| *b == p));
+    let letters = std::mem::take(&mut m.letters);
     match k.code {
         KeyCode::Esc => {
             m.focus = Focus::Input;
@@ -905,12 +920,22 @@ fn card_key(m: &mut Model, id: &str, k: KeyEvent) -> Option<Cmd> {
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
-            if let Some(b) = buttons.iter().find(|b| b.key() == c) {
-                m.pick = Some(*b);
+            if Button::KEYS.contains(c) && letters.len() < 2 {
+                m.pick = buttons.iter().find(|b| b.key() == c).copied();
+                m.letters = letters + c.encode_utf8(&mut [0; 4]);
+            } else {
+                // No card's answer, or a third letter in a row: they are a message's.
+                m.focus = Focus::Input;
+                m.pick = None;
+                m.input.insert_str(letters);
+                return key(m, k);
             }
         }
         KeyCode::Enter => {
             let b = m.pick.take()?;
+            if m.linked {
+                m.notice = None;
+            }
             return cards::act(m, target, b);
         }
         _ => {}
@@ -1015,13 +1040,20 @@ pub fn next_waiting_tab(m: &Model) -> Option<TaskId> {
 }
 
 /// Focuses the shown tab's next card. After a task's last one it goes on to the next task that
-/// has a card, and with none elsewhere back to the first. It picks nothing.
+/// has a card, and with none elsewhere back to the first. An agent that waits comes before finished
+/// work. It picks nothing.
 fn next_card(m: &mut Model) -> Option<Cmd> {
     let shown = cards::visible(m);
     let lead = cards::lead(m, &shown);
     let ids: Vec<String> = shown.iter().map(|c| c.id()).collect();
     let next = match &m.focus {
         Focus::Card(id) => ids.iter().position(|i| i == id).map_or(0, |i| i + 1),
+        Focus::Input | Focus::Tasks if shown.get(lead).is_some_and(|c| !c.holds_an_agent()) => {
+            shown
+                .iter()
+                .position(|c| c.holds_an_agent())
+                .unwrap_or(lead)
+        }
         Focus::Input | Focus::Tasks => lead,
     };
     let (to, cmd) = match (ids.get(next), next_waiting_tab(m)) {
@@ -1641,6 +1673,82 @@ pub mod tests {
         );
         // The pick is used up: a second Enter sends nothing more.
         assert_eq!(key(&mut m, KeyCode::Enter), None);
+    }
+
+    #[test]
+    fn a_message_typed_on_a_focused_card_reaches_the_input_and_answers_nothing() {
+        for (card, words) in [
+            (perm_card("t-1", 1), "fix the test file"),
+            (perm_card("t-1", 1), "add a test"),
+            (perm_card("t-1", 1), "draft"),
+            (land_card("t-1", &[], 3), "write a util"),
+            (land_card("t-1", &[], 3), "land the rest later"),
+        ] {
+            let mut m = with_cards(vec![card]);
+            ctrl(&mut m, 'n');
+            typed(&mut m, words);
+            assert_eq!(text(&m), words);
+            assert_eq!((&m.focus, m.pick), (&Focus::Input, None), "{words}");
+        }
+        // A second letter is a change of mind, and a pasted text is never an answer.
+        let mut m = with_cards(vec![perm_card("t-1", 1)]);
+        ctrl(&mut m, 'n');
+        typed(&mut m, "ad");
+        assert_eq!(m.pick, Some(Button::Deny));
+        update(&mut m, Msg::Term(Event::Paste("a fix".into())));
+        assert_eq!(text(&m), "a fix");
+        assert_eq!((&m.focus, m.pick), (&Focus::Input, None));
+        // What was typed before an arrow key was no message.
+        ctrl(&mut m, 'n');
+        key(&mut m, KeyCode::Char('a'));
+        key(&mut m, KeyCode::Right);
+        typed(&mut m, " too");
+        assert_eq!(text(&m), "a fix too");
+    }
+
+    #[test]
+    fn keys_and_clicks_do_nothing_in_a_window_too_small_to_show_what_they_do() {
+        for size in [(79, 24), (80, 16)] {
+            let mut m = with_cards(vec![land_card("t-1", &[], 3)]);
+            ctrl(&mut m, 'n');
+            key(&mut m, KeyCode::Char('l'));
+            m.size = size;
+            assert_eq!(key(&mut m, KeyCode::Enter), None);
+            assert_eq!(click(&mut m, 12), None);
+            update(&mut m, Msg::Term(Event::Paste("x".into())));
+            assert_eq!(text(&m), "");
+            // The way out it names: the tasks go on.
+            assert_eq!(ctrl(&mut m, 'c'), Some(Cmd::Exit(Exit::Quit)));
+            m.size = (80, 24);
+            assert_eq!(m.pick, Some(Button::Land), "as it was");
+        }
+    }
+
+    #[test]
+    fn a_new_answer_clears_what_was_said_about_the_last() {
+        let mut m = with_cards(vec![land_card("t-1", &[], 3)]);
+        m.linked = true;
+        m.notice = Some("That land card is out of date.".into());
+        ctrl(&mut m, 'n');
+        key(&mut m, KeyCode::Char('l'));
+        assert!(key(&mut m, KeyCode::Enter).is_some());
+        assert_eq!(m.notice, None);
+    }
+
+    #[test]
+    fn ctrl_n_goes_to_an_agent_that_waits_before_finished_work() {
+        let mut m = model();
+        let tasks = [("a-1", TaskState::Ready), ("b-2", TaskState::NeedsYou)];
+        let tasks = tasks.map(|(id, state)| summary(id, state, None, 0));
+        update(&mut m, Msg::Tasks(tasks.to_vec()));
+        for c in [land_card("a-1", &[], 3), perm_card("b-2", 1)] {
+            update(&mut m, Msg::from(CoreMsg::Card(c)));
+        }
+        m.selected = Some("a-1".into());
+        ctrl(&mut m, 'n');
+        assert_eq!(m.focus, Focus::Card("b-2:1".into()));
+        ctrl(&mut m, 'n');
+        assert_eq!(m.focus, Focus::Card("a-1:9".into()));
     }
 
     #[test]
