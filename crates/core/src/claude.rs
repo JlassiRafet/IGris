@@ -102,17 +102,11 @@ pub(crate) fn end_leftovers(cfg: &Config) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         tasks => tasks?,
     };
-    // As `Srt` starts it: `node <cli.js> --settings <file> -- <program>`, leading its own group.
-    let settings = |args: &str| {
-        let (srt, rest) = args.split_once(" --settings ")?;
-        let (file, _) = rest.split_once(" -- ")?;
-        (srt.starts_with("node ") && srt.ends_with(".js")).then(|| PathBuf::from(file))
-    };
     let left: Vec<i32> = crate::util::processes()?
         .into_iter()
         .filter(|p| p.pid == p.group)
         .filter(|p| {
-            settings(&p.args).is_some_and(|file| {
+            settings_of(&p.args).is_some_and(|file| {
                 // Its folder, since the file itself may be gone.
                 let task = file.parent().and_then(|d| d.canonicalize().ok());
                 task.is_some_and(|d| d.starts_with(&tasks))
@@ -124,6 +118,17 @@ pub(crate) fn end_leftovers(cfg: &Config) -> io::Result<()> {
     Ok(())
 }
 
+/// The settings file of a srt as `Srt` starts it: `node <cli.js> --settings <file> -- <program>`.
+/// A `node` behind a shim shows as its full path. A shell or an editor with such a line in its
+/// arguments is no srt.
+fn settings_of(args: &str) -> Option<&Path> {
+    let (srt, rest) = args.split_once(" --settings ")?;
+    let (file, _) = rest.split_once(" -- ")?;
+    let (node, _) = srt.strip_suffix(".js")?.rsplit_once(" /")?;
+    let named = node.starts_with('/') && node.ends_with("/node") && !node.contains(" -");
+    (node == "node" || named).then(|| Path::new(file))
+}
+
 /// Waits while the git of a killed core still makes this task's worktree: were it replaced now,
 /// that git would fail and remove the new one from under the agent. Blocking.
 pub(crate) fn wait_for_old_git(task: &str) -> Result<(), String> {
@@ -133,9 +138,7 @@ pub(crate) fn wait_for_old_git(task: &str) -> Result<(), String> {
         let all = crate::util::processes()
             .map_err(|e| format!("IGris couldn't look for an unfinished git: {e}"))?;
         let works = |p: &crate::util::Process| {
-            p.args.starts_with("git ")
-                && p.args.contains(" worktree add ")
-                && p.args.contains(&branch)
+            p.args.contains(" worktree add ") && p.args.contains(&branch)
         };
         if !all.iter().any(works) {
             return Ok(());
@@ -1208,6 +1211,34 @@ mod tests {
     use igris_contracts::BaseChoice;
 
     use super::*;
+
+    #[test]
+    fn an_old_srt_is_told_from_what_only_names_one() {
+        let rest = "/d/my data/srt/dist/cli.js --settings /d/tasks/t/srt.json -- claude -p";
+        for srt in [
+            "node",
+            "/usr/bin/node",
+            "/home/me/my tools/node/26.15.0/bin/node",
+            "/bin/sh /home/me/bin/node",
+        ] {
+            let file = settings_of_line(srt, rest);
+            assert_eq!(file.as_deref(), Some("/d/tasks/t/srt.json"), "{srt}");
+        }
+        for other in [
+            "grep",
+            "/usr/bin/grep",
+            "vim",
+            "bash -c node",
+            "/bin/bash -c /usr/bin/node",
+            "bash -c sleep 9; /usr/bin/node",
+        ] {
+            assert_eq!(settings_of_line(other, rest), None, "{other}");
+        }
+    }
+
+    fn settings_of_line(program: &str, rest: &str) -> Option<String> {
+        settings_of(&format!("{program} {rest}")).map(|f| f.display().to_string())
+    }
     use crate::Paths;
 
     const STAND_IN: &str = r#"#!/bin/bash

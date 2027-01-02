@@ -1,4 +1,5 @@
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -1300,7 +1301,9 @@ async fn a_continued_task_waits_for_the_git_that_still_makes_its_worktree() {
         .execute("UPDATE tasks SET worktree = NULL, branch = NULL", [])
         .unwrap();
     std::fs::write(e.repo.join(".git/info/attributes"), "README filter=slow\n").unwrap();
+    // Shown as a full path, as behind a wrapper.
     let mut old = Command::new("git")
+        .arg0("/opt/git/bin/git")
         .arg("-C")
         .arg(&e.repo)
         .args(["-c", "filter.slow.smudge=sleep 2; cat", "worktree", "add"])

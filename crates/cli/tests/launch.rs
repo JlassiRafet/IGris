@@ -811,7 +811,36 @@ echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
 #[test]
 fn the_next_core_ends_the_agent_a_killed_core_left() {
     let Some(srt) = srt_here() else { return };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    the_next_core_ends_the_agent(srt, &common::env(""), path);
+}
+
+/// The `node` of mise and the like is a program that turns into the real one by its full path,
+/// and that path is then all that `ps` shows.
+#[test]
+fn the_next_core_ends_the_agent_of_a_node_behind_a_shim() {
+    let Some(srt) = srt_here() else { return };
     let env = common::env("");
+    let shims = env.dir.path().join("shims");
+    let real = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    fs::create_dir(&shims).unwrap();
+    fs::write(
+        shims.join("node"),
+        format!("#!/bin/sh\nexec '{}' \"$@\"\n", real.trim()),
+    )
+    .unwrap();
+    fs::set_permissions(shims.join("node"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = std::ffi::OsString::from(&shims);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    the_next_core_ends_the_agent(srt, &env, path);
+}
+
+fn the_next_core_ends_the_agent(srt: &Path, env: &common::Env, path: std::ffi::OsString) {
     // Bounded, so an agent left behind by a failing run ends by itself.
     let script = r#"#!/bin/bash
 if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
@@ -822,33 +851,26 @@ for i in {1..600}; do echo . >> alive; sleep 0.05; done
 "#;
     let run = env.dir.path().join("run");
     let mut left = None;
-    observe_claude_task(
-        &env,
-        srt,
-        std::env::var_os("PATH").unwrap_or_default(),
-        &run,
-        script,
-        |msg, _| {
-            let CoreMsg::Event {
-                task,
-                event: TaskEvent::Agent(AgentEvent::Started { .. }),
-                ..
-            } = msg
-            else {
-                return;
-            };
-            let worktree = env.repo.join(".igris/worktrees").join(task);
-            let t = Instant::now();
-            while !worktree.join("alive").exists() {
-                assert!(t.elapsed() < Duration::from_secs(10), "no agent at work");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let pid = fs::read_to_string(env.dir.path().join("core.pid")).unwrap();
-            let killed = Command::new("kill").arg("-KILL").arg(pid).status().unwrap();
-            assert!(killed.success());
-            left = Some(worktree);
-        },
-    );
+    observe_claude_task(env, srt, path, &run, script, |msg, _| {
+        let CoreMsg::Event {
+            task,
+            event: TaskEvent::Agent(AgentEvent::Started { .. }),
+            ..
+        } = msg
+        else {
+            return;
+        };
+        let worktree = env.repo.join(".igris/worktrees").join(task);
+        let t = Instant::now();
+        while !worktree.join("alive").exists() {
+            assert!(t.elapsed() < Duration::from_secs(10), "no agent at work");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = fs::read_to_string(env.dir.path().join("core.pid")).unwrap();
+        let killed = Command::new("kill").arg("-KILL").arg(pid).status().unwrap();
+        assert!(killed.success());
+        left = Some(worktree);
+    });
     let left = left.expect("the agent never started");
     let size = || fs::metadata(left.join("alive")).unwrap().len();
     let before = size();
