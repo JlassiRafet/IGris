@@ -48,14 +48,20 @@ pub(crate) const SHOWN: Style = Style::new()
 /// A hint: its key and what that does.
 type Keys<'a> = (&'a str, &'a str);
 
+/// A window in which none of the screen is drawn.
+pub fn too_small(size: (u16, u16)) -> bool {
+    size.0 < MIN.0 || size.1 < MIN.1
+}
+
 pub fn view(m: &Model, f: &mut Frame) {
     let area = f.area();
-    if area.width < MIN.0 || area.height < MIN.1 {
+    if too_small((area.width, area.height)) {
         let text = format!(
-            "IGris needs a window of at least {}×{}.\nThis one is {}×{}.",
+            "IGris needs a window of at least {}×{}.\nThis one is {}×{}.\n\
+             Ctrl+C leaves; your tasks go on.",
             MIN.0, MIN.1, area.width, area.height
         );
-        let [mid] = Layout::vertical([Constraint::Length(2)])
+        let [mid] = Layout::vertical([Constraint::Length(3)])
             .flex(Flex::Center)
             .areas(area);
         f.render_widget(Paragraph::new(text).alignment(Alignment::Center), mid);

@@ -49,6 +49,11 @@ impl Shown<'_> {
             Shown::Nothing(t) => t,
         }
     }
+
+    /// Whether an agent stands still until this card is answered.
+    pub fn holds_an_agent(&self) -> bool {
+        matches!(self, Shown::Core(c) if matches!(c.kind, CardKind::Permission(_)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +76,9 @@ pub enum Button {
 const FIX: &str = "Fix what makes the check fail.";
 
 impl Button {
+    /// Every key that answers some card.
+    pub const KEYS: &str = "atdclfvr";
+
     pub fn label(self) -> &'static str {
         match self {
             Button::AllowOnce => "Allow once",
@@ -109,7 +117,7 @@ pub fn visible(m: &Model) -> Vec<Shown<'_>> {
     shown(m, |task| m.active.as_deref().is_none_or(|a| a == task))
 }
 
-/// Of the `visible` cards, the one that shows before any has focus, and the one Ctrl+N goes to:
+/// Of the `visible` cards, the one that shows before any has focus:
 /// on Home the selected task's, so it belongs to the details beside it; else the longest open.
 pub fn lead(m: &Model, visible: &[Shown]) -> usize {
     let selected = m.active.is_none().then(|| m.selected_task()).flatten();
@@ -560,6 +568,26 @@ mod tests {
         s.chars().any(|c| {
             c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
+    }
+
+    #[test]
+    fn the_answer_keys_are_all_listed() {
+        use Button::*;
+        let all = [
+            AllowOnce,
+            AllowForTask,
+            Deny,
+            Cancel,
+            Land,
+            LandAnyway,
+            Drop,
+            Fix,
+            ViewDiff,
+            Review,
+            Resolve,
+            Approve,
+        ];
+        assert!(all.iter().all(|b| Button::KEYS.contains(b.key())));
     }
 
     #[test]
