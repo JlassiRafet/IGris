@@ -553,6 +553,21 @@ const SRT_STAND_INS: &[&str] = &[
     ".claude/agents",
 ];
 
+/// Removes the stand-ins a killed srt left in the worktree: the next one takes them for the
+/// task's, and they would be committed. Those are empty and in no commit; the agent can't make
+/// files with these names.
+pub fn remove_stand_ins(wt: &Path) -> Result<()> {
+    let root = Root::open(wt)?;
+    let tracked = wt_git_ok(wt, &[&["ls-files", "-z", "--"][..], SRT_STAND_INS].concat())?;
+    for name in SRT_STAND_INS {
+        let left = fs::symlink_metadata(wt.join(name)).is_ok_and(|m| m.is_file() && m.len() == 0);
+        if left && !tracked.split('\0').any(|t| t == *name) {
+            root.remove_file(Path::new(name))?;
+        }
+    }
+    Ok(())
+}
+
 /// Gives the task its own git (D128, D135) at `store` (in the task home, where the sandbox's
 /// `GIT_DIR` points): a repo holding only the history of the task's base commit, on branch
 /// `igris/<task>`, with the worktree as its work tree, an index matching the base, and no
@@ -1419,6 +1434,26 @@ pub fn remove(repo: &Path, task: &str) -> Result<()> {
     Root::open(&top.join(WORKTREES))?.remove_dir_all(Path::new(task))?;
     let _lock = worktree_lock();
     git(&top, &["worktree", "prune"])?;
+    Ok(())
+}
+
+/// Clears what a [`create_at`] that was cut off left of a task's worktree and its branch, so it
+/// can be made again. Only for a task no agent has run in.
+pub fn discard(repo: &Path, task: &str) -> Result<()> {
+    check_task_id(task)?;
+    let top = toplevel(repo)?;
+    let rel = format!("{WORKTREES}/{task}");
+    // git locks a worktree while it makes it, and keeps its record then.
+    let _ = raw(&top, &["worktree", "unlock", &rel])?;
+    if top.join(&rel).exists() {
+        remove(repo, task)?;
+    } else {
+        git(&top, &["worktree", "prune"])?;
+    }
+    let branch = format!("igris/{task}");
+    if !git(&top, &["branch", "--list", &branch])?.is_empty() {
+        git(&top, &["branch", "-q", "-D", &branch])?;
+    }
     Ok(())
 }
 

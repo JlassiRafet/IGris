@@ -4,7 +4,7 @@
 
 IGris is a local-first command center for coding agents, written in Rust. It runs, watches and reviews agents such as Claude Code, Codex and ACP-compatible agents from one terminal interface.
 
-> **Status: pre-alpha.** Version 0.5.0 runs Claude Code on Linux inside each task's sandbox, lets it hand parts of a task to child tasks, runs your own check on the merge, and lands its work locally on your yes. A built-in fake agent still runs anywhere, without tokens.
+> **Status: pre-alpha.** Version 0.5.0 runs Claude Code on Linux inside each task's sandbox, lets it hand parts of a task to child tasks, runs your own check on the merge, and lands its work locally on your yes. A built-in fake agent still runs anywhere, without tokens. `main` also runs [Codex](#running-codex), not yet released.
 
 ## What it aims to do
 - **Run each task in its own boundary.** Every agent gets its own git worktree and a per-task sandbox: a private home and temp directories, its task workspace and the system resources it is allowed, and network only to the hosts it needs. Unrelated files, credentials and processes on your machine, and other tasks, are restricted.
@@ -53,7 +53,7 @@ $ cd path/to/your/repo
 $ igris
 ```
 
-`igris` opens a full-screen terminal interface and starts IGris's background core if it isn't running. Type what the agent should do in the input line and press Enter. The task runs Claude Code once it is set up (see [Running Claude Code](#running-claude-code)); otherwise it runs the built-in fake agent, which spends no tokens. Home lists every task with its state; each task also gets a tab with its live log (Ctrl+←/→ or Alt+1…9 switch tabs). A task is called by its title, the first sentence or line of what you typed; where two open tasks look the same, the end of each one's id follows.
+`igris` opens a full-screen terminal interface and starts IGris's background core if it isn't running. Type what the agent should do in the input line and press Enter. The task runs Claude Code or [Codex](#running-codex) once one is set up (see [Running Claude Code](#running-claude-code)); otherwise it runs the built-in fake agent, which spends no tokens. Home lists every task with its state; each task also gets a tab with its live log (Ctrl+←/→ or Alt+1…9 switch tabs). A task is called by its title, the first sentence or line of what you typed; where two open tasks look the same, the end of each one's id follows.
 
 On Home, Tab moves between the input and the task list. In the list, ↑/↓ (or Home/End) select a task and Enter opens it; Tab in a task goes back to the list. Clicking a task selects it too, and the mouse wheel over the list moves the selection. In a window at least 110 columns wide, each task has two rows: its title and state, then its agent, its time and, while its land card is open, the size of its change (`+added -removed`), and an empty row sets tasks apart while all of them fit. The selected task is a solid block and has a pane beside the list, with its title, the id its branch `igris/<id>` is named after, and two tabs: **Activity**, its log, and **Diff**, the changes its land card would land, file by file. In the list ←/→ switch between them, as does a click on a tab, and PgUp/PgDn or the mouse wheel over the pane scroll what it shows. Typing in the list goes to the input, so you can always start a new task.
 
@@ -61,13 +61,15 @@ One accent colour, your terminal's magenta, marks what has focus or is shown: th
 
 In a running task's tab, type a follow-up and press Enter. The core queues up to 16 messages in order. Each starts a new turn in the same session after the previous turn succeeds. The task log records when a message is queued and when its turn starts. Stopping the task discards any waiting messages.
 
-When the task is Ready, type a reply in its tab to continue it: answer the agent's question, or ask for a change after reading the diff. Claude Code picks up the same conversation in the same worktree, and a new land card shows the whole change. If the reply fails or you stop it, the task is Ready again with the commit it had.
+When the task is Ready, type a reply in its tab to continue it: answer the agent's question, or ask for a change after reading the diff. The agent picks up the same conversation in the same worktree, and a new land card shows the whole change. If the reply fails or you stop it, the task is Ready again with the commit it had.
+
+A task that failed, that you stopped, or that was cut off when the core ended isn't lost: open it and send a message, such as "go on". It continues in the same worktree with what was done so far, and in the same conversation if the agent had begun one; otherwise it gets the task's text again with your message.
 
 The agent works in its own git worktree under `.igris/worktrees/` (which IGris adds to `.git/info/exclude`), and IGris commits its change to a new branch. Your checkout is left as it was until you land.
 
 **Child tasks.** Claude Code can hand separate parts of a task to other agents that work at the same time; ask for it, or let it decide. Each part becomes a child task with its own worktree, sandbox and log, which Home shows as `working · for <parent task>`. A child starts from the commit its parent started from. When it is done, the parent's agent gets its report and a patch, applies what it wants, and answers for the whole: a child never lands by itself, and you review one change, the parent's. Children's permission requests come to you like any other. A task can start up to 8 children, and a child can't start its own. Children still at work when their parent's run ends are stopped, and finished ones close when the parent lands or is dropped; the unfinished files of a stopped or failed child go then too.
 
-Two agents work at a time and more wait their turn; one that waits for its child leaves its place to it.
+Two agents of each kind work at a time and more wait their turn; one that waits for its child leaves its place to it.
 
 **Don't run git inside a task's worktree.** Its files are the agent's, and an agent can leave a repo there whose settings run commands when you run git in that folder. IGris's own git never reads them, and after each run IGris removes the repos it finds, but that is best effort. Look at a task's changes through IGris (or `git log -p igris/<task>` in your own checkout), and consider `git config --global safe.bareRepository explicit`.
 
@@ -154,7 +156,19 @@ Anywhere else, `/model` says why Claude Code isn't offered, and new tasks run th
 
 Inside the sandbox Claude Code can write only to its task's worktree and its own private home, and reach only api.anthropic.com, claude.ai and platform.claude.com. It edits files in its worktree and runs commands, such as your build and tests, without asking: the sandbox, not a card, limits what a command can reach, and the diff you review before anything lands shows what changed in the worktree. The rest comes to you as a card, such as editing a file outside the worktree, or changing files Claude Code protects, such as `.git` and `.claude`. The sandbox's own limits hold even after you allow one: a repo's `.claude` folder stays read-only. Before each launch IGris checks the task's sandbox with its own probe: if the sandbox can't be set up or the check fails, Claude Code doesn't start and the task says why. A Claude Code task uses your own Claude plan or account.
 
-Claude Code currently runs in Build mode. The fake agent also offers Plan, Ask, and Review for read-only demos.
+Claude Code and Codex currently run in Build mode. The fake agent also offers Plan, Ask, and Review for read-only demos.
+
+## Running Codex
+IGris also runs Codex, on Linux, in the same sandbox and with the same check before each launch. It was tested with Codex 0.175.0; a newer version runs, marked "tested with 0.175.0".
+
+1. **Install Codex and sign in with ChatGPT**: run `codex login`. An OpenAI API key doesn't work in this version. IGris uses the sign-in in `$CODEX_HOME`, or `~/.codex` by default, and looks for Codex at `$IGRIS_CODEX`, then on your `PATH`.
+2. **Pick it**: type `/model` in `igris`, press Enter and choose Codex. Claude Code stays the default when both are there. `igris doctor` says whether Codex can run.
+
+What differs from Claude Code:
+
+- **It never asks for permission.** Codex can't ask while it works for IGris, so there are no permission cards: what the sandbox doesn't allow just doesn't work. Its writes reach only its worktree and its own private home (elsewhere they fail, or go to a throwaway folder that ends with the run), and it can connect only to chatgpt.com. Its web search is off, because it runs at OpenAI, outside the sandbox. You still review the whole change before it lands.
+- **It can't start child tasks** yet. Codex's own sub-agents work, inside the task's sandbox; the log shows only that Codex waits for them.
+- **Your sign-in.** IGris reads Codex's `auth.json` and gives the task a copy of the run's tokens only: not the token that renews them, nor an API key or any other credential in the file; the copy is deleted when the run ends. When your sign-in has less than 12 hours left, IGris first has your own Codex renew it. If that doesn't work and more than an hour is left, the task starts and its log says so; otherwise it doesn't start. Your Codex settings aren't used, but your `~/.codex/AGENTS.md` is.
 
 ### Ubuntu 24.04 and later
 Ubuntu limits user namespaces through AppArmor, which stops the sandbox until you allow them for bubblewrap. IGris changes nothing on your system, so this step is yours:

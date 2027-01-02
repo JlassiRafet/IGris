@@ -7,6 +7,7 @@
 mod checks;
 mod child;
 mod claude;
+mod codex;
 mod conn;
 mod engine;
 mod land;
@@ -20,6 +21,8 @@ use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use igris_contracts::{AgentError, AgentKind, Mode};
 use igris_sandbox::paths::Root;
@@ -27,6 +30,7 @@ use igris_sandbox::srt;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use tokio::net::UnixListener;
+use tokio::signal::unix::{SignalKind, signal};
 
 pub use igris_sandbox::srt::Os;
 pub use paths::Paths;
@@ -40,9 +44,9 @@ pub const REMEMBERED: &str = "Allowed again by your earlier \"allow for this tas
 
 /// Where an agent's tasks run, in the words the screens show. One place, so the words change
 /// when the sandbox arrives (M4) and never stay as fixed text in a client.
-pub fn runs_where(agent: &igris_contracts::AgentKind) -> &'static str {
+pub fn runs_where(agent: &AgentKind) -> &'static str {
     match agent {
-        igris_contracts::AgentKind::Claude => "sandboxed (srt)",
+        AgentKind::Claude | AgentKind::Codex => "sandboxed (srt)",
         _ => "host, no isolation",
     }
 }
@@ -124,6 +128,26 @@ pub fn offers(m: &Machine) -> Vec<Offer> {
     ]
 }
 
+/// Codex, offered on Linux with the pinned srt and Codex at its tested version or newer.
+fn codex_offer(os: Os, srt: &Result<String, String>, codex: Result<String, String>) -> Offer {
+    let version = match (os, srt, codex) {
+        (Os::Macos, ..) => Err("Codex is tested only on Linux".to_owned()),
+        (_, Err(why), _) => Err(why.clone()),
+        (_, _, codex) => codex,
+    };
+    let tested = igris_agents::codex::TESTED_VERSION;
+    Offer {
+        agent: AgentKind::Codex,
+        label: match &version {
+            Ok(v) => format!("Codex {v}"),
+            Err(_) => "Codex".into(),
+        },
+        note: (version.as_ref().is_ok_and(|v| v != tested))
+            .then(|| format!("tested with {tested}")),
+        why_not: version.err().map(|why| format!("{why}.")),
+    }
+}
+
 /// The first way `m` differs from [`TESTED`], as a sentence.
 fn mismatch(m: &Machine) -> Option<String> {
     let t = TESTED;
@@ -144,18 +168,23 @@ fn mismatch(m: &Machine) -> Option<String> {
     Some(format!("{why}."))
 }
 
-/// [`offers`] for this machine: the srt the core runs (`<data>/srt`), and Claude Code found
-/// the way a launch finds it. Runs `claude --version`, so keep it off a screen's loop.
+/// [`offers`] for this machine, with Codex after Claude Code: the srt the core runs
+/// (`<data>/srt`), and each agent found the way a launch finds it. Runs their `--version`, so
+/// keep it off a screen's loop.
 pub fn agent_offers() -> Vec<Offer> {
     let srt = Paths::from_env()
         .map_err(|e| format!("IGris's data folder: {e}"))
         .and_then(|p| srt_version(&p));
-    let claude = claude::Host::from_env().and_then(|h| claude_version(&h));
-    offers(&Machine {
+    let host = claude::Host::from_env();
+    let codex = (host.as_ref().map_err(String::clone)).and_then(|h| Ok(codex::found(h)?.1));
+    let codex = codex_offer(Os::current(), &srt, codex);
+    let mut list = offers(&Machine {
         os: Os::current(),
         srt,
-        claude,
-    })
+        claude: host.and_then(|h| claude_version(&h)),
+    });
+    list.insert(1, codex);
+    list
 }
 
 /// The version of the Claude Code a launch would find, or why there's none.
@@ -167,7 +196,8 @@ fn claude_version(h: &claude::Host) -> Result<String, String> {
             }
             other => other.to_string(),
         })?;
-    claude::claude_version(&bin).map_err(|e| format!("Claude Code's version: {e}"))
+    claude::program_version(&bin, "Claude Code", "")
+        .map_err(|e| format!("Claude Code's version: {e}"))
 }
 
 /// The version of the srt a launch runs: only the pinned one is ever accepted.
@@ -207,13 +237,14 @@ impl Config {
 pub struct Core {
     listener: UnixListener,
     shared: Arc<engine::Shared>,
-    /// Held for the core's lifetime: one core per runtime folder.
-    _lock: Flock<std::fs::File>,
+    /// Held for the core's lifetime: one core per runtime folder and per data folder.
+    _locks: [Flock<std::fs::File>; 2],
 }
 
 impl Core {
     /// Opens the database (marking tasks left running by a crash `Interrupted`) and binds the
-    /// socket, owner-only. Fails with `AddrInUse` if another core holds the runtime folder.
+    /// socket, owner-only. Fails with `AddrInUse` if another core holds the runtime or the data
+    /// folder.
     pub async fn bind(mut cfg: Config) -> io::Result<Core> {
         cfg.paths.ensure()?;
         if cfg.fake_recording.is_none() {
@@ -221,19 +252,26 @@ impl Core {
         }
         // The lock, not the socket, decides who runs: two cores starting together could
         // otherwise each take the other's half-made socket for a stale one.
-        let lock = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(cfg.paths.runtime.join("core.lock"))?;
-        let lock =
+        let hold = |folder: &std::path::Path, held: &'static str| {
+            let lock = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(folder.join("core.lock"))?;
             Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| match e {
-                Errno::EWOULDBLOCK => {
-                    io::Error::new(io::ErrorKind::AddrInUse, "a core is already running")
-                }
+                Errno::EWOULDBLOCK => io::Error::new(io::ErrorKind::AddrInUse, held),
                 e => e.into(),
-            })?;
+            })
+        };
+        let locks = [
+            hold(&cfg.paths.runtime, "a core is already running")?,
+            // Two on the same tasks would end each other's agents.
+            hold(
+                &cfg.paths.data,
+                "another core, with another runtime folder, already runs these tasks",
+            )?,
+        ];
         let sock = cfg.paths.socket();
         if sock.exists() {
             // Left by a core that died: we hold the lock, and the folder is ours and private.
@@ -245,12 +283,16 @@ impl Core {
         Ok(Core {
             listener,
             shared,
-            _lock: lock,
+            _locks: locks,
         })
     }
 
-    /// Serves clients until a `shutdown` request, then removes the socket.
+    /// Serves clients until a `shutdown` request, SIGTERM or SIGINT, then removes the socket.
     pub async fn run(self) -> io::Result<()> {
+        // `pkill` and a logout send SIGTERM. Ending on it like on `shutdown` takes every agent
+        // and check along: their processes have groups of their own and would go on without us.
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
         engine::schedule(&self.shared);
         tokio::spawn(land::reopen_cards(self.shared.clone()));
         loop {
@@ -260,8 +302,11 @@ impl Core {
                     tokio::spawn(conn::serve(self.shared.clone(), stream));
                 }
                 () = self.shared.shutdown.notified() => break,
+                _ = term.recv() => break,
+                _ = int.recv() => break,
             }
         }
+        self.shared.ending.store(true, Ordering::SeqCst);
         let _ = std::fs::remove_file(self.shared.cfg.paths.socket());
         Ok(())
     }
@@ -270,10 +315,13 @@ impl Core {
 /// The hidden `igris core` command.
 pub fn main_entry() -> io::Result<()> {
     let cfg = Config::from_env()?;
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(async { Core::bind(cfg).await?.run().await })
+        .build()?;
+    let ended = runtime.block_on(async { Core::bind(cfg).await?.run().await });
+    // This ends the agents at once. A git that hangs doesn't keep the core from ending.
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    ended
 }
 
 fn write_default_recording(paths: &Paths) -> io::Result<PathBuf> {
@@ -359,6 +407,39 @@ mod tests {
             c.why_not.as_deref(),
             Some("Claude Code reported its version as \"next\", which IGris can't read.")
         );
+    }
+
+    #[test]
+    fn codex_is_offered_at_its_tested_version_or_newer_and_else_says_why() {
+        let srt = Ok(srt::VERSION.to_owned());
+        let c = codex_offer(Os::Linux, &srt, Ok("0.175.0".into()));
+        assert_eq!((c.agent, c.why_not, c.note), (AgentKind::Codex, None, None));
+        assert_eq!(c.label, "Codex 0.175.0");
+        let c = codex_offer(Os::Linux, &srt, Ok("0.180.0".into()));
+        assert_eq!(c.note.as_deref(), Some("tested with 0.175.0"));
+        for (os, srt, codex, why) in [
+            (
+                Os::Linux,
+                &srt,
+                Err("Codex wasn't found".into()),
+                "Codex wasn't found.",
+            ),
+            (
+                Os::Linux,
+                &Err("no srt".into()),
+                Ok("0.175.0".into()),
+                "no srt.",
+            ),
+            (
+                Os::Macos,
+                &srt,
+                Ok("0.175.0".into()),
+                "Codex is tested only on Linux.",
+            ),
+        ] {
+            assert_eq!(codex_offer(os, srt, codex).why_not.as_deref(), Some(why));
+        }
+        assert_eq!(runs_where(&AgentKind::Codex), "sandboxed (srt)");
     }
 
     #[test]
@@ -453,6 +534,8 @@ mod tests {
             path: Some(d.path().as_os_str().to_owned()),
             claude: None,
             claude_config_dir: None,
+            codex: None,
+            codex_home: None,
             igris: PathBuf::from("/usr/bin/true"),
         };
         let why = claude_version(&host).unwrap_err();

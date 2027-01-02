@@ -1780,7 +1780,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_task_tab_offers_neither_message_nor_stop() {
+    fn a_stopped_task_tab_offers_a_message_and_no_stop() {
         let mut m = model();
         update(
             &mut m,
@@ -1799,7 +1799,7 @@ mod tests {
             ))),
         );
         let h = hint(&m);
-        assert!(!h.contains("stop task") && !h.contains("message"), "{h}");
+        assert!(!h.contains("stop task") && h.contains("message"), "{h}");
         assert!(h.contains("pgup/pgdn scroll"), "{h}");
     }
 
