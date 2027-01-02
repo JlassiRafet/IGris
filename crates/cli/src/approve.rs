@@ -194,7 +194,7 @@ async fn ask_core(
     })?;
     let ans = mailbox.join("ans");
     // Watch before the request exists, so an answer can't slip in unseen.
-    let wake = Wake::new(&ans)?;
+    let wake = Wake::new(&ans);
     write_request(&mailbox.join("req"), &id, &request)?;
     let answer = ans.join(format!("{id}.json"));
     loop {
@@ -265,43 +265,56 @@ fn unix_millis() -> String {
     d.as_millis().to_string()
 }
 
-/// Wakes the waiting loop when `ans/` changes (Linux), or every 100 ms.
+/// Wakes the waiting loop when `ans/` changes, or every 100 ms where the system gives no watch:
+/// on macOS, or when an editor has used up the user's.
 struct Wake {
     #[cfg(target_os = "linux")]
     ready: std::sync::Arc<tokio::sync::Notify>,
     #[cfg(target_os = "linux")]
-    _watcher: notify::RecommendedWatcher,
+    watcher: Option<notify::RecommendedWatcher>,
 }
 
 impl Wake {
     #[cfg(target_os = "linux")]
-    fn new(dir: &Path) -> io::Result<Wake> {
+    fn new(dir: &Path) -> Wake {
         use notify::Watcher;
         let ready = std::sync::Arc::new(tokio::sync::Notify::new());
         let r = ready.clone();
-        let mut watcher =
-            notify::recommended_watcher(move |_| r.notify_one()).map_err(io::Error::other)?;
-        watcher
-            .watch(dir, notify::RecursiveMode::NonRecursive)
-            .map_err(io::Error::other)?;
-        Ok(Wake {
+        let watcher = notify::recommended_watcher(move |_| r.notify_one()).and_then(|mut w| {
+            w.watch(dir, notify::RecursiveMode::NonRecursive)?;
+            Ok(w)
+        });
+        Wake {
             ready,
-            _watcher: watcher,
-        })
+            watcher: watcher.ok(),
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn new(_dir: &Path) -> io::Result<Wake> {
-        Ok(Wake {})
+    fn new(_dir: &Path) -> Wake {
+        Wake {}
     }
 
     async fn wait(&self) {
         #[cfg(target_os = "linux")]
-        {
+        if self.watcher.is_some() {
             // The timeout only bounds a missed event; the file is checked again either way.
             let _ = tokio::time::timeout(Duration::from_secs(1), self.ready.notified()).await;
+            return;
         }
-        #[cfg(not(target_os = "linux"))]
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn without_a_file_watch_it_looks_often() {
+        // A folder that isn't there can't be watched.
+        let wake = Wake::new(Path::new("/nowhere/at/all"));
+        let looked = tokio::time::timeout(Duration::from_millis(500), wake.wait());
+        assert!(looked.await.is_ok());
     }
 }

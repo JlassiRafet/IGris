@@ -335,7 +335,7 @@ async fn the_watcher_delivers_requests_and_answers_through_its_handle() {
     let rt = tempfile::tempdir().unwrap();
     let mb = Mailbox::create(rt.path(), "t1").unwrap();
     let dir = mb.dir().to_owned();
-    let mut w = mb.watch(Duration::from_millis(50)).unwrap();
+    let mut w = mb.watch(Duration::from_millis(50));
 
     let body = request("w1");
     let req = dir.join("req");
@@ -359,12 +359,29 @@ async fn the_watcher_delivers_requests_and_answers_through_its_handle() {
     assert!(ans.allow);
 }
 
+/// An editor can use up the user's file watches (`fs.inotify.max_user_watches`).
+#[tokio::test]
+async fn requests_still_arrive_when_the_system_gives_no_file_watch() {
+    let rt = tempfile::tempdir().unwrap();
+    let mb = Mailbox::create(rt.path(), "t1").unwrap();
+    // A path that is gone can't be watched, while the mailbox keeps its open folders.
+    let moved = rt.path().join("moved");
+    fs::rename(mb.dir(), &moved).unwrap();
+    let mut w = mb.watch(Duration::from_millis(50));
+    fs::write(moved.join("req/w1.json"), request("w1")).unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), w.incoming.recv())
+        .await
+        .expect("a request within 5 s")
+        .unwrap();
+    assert!(matches!(&got, Incoming::Request { request, .. } if request.id == "w1"));
+}
+
 #[tokio::test]
 async fn a_cancelled_watcher_never_answers() {
     let rt = tempfile::tempdir().unwrap();
     let mb = Mailbox::create(rt.path(), "t1").unwrap();
     let dir = mb.dir().to_owned();
-    let mut w = mb.watch(Duration::from_millis(20)).unwrap();
+    let mut w = mb.watch(Duration::from_millis(20));
     fs::write(dir.join("req/c1.json"), request("c1")).unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(5), w.incoming.recv()).await;
     drop(w);
@@ -394,7 +411,7 @@ async fn an_idle_watch_rests_between_polls() {
     outside
         .watch(&req, notify::RecursiveMode::NonRecursive)
         .unwrap();
-    let mut w = mb.watch(Duration::from_secs(60)).unwrap();
+    let mut w = mb.watch(Duration::from_secs(60));
     // A request makes it scan; after that nothing happens.
     fs::write(req.join("i1.json"), request("i1")).unwrap();
     tokio::time::timeout(Duration::from_secs(5), w.incoming.recv())
