@@ -174,12 +174,14 @@ impl Store {
         rows.map(|r| r?).collect()
     }
 
-    /// Sets the state; an end state also sets `ended_at`.
+    /// Sets the state; an end state also sets `ended_at`, which a task that goes on after
+    /// it ended loses again.
     pub fn set_state(&self, id: &str, state: TaskState, at: &str) -> Result<()> {
         let ended = is_end_state(state).then_some(at);
         self.update(
             id,
-            "UPDATE tasks SET state = ?2, updated_at = ?3, ended_at = COALESCE(?4, ended_at) WHERE id = ?1",
+            "UPDATE tasks SET state = ?2, updated_at = ?3,
+             ended_at = CASE WHEN ?4 IS NULL THEN NULL ELSE COALESCE(ended_at, ?4) END WHERE id = ?1",
             params![id, text(&state)?, at, ended],
         )
     }
@@ -338,6 +340,21 @@ impl Store {
                 task: task.to_owned(),
                 kind,
             })
+        })
+        .collect()
+    }
+
+    /// Every task's unanswered cards, oldest first. One read: asking task by task reads the
+    /// whole table for each.
+    pub fn all_open_cards(&self) -> Result<Vec<Card>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, task_id, body FROM cards WHERE answer IS NULL ORDER BY opened_at, rowid",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))?;
+        rows.map(|r| {
+            let (id, task, body) = r?;
+            let kind: CardKind = serde_json::from_str(&body)?;
+            Ok(Card { id, task, kind })
         })
         .collect()
     }

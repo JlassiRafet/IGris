@@ -734,6 +734,74 @@ fn a_claude_code_a_launch_would_refuse_is_a_cross_with_its_fix() {
     assert!(out.contains("IGRIS_CLAUDE"), "{out}");
 }
 
+/// Nobody has to have Codex, so nothing about it is a cross.
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_is_a_tick_once_it_can_run_and_never_a_cross() {
+    let h = Host::new();
+    let codex = h.path("codex-program");
+    let home = h.path("codex-home");
+    let env: [(&str, &Path); 2] = [("IGRIS_CODEX", &codex), ("CODEX_HOME", &home)];
+    let (_, out) = h.doctor(&env);
+    line(&out, "- Codex: not checked further: it wasn't found");
+
+    let says = |v: &str| {
+        // As Codex does: `login status` answers on stderr, by the kind of its sign-in.
+        let login = r#"f="$CODEX_HOME/auth.json"
+            if [ ! -e "$f" ]; then echo "Not logged in" >&2; exit 1; fi
+            if grep -q apikey "$f"; then echo "API key configured - sk-abc***xyz" >&2
+            else echo "Logged in using ChatGPT" >&2; fi"#;
+        h.tool(
+            "codex",
+            &format!("if [ \"$1\" = login ]; then\n{login}\nelse echo '{v}'; fi"),
+        );
+        fs::rename(h.path("bin/codex"), &codex).unwrap();
+    };
+    says("codex-cli 0.174.9");
+    let (_, out) = h.doctor(&env);
+    line(
+        &out,
+        "- Codex: not checked further: Codex 0.174.9 is older than",
+    );
+    says("codex-cli 0.175.0");
+    let (_, out) = h.doctor(&env);
+    line(
+        &out,
+        "- Codex: not checked further: Codex 0.175.0 isn't signed in",
+    );
+    assert!(
+        line(&out, "- Codex").contains("cli_auth_credentials_store"),
+        "a sign-in in the keyring: {out}"
+    );
+    line(&out, "✗ Claude Code wasn't found");
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join("auth.json"), "secret").unwrap();
+    let (_, out) = h.doctor(&env);
+    assert_eq!(
+        line(&out, "✓ Codex"),
+        format!("✓ Codex: 0.175.0 ({}), signed in", codex.display())
+    );
+    // One agent is enough: without Claude Code nothing is broken.
+    line(
+        &out,
+        "- Claude Code: not checked further: it wasn't found; install it, or set IGRIS_CLAUDE",
+    );
+    assert!(!out.contains("Claude sign-in"), "{out}");
+    assert!(!out.contains("✗ Claude"), "{out}");
+    assert!(!out.contains("secret"));
+    fs::write(home.join("auth.json"), r#"{"auth_mode":"apikey"}"#).unwrap();
+    let (_, out) = h.doctor(&env);
+    line(
+        &out,
+        "- Codex: not checked further: Codex 0.175.0 isn't signed in with ChatGPT",
+    );
+    assert!(!out.contains("sk-abc"));
+    fs::write(home.join("auth.json"), "secret").unwrap();
+    says("codex-cli 0.180.0");
+    let (_, out) = h.doctor(&env);
+    assert!(line(&out, "✓ Codex").ends_with("; IGris was tested with 0.175.0"));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn claude_code_is_not_checked_on_macos() {

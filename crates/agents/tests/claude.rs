@@ -391,6 +391,23 @@ mod launch {
         p
     }
 
+    /// A relative or empty `PATH` entry would take a program out of whatever repo IGris is in.
+    #[test]
+    fn a_claude_named_by_a_relative_path_entry_is_not_run() {
+        let d = tempfile::tempdir_in(".").unwrap();
+        let name = Path::new(d.path().file_name().unwrap());
+        program(name, "claude");
+        let path = std::env::join_paths([name, Path::new("")]).unwrap();
+        let nohome = Path::new("/nonexistent");
+        let found = claude::locate(None, nohome, Some(&path));
+        assert!(found.is_err(), "{found:?}");
+        let absolute = std::env::current_dir().unwrap().join(name);
+        assert_eq!(
+            claude::locate(None, nohome, Some(absolute.as_os_str())).unwrap(),
+            absolute.join("claude").canonicalize().unwrap()
+        );
+    }
+
     #[test]
     fn claude_is_found_by_override_then_its_installer_link_then_path() {
         let t = tempfile::tempdir().unwrap();

@@ -196,7 +196,7 @@ async fn next_request(incoming: &mut tokio::sync::mpsc::Receiver<Incoming>) -> (
 async fn a_request_from_inside_srt_round_trips_through_the_watcher() {
     let Some(s) = installed() else { return };
     let (mut sb, mailbox) = Sandboxed::start(&s).await;
-    let mut watch = mailbox.watch(NO_POLL).unwrap();
+    let mut watch = mailbox.watch(NO_POLL);
 
     // Allow: written inside, seen by the host's watcher, answered, allowed inside.
     let call = sb.approve("ls").await;
