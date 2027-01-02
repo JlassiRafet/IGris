@@ -103,18 +103,22 @@ pub fn parse_line(line: &str) -> Result<Vec<AgentEvent>, AgentError> {
 }
 
 /// Codex's reason, and what to do about a sign-in the server refused: Codex then also tries to
-/// renew the task's copy, which reads like a network fault.
+/// renew the task's copy, which reads like a network fault. A reason that went through here
+/// before stays as it is.
 pub fn why_failed(message: &str) -> String {
-    const LOGIN_AGAIN: &str = "run `codex login`";
-    let mut why: String = message.chars().take(1000).collect();
+    const ADVICE: &str = ". Your Codex sign-in was refused; run `codex login`";
+    if message.ends_with(ADVICE) && message.chars().count() <= 1000 + ADVICE.len() {
+        return message.to_owned();
+    }
+    let why: String = message.chars().take(1000).collect();
     let said = message.to_lowercase();
     let refused = [
         "unauthorized",
         "auth.openai.com/oauth/token",
         "sign in again",
     ];
-    if refused.iter().any(|r| said.contains(r)) && !why.contains(LOGIN_AGAIN) {
-        why = format!("{why}. Your Codex sign-in was refused; {LOGIN_AGAIN}");
+    if refused.iter().any(|r| said.contains(r)) && !why.contains("run `codex login`") {
+        return why.trim_end_matches('.').to_owned() + ADVICE;
     }
     why
 }
@@ -181,10 +185,12 @@ impl SignIn {
     /// `text` without the values of the copy's tokens, also where one is cut off.
     pub fn hide(&self, text: &str) -> String {
         let copy: Value = serde_json::from_str(&self.copy).unwrap_or_default();
+        // Part by part: where a message is cut, the dot behind a piece isn't the token's.
         let values: Vec<&str> = copy["tokens"]
             .as_object()
             .into_iter()
             .flat_map(|t| t.values().filter_map(Value::as_str))
+            .flat_map(|v| v.split('.'))
             .collect();
         let in_token = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
         let mut shown = String::new();
@@ -194,10 +200,11 @@ impl SignIn {
             let end = word.find(|c| !in_token(c)).unwrap_or(word.len());
             let (word, after) = word.split_at(end);
             // Shorter pieces say nothing, and could be any word.
-            let secret = word.len() >= 12
-                && values
+            let secret = word.split('.').filter(|w| w.len() >= 12).any(|w| {
+                values
                     .iter()
-                    .any(|v| v.contains(word) || (v.len() >= 12 && word.contains(v)));
+                    .any(|v| v.contains(w) || (v.len() >= 12 && w.contains(v)))
+            });
             shown.push_str(before);
             shown.push_str(if secret { "[hidden]" } else { word });
             rest = after;
