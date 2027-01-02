@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -29,6 +30,8 @@ pub struct Shared {
     /// then held while taking another lock.
     replies: Mutex<HashMap<TaskId, Continue>>,
     pub shutdown: Notify,
+    /// The core is about to end, and cuts its runs off.
+    pub ending: AtomicBool,
     /// Held for the whole of one `Land`, so two lands never interleave their checks.
     pub landing: tokio::sync::Mutex<()>,
 }
@@ -136,6 +139,7 @@ impl Shared {
             live: Mutex::new(HashMap::new()),
             replies: Mutex::new(HashMap::new()),
             shutdown: Notify::new(),
+            ending: AtomicBool::new(false),
             landing: tokio::sync::Mutex::new(()),
         }))
     }
@@ -309,6 +313,10 @@ pub fn schedule(sh: &Arc<Shared>) {
 
 async fn drive(sh: Arc<Shared>, rec: TaskRecord, reply: Option<Continue>) {
     if let Err(why) = run_task(&sh, &rec, reply.as_ref()).await {
+        // An agent cut off by the core's end didn't fail: the next core says what became of it.
+        if sh.ending.load(Ordering::SeqCst) {
+            return;
+        }
         let why = match sh.close_permission_cards(&rec.id) {
             Err(error) => format!("{why}; could not close pending permissions: {error}"),
             Ok(()) => why,
@@ -977,6 +985,7 @@ pub async fn handle(sh: &Arc<Shared>, msg: ClientMsg) -> Reply {
                     ),
                 ));
             }
+            sh.ending.store(true, Ordering::SeqCst);
             let agents: Vec<_> = sh.live().values().filter_map(|l| l.agent.clone()).collect();
             for a in agents {
                 let _ = a.send(AgentCommand::Stop).await;
@@ -1387,6 +1396,43 @@ mod tests {
             cwd: ".".into(),
             network_hosts: vec![],
             raw,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_cut_off_by_the_cores_end_isnt_recorded_as_failed() {
+        for ending in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = crate::Paths {
+                data: dir.path().join("data"),
+                runtime: dir.path().join("run"),
+            };
+            paths.ensure().unwrap();
+            let cfg = Config {
+                paths,
+                fake_recording: None,
+                per_agent_limit: 1,
+            };
+            let sh = Shared::open(cfg).unwrap();
+            let new = NewTask {
+                id: "cut-0001".into(),
+                repo: dir.path().into(),
+                text: "x".into(),
+                mode_guessed: None,
+                mode_sent: igris_contracts::Mode::Build,
+                agent: AgentKind::Fake,
+                model: None,
+                tier: None,
+                created_at: now(),
+                parent: None,
+            };
+            sh.store().insert_task(&new).unwrap();
+            sh.ending.store(ending, Ordering::SeqCst);
+            let rec = sh.store().task(&new.id).unwrap();
+            // It fails: there's no repo here.
+            drive(sh.clone(), rec, None).await;
+            let state = sh.store().task(&new.id).unwrap().state;
+            assert_eq!(state == TaskState::Failed, !ending, "{state:?}");
         }
     }
 
