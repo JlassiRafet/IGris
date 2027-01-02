@@ -100,6 +100,10 @@ impl Log {
         if let Some(e) = self.ready.and_then(|i| self.entries.get_mut(i)) {
             e.text = match (&s.parent, &s.final_commit) {
                 (Some(_), _) => "── done · back to its parent ──",
+                // The land or drop is the next line; this one no longer asks for it.
+                _ if matches!(s.state, TaskState::Landed | TaskState::Dropped) => {
+                    "── review prepared ──"
+                }
                 (None, Some(_)) => "── ready to land ──",
                 (None, None) => "── ready · nothing to land ──",
             }

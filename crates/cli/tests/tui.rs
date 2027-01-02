@@ -480,6 +480,8 @@ fn a_permission_and_the_land_are_answered_from_their_cards() {
     );
     p.keys(b"\r");
     p.wait_for("ready to land");
+    // The task status and its actionable card arrive independently.
+    p.wait_for("Proposed merge, not landed yet: ");
     let screen = p.screen();
     let merge = screen
         .lines()
@@ -506,4 +508,51 @@ fn a_permission_and_the_land_are_answered_from_their_cards() {
         std::fs::read_to_string(repo.join("notes.txt")).unwrap(),
         "approved\n"
     );
+}
+
+/// A command longer than the screen: its actions stay visible, its end can be reached, its log
+/// opens over it, and only a pick and Enter answer it.
+#[test]
+fn a_long_permission_command_is_reviewed_and_denied_in_a_small_terminal() {
+    let command = format!("echo {}THE-END", "x ".repeat(1500));
+    let rec = format!(
+        r#"{{"event": {{"type": "text", "delta": "about to ask\n"}}}}
+{{"event": {{"type": "permission", "id": "p1", "kind": "execute", "command": "{command}", "paths": [], "cwd": ".", "network_hosts": [], "raw": {{}}}}}}
+"#
+    );
+    let mut p = Pty::start(&rec, &[], (ROWS, COLS), false);
+    p.wait_for("ctrl+c twice to quit");
+    p.keys(b"run it\r");
+    p.wait_for("[c] Cancel task");
+    assert!(!p.screen().contains("THE-END"), "{}", p.screen());
+    // Ctrl+N focuses the card; End shows the last line.
+    p.keys(b"\x0e");
+    p.wait_for("tab: log");
+    p.keys(b"\x1b[F");
+    p.wait_for("THE-END");
+    assert!(p.screen().contains("[a] Allow once"), "{}", p.screen());
+    p.keys(b"\t");
+    p.wait_for("about to ask");
+    p.keys(b"\x1b");
+    p.wait_for("wants to run a command");
+    p.keys(b"d\r");
+    let t = Instant::now();
+    while p.screen().contains("wants to run a command") {
+        assert!(t.elapsed() < Duration::from_secs(10), "{}", p.screen());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// crossterm's default reader stops after the first 1,024 bytes of a burst until another key is
+/// pressed (crossterm #1142): the end of a long text, and the Enter after it, went missing.
+#[test]
+fn a_long_paste_and_the_enter_after_it_arrive_without_another_key() {
+    let mut p = Pty::open(&[]);
+    p.wait_for("ctrl+c twice to quit");
+    let paste = format!("\x1b[200~fix {}THE-END\x1b[201~", "the bug ".repeat(400));
+    p.keys(paste.as_bytes());
+    p.wait_for("THE-END");
+    p.keys(b"\x03and then ");
+    p.keys(format!("{}\r", "typed fast ".repeat(200)).as_bytes());
+    p.wait_for("and-then-typed-fast");
 }

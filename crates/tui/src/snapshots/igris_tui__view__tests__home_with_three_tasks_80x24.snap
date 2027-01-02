@@ -2,9 +2,9 @@
 source: crates/tui/src/view.rs
 expression: "text(&three_tasks(), 80, 24)"
 ---
-" IGris 0.x   Home  fix-login-redi !  add-csv-export ✓  docs-typos-  1 needs you "
+" IGris 0.x   Home  fix-login-redi !  add-csv-export ✓  1›           1 needs you "
 "────────────────────────────────────────────────────────────────────────────────"
-" Tasks                                                                          "
+"   Tasks (3)   Tab / click  Mode   Status                          Time     Cost"
 " ! fix-login-redirect-9f3c  Build  needs you                        10s    $0.31"
 " ✓ add-csv-export-1a2b      Build  ready to land · Check passed           ≈$0.54"
 " ● docs-typos-77aa          Build  working                           2m        –"
@@ -25,4 +25,4 @@ expression: "text(&three_tasks(), 80, 24)"
 " ▎  Describe a task…                                                            "
 " ▎ Build · fake                    repo: /home/me/code/app · host, no isolation "
 "────────────────────────────────────────────────────────────────────────────────"
-" ↵ send · alt+↵ new line · shift+tab mode · ctrl+←/→ tabs · ctrl+c twice to quit"
+" ↵ new task · tab tasks · shift+tab mode · ctrl+←/→ tabs · ctrl+c twice to quit "

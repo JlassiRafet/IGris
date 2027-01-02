@@ -1,0 +1,28 @@
+---
+source: crates/tui/src/diff.rs
+expression: "screen(&m).join(\"\\n\")"
+---
+┌ the commits, then git diff ta49000 m3rge00 · esc closes ─────────────────────┐
+│diff --git a/old.txt b/new name.txt                                           │
+│similarity index 71%                                                          │
+│rename from old.txt                                                           │
+│rename to new name.txt                                                        │
+│index b414108..d0549c3 100644                                                 │
+│--- a/old.txt                                                                 │
+│+++ b/new name.txt                                                            │
+│@@ -3,4 +3,4 @@                                                               │
+│3 3  3                                                                        │
+│4 4  4                                                                        │
+│5 5  5                                                                        │
+│6   -6                                                                        │
+│  6 +six                                                                      │
+│diff --git a/run.sh b/run.sh                                                  │
+│old mode 100644                                                               │
+│new mode 100755                                                               │
+│diff --git a/src/a file.sql b/src/a file.sql                                  │
+│index 9267e62..f9572b1 100644                                                 │
+│--- a/src/a file.sql                                                          │
+│+++ b/src/a file.sql                                                          │
+│@@ -1,3 +1,3 @@                                                               │
+└ lines 56–76 of 89 · file 5 of 8: new name.txt ───────────────────────────────┘
+ n/p next/previous file · ↑/↓ pgup/pgdn scroll · home/end · esc close

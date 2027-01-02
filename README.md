@@ -55,6 +55,8 @@ $ igris
 
 `igris` opens a full-screen terminal interface and starts IGris's background core if it isn't running. Type what the agent should do in the input line and press Enter. The task runs Claude Code or [Codex](#running-codex) once one is set up (see [Running Claude Code](#running-claude-code)); otherwise it runs the built-in fake agent, which spends no tokens. Home lists every task with its state; each task also gets a tab with its live log (Ctrl+←/→ or Alt+1…9 switch tabs).
 
+On Home, Tab moves between the input and the task list. In the list, ↑/↓ (or Home/End) select a task and Enter opens it; Tab in a task goes back to the list. Clicking a task selects it too, and the mouse wheel over the list moves the selection. In a window at least 110 columns wide, the selected task has a pane beside the list, with two tabs: **Activity**, its log, and **Diff**, the changes its land card would land, file by file. In the list ←/→ switch between them, as does a click on a tab, and PgUp/PgDn or the mouse wheel over the pane scroll what it shows. Typing in the list goes to the input, so you can always start a new task.
+
 In a running task's tab, type a follow-up and press Enter. The core queues up to 16 messages in order. Each starts a new turn in the same session after the previous turn succeeds. The task log records when a message is queued and when its turn starts. Stopping the task discards any waiting messages.
 
 When the task is Ready, type a reply in its tab to continue it: answer the agent's question, or ask for a change after reading the diff. The agent picks up the same conversation in the same worktree, and a new land card shows the whole change. If the reply fails or you stop it, the task is Ready again with the commit it had.
@@ -69,11 +71,13 @@ Two agents of each kind work at a time and more wait their turn; one that waits 
 
 **Don't run git inside a task's worktree.** Its files are the agent's, and an agent can leave a repo there whose settings run commands when you run git in that folder. IGris's own git never reads them, and after each run IGris removes the repos it finds, but that is best effort. Look at a task's changes through IGris (or `git log -p igris/<task>` in your own checkout), and consider `git config --global safe.bareRepository explicit`.
 
-**Cards.** When IGris needs your answer, a card appears above the input. Nothing is ever approved for you:
+**Cards.** When IGris needs your answer, a card appears above the input, or at the bottom of the selected task's pane in a wide window. There, if only other tasks have cards, a line above the input says how many wait. Nothing is ever approved for you:
 
-1. press Ctrl+N, or click the card, to give it focus (↑/↓ move between cards);
+1. press Ctrl+N, or click the card, to give it focus (↑/↓ move between cards). Home shows the selected task's card first. Ctrl+N again goes on to the next card; in a task's tab it goes on to the next task that has one;
 2. pick a button with ←/→ or its letter. A letter only picks, and nothing is picked at first;
 3. press Enter to confirm. Esc returns to the input and leaves the card open.
+
+A request too long for the window is cut, and the card's lower border says which lines show. With the card in focus, PgUp/PgDn, Home/End or the mouse wheel scroll it; its buttons always stay on screen. In a wide window the wheel scrolls the log or diff instead while it is over that, and PgUp/PgDn do when the card shows whole. Tab opens the task's log over the screen without answering, and Esc returns to the card.
 
 **Permissions.** When the agent asks before acting, the card shows the request whole: the command or paths, the folder and any network hosts. Its buttons:
 
@@ -94,7 +98,7 @@ It also gives the size of the change. The short ids are only for reading: IGris 
 
 - **Land** moves your branch to that merge commit. If either branch has moved since the card was shown, nothing lands and a new card is shown;
 - **Drop** drops the task: nothing lands, and its branch stays;
-- **View diff** shows what git recorded for each commit (full ids, parents, author, committer, dates and full messages; git records these as given, so they don't prove who did the work), then `git diff` from the target commit to the proposed merge, which is exactly what lands. Esc closes it.
+- **View diff** shows what git recorded for each commit (full ids, parents, author, committer, dates and full messages; git records these as given, so they don't prove who did the work), then `git diff` from the target commit to the proposed merge, which is exactly what lands. Each line has its old and new number, added and removed lines are tinted and keep their `+` and `-`, and long lines wrap. The changed files are listed with their counts: beside the diff in a window at least 110 columns wide, above it in a narrower one. `n` and `p`, or a click on a file, jump between files. A diff too long for the card says it was cut short, and how to see all of it. Esc closes it.
 
 **When your branch has changed the same lines**, git can't merge the task by itself, and a card names the files. **Have it resolved** (or any reply) merges your branch into the task's worktree and gives the agent the conflicts to resolve. IGris commits the result as a merge once no conflict markers are left; your check runs on it, and you review it on a new land card.
 
@@ -122,7 +126,7 @@ Each is read-only, is found at the same place under the task's own `~`, and join
 
 An agent sends what it reads to its model's provider, so name nothing that holds secrets: `~/.cargo` itself can hold your crates.io token.
 
-**Automation changes.** If the task adds, changes, renames or deletes a file that runs code (CI workflows, package scripts, git hooks, agent settings), or changes a file's mode, the land card offers **Review automation changes** instead of Land. Review shows those changes and asks you to approve them, for that exact commit. Approving lands nothing; Land then appears on the land card. If the task's branch moves, the approval no longer counts.
+**Automation changes.** If the task adds, changes, renames or deletes a file that runs code (CI workflows, package scripts, git hooks, agent settings), or changes a file's mode, the land card offers **Review automation changes** instead of Land. Review shows those changes in the same view and asks you to approve them, for that exact commit. Approving lands nothing; Land then appears on the land card. If the task's branch moves, the approval no longer counts.
 
 **Quitting.** Press Ctrl+C twice on an empty input. IGris says what is still running or waiting, then asks:
 

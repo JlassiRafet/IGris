@@ -8,6 +8,7 @@ use igris_contracts::{
 use igris_core::text::{clean, clean_clip};
 
 use crate::app::{Cmd, Focus, Model, Overlay};
+use crate::diff::Diff;
 
 /// A subject or branch name is cut to this many characters on a card.
 const SUBJECT_MAX: usize = 64;
@@ -108,9 +109,45 @@ pub fn visible(m: &Model) -> Vec<Shown<'_>> {
     shown(m, |task| m.active.as_deref().is_none_or(|a| a == task))
 }
 
+/// Of the `visible` cards, the one that shows before any has focus, and the one Ctrl+N goes to:
+/// on Home the selected task's, so it belongs to the details beside it; else the longest open.
+pub fn lead(m: &Model, visible: &[Shown]) -> usize {
+    let selected = m.active.is_none().then(|| m.selected_task()).flatten();
+    selected
+        .and_then(|t| visible.iter().position(|c| c.task() == t.s.id))
+        .unwrap_or(0)
+}
+
+/// How many tasks have a card open while Home's selected one has none, and none is in focus.
+pub fn elsewhere(m: &Model) -> usize {
+    let selected = m.selected_task().map_or("", |t| &t.s.id);
+    if matches!(m.focus, Focus::Card(_)) || waiting(m, selected) {
+        return 0;
+    }
+    let shown = visible(m);
+    let tasks: std::collections::HashSet<&str> = shown.iter().map(Shown::task).collect();
+    tasks.len()
+}
+
+/// The land card this task shows, whose diff is the task's.
+pub fn land<'a>(m: &'a Model, task: &str) -> Option<(&'a Card, &'a str)> {
+    shown(m, |t| t == task).into_iter().find_map(|s| match s {
+        Shown::Core(c) => match &c.kind {
+            CardKind::Land { view, .. } => Some((c, view.diff.as_str())),
+            _ => None,
+        },
+        Shown::Nothing(_) => None,
+    })
+}
+
 /// Every task's cards, whatever tab is shown.
 pub fn open(m: &Model) -> usize {
     shown(m, |_| true).len()
+}
+
+/// Whether this task has a card open, whatever tab is shown.
+pub fn waiting(m: &Model, task: &str) -> bool {
+    !shown(m, |t| t == task).is_empty()
 }
 
 fn shown<'a>(m: &'a Model, here: impl Fn(&str) -> bool) -> Vec<Shown<'a>> {
@@ -202,11 +239,17 @@ fn answer(card: &Card, a: Answer) -> Option<Cmd> {
     }))
 }
 
-fn diff_overlay(title: String, diff: &str) -> Overlay {
+/// The diff view; `intro`, cleaned lines, comes before the diff.
+fn diff_overlay(m: &Model, title: String, intro: Vec<String>, diff: &str) -> Overlay {
+    let mut diff = Diff::new(intro, diff);
+    let lines = diff.lay(m.size.0);
+    diff.read(0);
     Overlay {
         title,
-        lines: diff.lines().map(clean).collect(),
+        lines,
         top: 0,
+        log: None,
+        diff: Some(diff),
     }
 }
 
@@ -251,7 +294,6 @@ pub fn act(m: &mut Model, s: Owned, b: Button) -> Option<Cmd> {
             },
         ) => {
             let (t, mg) = (clean(&view.target.short), clean(&view.merge.short));
-            let mut o = diff_overlay(format!("the commits, then git diff {t} {mg}"), &view.diff);
             let mut lines = details(
                 view,
                 [commit, task_commit, target_commit],
@@ -260,19 +302,28 @@ pub fn act(m: &mut Model, s: Owned, b: Button) -> Option<Cmd> {
             );
             lines.push(String::new());
             lines.push(format!("git diff {t} {mg}"));
-            lines.append(&mut o.lines);
-            o.lines = lines;
-            m.overlay = Some(o);
+            let title = format!("the commits, then git diff {t} {mg}");
+            m.overlay = Some(diff_overlay(m, title, lines, &view.diff));
             None
         }
         (Button::ViewDiff, CardKind::Automation { diff, .. }) => {
-            m.overlay = Some(diff_overlay("the automation changes".into(), diff));
+            m.overlay = Some(diff_overlay(
+                m,
+                "the automation changes".into(),
+                vec![],
+                diff,
+            ));
             None
         }
         (Button::Review, _) => {
             let auto = automation_open(m, &task)?.clone();
             if let CardKind::Automation { diff, .. } = &auto.kind {
-                m.overlay = Some(diff_overlay("the automation changes".into(), diff));
+                m.overlay = Some(diff_overlay(
+                    m,
+                    "the automation changes".into(),
+                    vec![],
+                    diff,
+                ));
             }
             m.focus = Focus::Card(auto.id);
             None
@@ -342,7 +393,8 @@ fn verb(k: ToolKind) -> &'static str {
 fn permission(m: &Model, task: &str, r: &PermissionRequest) -> Vec<String> {
     let mut v = vec![];
     match &r.command {
-        Some(c) => v.push(clean(c)),
+        // Keep line breaks visible, including blank and trailing lines.
+        Some(c) => v.extend(c.split('\n').map(clean)),
         None => v.extend(
             r.paths
                 .iter()
