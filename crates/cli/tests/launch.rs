@@ -175,6 +175,7 @@ fn observe_runs(
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
+    fs::write(dir.join("core.pid"), core.id().to_string()).unwrap();
     let t = Instant::now();
     let mut s = loop {
         match UnixStream::connect(runtime.join("igris/core.sock")) {
@@ -749,6 +750,66 @@ echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
         common::git(&env.repo, &["show", &format!("{commit}:README")]),
         "both"
     );
+}
+
+/// `pkill -f "igris core"`, which IGris itself suggests, and a logout send `SIGTERM`.
+#[test]
+fn a_core_told_to_end_takes_its_agent_with_it() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    // Bounded, so an agent left behind by a failing run ends by itself.
+    let script = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+IFS= read -r frame || exit 3
+printf '{"type":"system","subtype":"init","session_id":"s1","claude_code_version":"2.1.355","model":"stand-in","permissionMode":"default","apiKeySource":"none"}\n'
+for i in {1..600}; do echo . >> alive; sleep 0.05; done
+"#;
+    let mut alive = None;
+    observe_claude_task(
+        &env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        script,
+        |msg, _| {
+            let CoreMsg::Event {
+                task,
+                event: TaskEvent::Agent(AgentEvent::Started { .. }),
+                ..
+            } = msg
+            else {
+                return;
+            };
+            let file = env.repo.join(".igris/worktrees").join(task).join("alive");
+            let t = Instant::now();
+            while !file.exists() {
+                assert!(
+                    t.elapsed() < Duration::from_secs(10),
+                    "the agent isn't working"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let pid = fs::read_to_string(env.dir.path().join("core.pid")).unwrap();
+            let told = Command::new("kill").arg("-TERM").arg(pid).status().unwrap();
+            assert!(told.success());
+            // Let it end by itself: the harness kills what is left once this returns.
+            let stat = Path::new("/proc")
+                .join(fs::read_to_string(env.dir.path().join("core.pid")).unwrap())
+                .join("stat");
+            let t = Instant::now();
+            while fs::read_to_string(&stat).is_ok_and(|s| !s.contains(") Z ")) {
+                assert!(t.elapsed() < Duration::from_secs(15), "the core didn't end");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            alive = Some(file);
+        },
+    );
+    let alive = alive.expect("the agent never started");
+    let size = || fs::metadata(&alive).unwrap().len();
+    std::thread::sleep(Duration::from_millis(500));
+    let before = size();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(size(), before, "the agent outlived its core");
 }
 
 /// Speaks `codex exec --json`: says which conversation it was given, what its sign-in holds and
