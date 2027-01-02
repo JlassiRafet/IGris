@@ -766,16 +766,7 @@ async fn run(
     let failed = |message: String| AgentEvent::TurnEnded {
         outcome: TurnOutcome::Failed { message },
     };
-    let mut watch = match l.mailbox.watch(POLL) {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = tx
-                .send(failed(format!("the mailbox can't be watched: {e}")))
-                .await;
-            let _ = tx.send(AgentEvent::Exited { code: None }).await;
-            return;
-        }
-    };
+    let mut watch = l.mailbox.watch(POLL);
     let spawned = l.srt.spawn_with_env(
         &l.settings,
         &l.policy,
