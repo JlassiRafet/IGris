@@ -142,19 +142,19 @@ impl Mailbox {
         Ok(true)
     }
 
-    /// Starts watching `req/`: notifications, plus a scan every `poll` in case one is missed.
-    /// Needs a running tokio runtime. Dropping the [`Watch`] stops it and answers nothing.
-    pub fn watch(self, poll: Duration) -> io::Result<Watch> {
+    /// Starts watching `req/`: notifications, plus a scan every `poll` in case one is missed
+    /// or the system gives no watch (an editor can use up the user's). Needs a running tokio runtime. Dropping the [`Watch`] stops it and answers nothing.
+    pub fn watch(self, poll: Duration) -> Watch {
         let wake = Arc::new(Notify::new());
         let notified = wake.clone();
         // Not on opens, which the default reports too: a scan opens `req/` and would wake itself.
         let kinds = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
         let wake_up = move |_: notify::Result<notify::Event>| notified.notify_one();
-        let mut watcher =
-            notify::RecommendedWatcher::new(wake_up, kinds).map_err(io::Error::other)?;
-        watcher
-            .watch(&self.dir.join("req"), notify::RecursiveMode::NonRecursive)
-            .map_err(io::Error::other)?;
+        let req = self.dir.join("req");
+        let watcher = notify::RecommendedWatcher::new(wake_up, kinds).and_then(|mut w| {
+            w.watch(&req, notify::RecursiveMode::NonRecursive)?;
+            Ok(w)
+        });
         let mailbox = Arc::new(Mutex::new(self));
         let (tx, incoming) = mpsc::channel(64);
         let mb = mailbox.clone();
@@ -172,12 +172,12 @@ impl Mailbox {
                 }
             }
         });
-        Ok(Watch {
+        Watch {
             incoming,
             mailbox,
             task,
-            _watcher: watcher,
-        })
+            _watcher: watcher.ok(),
+        }
     }
 
     fn read(&self, name: &OsStr) -> Got {
@@ -284,7 +284,7 @@ pub struct Watch {
     pub incoming: mpsc::Receiver<Incoming>,
     mailbox: Arc<Mutex<Mailbox>>,
     task: tokio::task::JoinHandle<()>,
-    _watcher: notify::RecommendedWatcher,
+    _watcher: Option<notify::RecommendedWatcher>,
 }
 
 impl Watch {
