@@ -99,8 +99,16 @@ impl Root {
                 Ok(()) | Err(Errno::EEXIST) => {}
                 Err(e) => return Err(e.into()),
             }
-            cur = openat(&cur, name, dir_flags() | OFlag::O_NOFOLLOW, Mode::empty())?;
-            if private && fstat(&cur)?.st_mode & 0o077 != 0 {
+            let open = || openat(&cur, name, dir_flags() | OFlag::O_NOFOLLOW, Mode::empty());
+            let next = match open() {
+                Err(Errno::EACCES) if private => {
+                    unlock(cur.as_fd(), name)?;
+                    open()?
+                }
+                other => other?,
+            };
+            cur = next;
+            if private && fstat(&cur)?.st_mode & 0o777 != 0o700 {
                 fchmod(&cur, Mode::S_IRWXU)?;
             }
         }
@@ -207,17 +215,22 @@ fn walk(root: BorrowedFd, rel: &Path, flags: OFlag, mode: Mode) -> io::Result<Ow
     )?)
 }
 
+/// Lets the owner back into a folder whose mode keeps even them out (an agent's `chmod 0` in
+/// its own home). Only a real folder, checked without following links, is changed.
+fn unlock(parent: BorrowedFd, name: &OsStr) -> io::Result<()> {
+    let st = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    if SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR {
+        return Err(Errno::EACCES.into());
+    }
+    fchmodat(parent, name, Mode::S_IRWXU, FchmodatFlags::FollowSymlink)?;
+    Ok(())
+}
+
 fn remove_tree(parent: BorrowedFd, name: &OsStr) -> io::Result<()> {
     let open = || openat(parent, name, dir_flags() | OFlag::O_NOFOLLOW, Mode::empty());
-    // A folder of ours whose mode keeps even us out (an agent's `chmod 0` in its own home):
-    // let ourselves back in. Only a real folder (checked without following links) is changed.
     let opened = match open() {
         Err(Errno::EACCES) => {
-            let st = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
-            if SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR {
-                return Err(Errno::EACCES.into());
-            }
-            fchmodat(parent, name, Mode::S_IRWXU, FchmodatFlags::FollowSymlink)?;
+            unlock(parent, name)?;
             open()
         }
         other => other,
