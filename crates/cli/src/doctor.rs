@@ -156,12 +156,14 @@ fn checks(h: &Host) -> Vec<Check> {
     let home = h.home.as_deref().map(PathBuf::from).unwrap_or_default();
     let absent = claude::locate(h.igris_claude.as_deref(), &home, h.path.as_deref());
     if matches!(absent, Err(AgentError::NotFound(_))) && matches!(codex.outcome, Outcome::Pass(_)) {
+        let why = match &h.igris_claude {
+            Some(named) => format!("IGRIS_CLAUDE names {}, which isn't there", named.display()),
+            None => "it wasn't found; install it, or set IGRIS_CLAUDE".into(),
+        };
         out.push(Check {
-            outcome: Outcome::NotChecked(
-                "further: it wasn't found; install it, or set IGRIS_CLAUDE (only tasks for \
-                 Claude Code need it)"
-                    .into(),
-            ),
+            outcome: Outcome::NotChecked(clean(&format!(
+                "further: {why} (only tasks for Claude Code need it)"
+            ))),
             ..claude
         });
     } else {

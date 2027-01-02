@@ -104,10 +104,17 @@ pub fn parse_line(line: &str) -> Result<Vec<AgentEvent>, AgentError> {
 
 /// Codex's reason, and what to do about a sign-in the server refused: Codex then also tries to
 /// renew the task's copy, which reads like a network fault.
-fn why_failed(message: &str) -> String {
+pub fn why_failed(message: &str) -> String {
+    const LOGIN_AGAIN: &str = "run `codex login`";
     let mut why: String = message.chars().take(1000).collect();
-    if message.contains("unauthorized") || message.contains("auth.openai.com/oauth/token") {
-        why += ". Your Codex sign-in was refused; run `codex login`";
+    let said = message.to_lowercase();
+    let refused = [
+        "unauthorized",
+        "auth.openai.com/oauth/token",
+        "sign in again",
+    ];
+    if refused.iter().any(|r| said.contains(r)) && !why.contains(LOGIN_AGAIN) {
+        why = format!("{why}. Your Codex sign-in was refused; {LOGIN_AGAIN}");
     }
     why
 }
@@ -168,6 +175,35 @@ pub struct SignIn {
     pub copy: String,
     /// When its access token ends (Unix time), if it says.
     pub expires: Option<i64>,
+}
+
+impl SignIn {
+    /// `text` without the values of the copy's tokens, also where one is cut off.
+    pub fn hide(&self, text: &str) -> String {
+        let copy: Value = serde_json::from_str(&self.copy).unwrap_or_default();
+        let values: Vec<&str> = copy["tokens"]
+            .as_object()
+            .into_iter()
+            .flat_map(|t| t.values().filter_map(Value::as_str))
+            .collect();
+        let in_token = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+        let mut shown = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(in_token) {
+            let (before, word) = rest.split_at(at);
+            let end = word.find(|c| !in_token(c)).unwrap_or(word.len());
+            let (word, after) = word.split_at(end);
+            // Shorter pieces say nothing, and could be any word.
+            let secret = word.len() >= 12
+                && values
+                    .iter()
+                    .any(|v| v.contains(word) || (v.len() >= 12 && word.contains(v)));
+            shown.push_str(before);
+            shown.push_str(if secret { "[hidden]" } else { word });
+            rest = after;
+        }
+        shown + rest
+    }
 }
 
 impl fmt::Debug for SignIn {
@@ -281,8 +317,8 @@ pub fn locate(explicit: Option<&Path>, path_var: Option<&OsStr>) -> Result<PathB
     }
     Err(match wrapper {
         Some(w) => AgentError::Spawn(format!(
-            "{} is a script or shim that starts Codex, not Codex's own program, so it can't run \
-             inside the sandbox; set IGRIS_CODEX to the program it starts",
+            "{} is a script or shim that starts Codex, or has another name than Codex's own \
+             program, so IGris doesn't run it in the sandbox; set IGRIS_CODEX to that program",
             w.display()
         )),
         None => AgentError::NotFound(explicit.map_or_else(|| "codex".into(), Path::to_owned)),

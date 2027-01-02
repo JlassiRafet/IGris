@@ -943,7 +943,11 @@ pub(crate) async fn finish(
     };
     let stderr = tail.await.unwrap_or_default();
     let last = stderr.lines().rev().find(|l| !l.trim().is_empty());
-    let outcome = match (end.failure, end.stopped, status, end.result) {
+    // A failure it gives no reason for is explained by its error output.
+    let result = end
+        .result
+        .filter(|r| !matches!(r, TurnOutcome::Failed { message } if message.trim().is_empty()));
+    let outcome = match (end.failure, end.stopped, status, result) {
         (Some(message), ..) => TurnOutcome::Failed { message },
         (_, true, ..) => TurnOutcome::Interrupted,
         (_, _, None, _) => TurnOutcome::Failed {
