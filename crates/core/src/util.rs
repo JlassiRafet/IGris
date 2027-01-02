@@ -13,6 +13,38 @@ pub fn now() -> String {
     rfc3339(d.as_secs() as i64, d.subsec_millis())
 }
 
+/// A running program, as `ps` shows it.
+pub struct Process {
+    pub pid: i32,
+    pub group: i32,
+    pub args: String,
+}
+
+/// Every running program. Blocking.
+pub fn processes() -> std::io::Result<Vec<Process>> {
+    // By its full path: a `ps` of the repo IGris is in is never run.
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-axww", "-o", "pid=,pgid=,args="])
+        .output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "ps ended with {}",
+            out.status
+        )));
+    }
+    let process = |line: &str| {
+        let (pid, rest) = line.trim_start().split_once(' ')?;
+        let (group, args) = rest.trim_start().split_once(' ')?;
+        Some(Process {
+            pid: pid.parse().ok()?,
+            group: group.parse().ok()?,
+            args: args.to_owned(),
+        })
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.lines().filter_map(process).collect())
+}
+
 pub fn rfc3339(secs: i64, millis: u32) -> String {
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Howard Hinnant's civil_from_days.

@@ -261,10 +261,10 @@ impl Model {
 
     fn placeholder(&self) -> &'static str {
         match self.active {
-            Some(_) if self.can_message() && self.active_state() == Some(TaskState::Ready) => {
-                "Reply to continue this task…"
-            }
-            Some(_) if self.can_message() => "Message this task…",
+            Some(_) if self.can_message() => match self.active_state() {
+                Some(TaskState::Running | TaskState::NeedsYou) => "Message this task…",
+                _ => "Reply to continue this task…",
+            },
             Some(_) => "This task isn't running.",
             None => HOME_PLACEHOLDER,
         }
@@ -330,15 +330,18 @@ impl Model {
         self.active_state().is_some_and(going)
     }
 
-    /// Enter can message the shown task: a running agent, or a Ready task it continues. A child
-    /// that is done takes none: its parent has its work.
+    /// Enter can message the shown task: a running agent, or a task it continues, Ready or
+    /// ended early. A child that is done takes none: its parent has its work.
     pub fn can_message(&self) -> bool {
         let shown = self.active.as_ref();
         shown
             .and_then(|a| self.tasks.iter().find(|t| t.s.id == *a))
             .is_some_and(|t| match t.s.state {
                 TaskState::Running | TaskState::NeedsYou => true,
-                TaskState::Ready => t.s.parent.is_none(),
+                TaskState::Ready
+                | TaskState::Stopped
+                | TaskState::Failed
+                | TaskState::Interrupted => t.s.parent.is_none(),
                 _ => false,
             })
     }
@@ -2281,6 +2284,9 @@ pub mod tests {
         assert_eq!(esc(&mut m), None);
         assert_eq!(esc(&mut m), None, "Esc twice sends no Stop");
         assert_eq!(m.hint, None, "no \"press Esc again\"");
+        let landed = summary("fix-login-9f3c", TaskState::Landed, None, 0);
+        update(&mut m, Msg::from(CoreMsg::Task(landed)));
+        show(&mut m, Some("fix-login-9f3c".into()));
         assert_eq!(m.input.placeholder_text(), "This task isn't running.");
         typed(&mut m, "still there?");
         assert_eq!(
@@ -2292,6 +2298,32 @@ pub mod tests {
         assert!(m.can_stop(), "a running task can stop");
         esc(&mut m);
         assert!(esc(&mut m).is_some());
+    }
+
+    #[test]
+    fn a_task_that_ended_early_takes_a_message_that_continues_it() {
+        let id = "fix-login-9f3c";
+        for state in [
+            TaskState::Stopped,
+            TaskState::Failed,
+            TaskState::Interrupted,
+        ] {
+            let mut m = on_task_tab();
+            let mut ended = summary(id, state, None, 0);
+            update(&mut m, Msg::from(CoreMsg::Task(ended.clone())));
+            assert_eq!(m.input.placeholder_text(), "Reply to continue this task…");
+            typed(&mut m, "try again");
+            assert_eq!(
+                press(&mut m, KeyCode::Enter, KeyModifiers::NONE),
+                Some(Cmd::Send(ClientMsg::Message {
+                    task: id.into(),
+                    text: "try again".into(),
+                }))
+            );
+            ended.parent = Some("parent".into());
+            update(&mut m, Msg::from(CoreMsg::Task(ended)));
+            assert!(!m.can_message(), "a child's work is its parent's");
+        }
     }
 
     #[test]

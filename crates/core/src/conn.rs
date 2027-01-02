@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use igris_contracts::{ClientMsg, CoreMsg, PROTO, Request, TaskId};
+use igris_contracts::{Card, ClientMsg, CoreMsg, PROTO, Request, TaskId};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{broadcast, mpsc};
@@ -195,6 +195,23 @@ fn subscribe(
                 .map(|t| t.id)
                 .collect(),
         };
+        let open = match &task {
+            Some(t) => store.open_cards(t),
+            None => store.all_open_cards(),
+        };
+        let mut cards: HashMap<TaskId, Vec<Card>> = HashMap::new();
+        for c in open.map_err(|e| {
+            (
+                "store".to_string(),
+                problem(
+                    "IGris couldn't read its task records.",
+                    e.to_string(),
+                    "Check the data folder.",
+                ),
+            )
+        })? {
+            cards.entry(c.task.clone()).or_default().push(c);
+        }
         for t in tasks {
             let events = store.events_since(&t, since_seq).map_err(|e| {
                 (
@@ -209,17 +226,7 @@ fn subscribe(
             sent.insert(t.clone(), events.last().map_or(since_seq, |e| e.seq));
             // Open cards first: they are what is waiting now, and a client that meets Ready in
             // the history already holds the land card.
-            let cards = store.open_cards(&t).map_err(|e| {
-                (
-                    "store".to_string(),
-                    problem(
-                        "IGris couldn't read its task records.",
-                        e.to_string(),
-                        "Check the data folder.",
-                    ),
-                )
-            })?;
-            for c in cards {
+            for c in cards.remove(&t).unwrap_or_default() {
                 cards_sent.insert(c.id.clone());
                 backlog.push(CoreMsg::Card(c));
             }
