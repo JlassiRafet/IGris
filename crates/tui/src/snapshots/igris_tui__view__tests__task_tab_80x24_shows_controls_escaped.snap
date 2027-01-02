@@ -25,4 +25,4 @@ expression: s
 " ▎  Message this task…                                                          "
 " ▎ Build · fake                    repo: /home/me/code/app · host, no isolation "
 "────────────────────────────────────────────────────────────────────────────────"
-" ↵ message · esc twice: stop task · pgup/pgdn scroll · ctrl+c twice to quit     "
+" ↵ message │ esc twice: stop task · pgup/pgdn scroll │ ctrl+c twice to quit     "

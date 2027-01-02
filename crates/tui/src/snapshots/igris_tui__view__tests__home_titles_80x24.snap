@@ -25,4 +25,4 @@ expression: s
 " ▎  Describe a task…                                                            "
 " ▎ Build · fake                    repo: /home/me/code/app · host, no isolation "
 "────────────────────────────────────────────────────────────────────────────────"
-" ↵ new task · tab tasks · shift+tab mode · ctrl+←/→ tabs · ctrl+c twice to quit "
+" ↵ new task · tab tasks │ shift+tab mode · ctrl+←/→ tabs │ ctrl+c twice to quit "

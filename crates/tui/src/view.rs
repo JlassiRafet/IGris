@@ -37,6 +37,16 @@ const KEEP: u16 = 5;
 const INPUT_MAX: u16 = 5;
 pub(crate) const DIM: Style = Style::new().add_modifier(Modifier::DIM);
 const ATTENTION: Color = Color::Rgb(0xe8, 0x50, 0x4c);
+/// What has focus or is shown. One of the terminal's own colours, so its theme decides; a mark,
+/// bold or reverse always goes with it.
+const ACCENT: Color = Color::Magenta;
+/// The tab shown, the selected task, the button or row picked.
+pub(crate) const SHOWN: Style = Style::new()
+    .fg(ACCENT)
+    .add_modifier(Modifier::BOLD.union(Modifier::REVERSED))
+    .remove_modifier(Modifier::DIM);
+/// A hint: its key and what that does.
+type Keys<'a> = (&'a str, &'a str);
 
 pub fn view(m: &Model, f: &mut Frame) {
     let area = f.area();
@@ -102,85 +112,21 @@ pub fn view(m: &Model, f: &mut Frame) {
         .map(|r| Line::styled(format!(" {r}"), Style::new().fg(ATTENTION)))
         .collect();
     f.render_widget(Paragraph::new(shown), notice);
+    let typing = m.focus == Focus::Input && !covered(m);
+    let bar_style = if typing {
+        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new()
+    };
     let [bar, text] = Layout::horizontal([Constraint::Length(3), Constraint::Fill(1)]).areas(input);
     f.render_widget(
-        Paragraph::new(vec![Line::from(" ▎"); usize::from(input.height)]),
+        Paragraph::new(vec![Line::from(" ▎"); usize::from(input.height)]).style(bar_style),
         bar,
     );
     f.render_widget(&m.input, text);
     status_line(m, f, status);
     f.render_widget(Line::from(rule.as_str()), rule2);
-    let has_cards = !cards::visible(m).is_empty();
-    let others_wait = next_waiting_tab(m).is_some();
-    // A task tab offers only what works now (D120): a message needs an agent at work or
-    // a task it can continue, a stop a task that is still going.
-    let task_tab = || {
-        let parts = [
-            (m.can_message(), "↵ message"),
-            (has_cards, "ctrl+n go to card"),
-            (!has_cards && others_wait, "ctrl+n next card"),
-            (m.can_stop(), "esc twice: stop task"),
-            (!has_cards && !others_wait, "pgup/pgdn scroll"),
-            (true, "ctrl+c twice to quit"),
-        ];
-        let on: Vec<&str> = parts.iter().filter(|p| p.0).map(|p| p.1).collect();
-        format!(" {}", on.join(" · "))
-    };
-    let hint: String = match m.hint {
-        _ if m.quit.is_some() => " ←/→ or a letter picks · ↵ confirm · esc stays".into(),
-        _ if m.picker.is_some() => " ↑/↓ move · ↵ pick · esc close".into(),
-        _ if m.overlay.as_ref().is_some_and(has_files) => {
-            " n/p next/previous file · ↑/↓ pgup/pgdn scroll · home/end · esc close".into()
-        }
-        _ if m.overlay.is_some() => " ↑/↓ pgup/pgdn scroll · home/end · esc close".into(),
-        _ if matches!(m.focus, Focus::Card(_)) && others_wait => {
-            " ←/→ or a letter picks · ↵ confirm · ctrl+n next card · esc back to the input".into()
-        }
-        _ if matches!(m.focus, Focus::Card(_)) => {
-            " ←/→ or a letter picks · ↵ confirm · ↑/↓ other cards · esc back to the input".into()
-        }
-        None if m.active.is_some() => task_tab(),
-        None if m.focus == Focus::Tasks => {
-            let last = if has_cards {
-                "ctrl+n go to card"
-            } else {
-                "ctrl+c twice to quit"
-            };
-            let tabs = if home.is_some() {
-                "←/→ activity/diff · "
-            } else {
-                ""
-            };
-            format!(" ↑/↓ select · {tabs}↵ open · type a new task · esc input · {last}")
-        }
-        None if has_cards => {
-            let tasks = if m.tasks.is_empty() {
-                ""
-            } else {
-                " · tab tasks"
-            };
-            format!(" ↵ send · ctrl+n go to card{tasks} · ctrl+←/→ tabs · ctrl+c twice to quit")
-        }
-        None => {
-            let mode_hint = if igris_core::read_only_modes(&m.agent).is_empty() {
-                ""
-            } else {
-                " · shift+tab mode"
-            };
-            let send = if m.tasks.is_empty() {
-                "↵ send · alt+↵ new line"
-            } else {
-                "↵ new task · tab tasks"
-            };
-            format!(" {send}{mode_hint} · ctrl+←/→ tabs · ctrl+c twice to quit")
-        }
-        Some(Hint::StopAgain) => " Press Esc again to stop this task (Stop task).".into(),
-        Some(Hint::QuitAgain) => " Press Ctrl+C again to quit.".into(),
-        Some(Hint::NoSuspend) => {
-            " Ctrl+Z does nothing yet; suspend comes in a later version.".into()
-        }
-    };
-    f.render_widget(Line::from(hint), hints);
+    f.render_widget(hint(m, usize::from(hints.width), home.is_some()), hints);
     if let Some(o) = &m.overlay {
         overlay(m, f, area, o);
     }
@@ -190,6 +136,160 @@ pub fn view(m: &Model, f: &mut Frame) {
     if let Some(p) = &m.picker {
         picker(m, f, area, p.at);
     }
+}
+
+/// The keys that work now, those most likely wanted first, the way out last; or what a key just
+/// pressed needs to take effect.
+fn hint(m: &Model, width: usize, beside: bool) -> Line<'static> {
+    match m
+        .hint
+        .filter(|_| !covered(m) && !matches!(m.focus, Focus::Card(_)))
+    {
+        Some(Hint::StopAgain) => {
+            return Line::from(" Press Esc again to stop this task (Stop task).");
+        }
+        Some(Hint::QuitAgain) => return Line::from(" Press Ctrl+C again to quit."),
+        Some(Hint::NoSuspend) => {
+            return Line::from(" Ctrl+Z does nothing yet; suspend comes in a later version.");
+        }
+        None => {}
+    }
+    hint_line(&hint_groups(m, beside), width)
+}
+
+fn hint_groups(m: &Model, beside: bool) -> Vec<Vec<Keys<'static>>> {
+    const QUIT: Keys = ("ctrl+c", "twice to quit");
+    const GO_TO_CARD: Keys = ("ctrl+n", "go to card");
+    const NEXT_CARD: Keys = ("ctrl+n", "next card");
+    const TABS: Keys = ("ctrl+←/→", "tabs");
+    let pick = |picked: bool| {
+        let (pick, confirm) = (("←/→", "or a letter picks"), ("↵", "confirm"));
+        if picked {
+            vec![confirm, pick]
+        } else {
+            vec![pick, confirm]
+        }
+    };
+    if let Some(q) = &m.quit {
+        return vec![pick(q.pick.is_some()), vec![("esc", "stays")]];
+    }
+    if m.picker.is_some() {
+        return vec![vec![("↑/↓", "move"), ("↵", "pick"), ("esc", "close")]];
+    }
+    if let Some(o) = &m.overlay {
+        let files = has_files(o).then_some(("n/p", "next/previous file"));
+        return vec![
+            files.into_iter().collect(),
+            vec![("↑/↓ pgup/pgdn", "scroll"), ("home/end", "")],
+            vec![("esc", "close")],
+        ];
+    }
+    let has_cards = !cards::visible(m).is_empty();
+    let others_wait = next_waiting_tab(m).is_some();
+    if matches!(m.focus, Focus::Card(_)) {
+        let other = if others_wait {
+            NEXT_CARD
+        } else {
+            ("↑/↓", "other cards")
+        };
+        let back = ("esc", "back to the input");
+        return vec![pick(m.pick.is_some()), vec![other], vec![back]];
+    }
+    // A card waits for an answer; text already typed is sent first.
+    let card_first = has_cards && m.input.is_empty();
+    if m.active.is_some() {
+        // A task tab offers only what works now (D120): a message needs its running agent, a
+        // stop a task that is still going.
+        let (card, message) = (
+            has_cards.then_some(GO_TO_CARD),
+            m.can_message().then_some(("↵", "message")),
+        );
+        let first = if card_first {
+            [card, message]
+        } else {
+            [message, card]
+        };
+        let rest = [
+            (!has_cards && others_wait).then_some(NEXT_CARD),
+            m.can_stop().then_some(("esc", "twice: stop task")),
+            (!has_cards && !others_wait).then_some(("pgup/pgdn", "scroll")),
+        ];
+        return vec![
+            first.into_iter().flatten().collect(),
+            rest.into_iter().flatten().collect(),
+            vec![QUIT],
+        ];
+    }
+    if m.focus == Focus::Tasks {
+        let mut keys = vec![("↑/↓", "select")];
+        keys.extend(beside.then_some(("←/→", "activity/diff")));
+        keys.extend([("↵", "open"), ("type", "a new task")]);
+        let card = has_cards.then_some(GO_TO_CARD);
+        return vec![
+            card.into_iter().collect(),
+            keys,
+            vec![QUIT],
+            vec![("esc", "input")],
+        ];
+    }
+    let to_tasks = (!m.tasks.is_empty()).then_some(("tab", "tasks"));
+    if has_cards {
+        let mut card = vec![GO_TO_CARD];
+        card.extend(to_tasks);
+        let send = vec![("↵", "send")];
+        let [first, second] = if card_first {
+            [card, send]
+        } else {
+            [send, card]
+        };
+        return vec![first, second, vec![TABS], vec![QUIT]];
+    }
+    let send = match to_tasks {
+        Some(tasks) => vec![("↵", "new task"), tasks],
+        None => vec![("↵", "send"), ("alt+↵", "new line")],
+    };
+    let modes = !igris_core::read_only_modes(&m.agent).is_empty();
+    let mut more = vec![];
+    more.extend(modes.then_some(("shift+tab", "mode")));
+    more.push(TABS);
+    vec![send, more, vec![QUIT]]
+}
+
+/// The hints in one line, keys bold and labels dim. The last one always shows; of the others, as
+/// many as fit before it, each whole.
+fn hint_line(groups: &[Vec<Keys<'static>>], width: usize) -> Line<'static> {
+    // Each with what goes before it: groups are further apart than the keys in them.
+    let mut hints: Vec<(&str, Keys)> = groups
+        .iter()
+        .flat_map(|g| {
+            let seps = std::iter::once(" │ ").chain(std::iter::repeat(" · "));
+            seps.zip(g.iter().copied())
+        })
+        .collect();
+    let Some(last) = hints.pop() else {
+        return Line::default();
+    };
+    let wide = |(sep, (key, label)): &(&str, Keys)| {
+        cols(sep) + cols(key) + cols(label) + usize::from(!label.is_empty())
+    };
+    let mut used = wide(&last);
+    let fit = hints.iter().take_while(|h| {
+        used += wide(h);
+        // The first has one space before it, not a separator.
+        used <= width + 2
+    });
+    let mut line = Line::from(" ");
+    for (i, (sep, (key, label))) in fit.chain([&last]).enumerate() {
+        if i > 0 {
+            line.push_span(Span::styled(*sep, DIM));
+        }
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        line.push_span(Span::styled(*key, bold));
+        if !label.is_empty() {
+            line.push_span(Span::styled(format!(" {label}"), DIM));
+        }
+    }
+    line
 }
 
 fn has_files(o: &Overlay) -> bool {
@@ -274,16 +374,21 @@ pub(crate) fn diff_row(f: &mut Frame, area: Rect, d: &Diff, i: usize, text: &str
     let [gutter, code] = Layout::horizontal(widths).areas(area);
     f.render_widget(Line::styled(r.gutter.as_str(), DIM), gutter);
     f.render_widget(Line::styled(text, r.kind.style()), code);
+    if !r.strong.is_empty() {
+        let part = Rect {
+            x: code.x + r.strong.start,
+            width: r.strong.len() as u16,
+            ..code
+        };
+        f.buffer_mut()
+            .set_style(part.intersection(code), r.kind.strong());
+    }
 }
 
 /// A file in the diff's list; the one being read stands out.
 fn listed(f: &mut Frame, area: Rect, d: &Diff, i: usize) {
     let here = d.at == Some(i);
-    let style = if here {
-        Style::new().add_modifier(Modifier::REVERSED)
-    } else {
-        Style::new()
-    };
+    let style = if here { SHOWN } else { Style::new() };
     let text = d.listed(i, usize::from(area.width), here);
     f.render_widget(Line::styled(text, style), area);
 }
@@ -331,11 +436,7 @@ fn picker(m: &Model, f: &mut Frame, area: Rect, at: usize) {
                         }
                         None => format!("{label} · {}", (m.runs_where)(&o.agent)),
                     },
-                    if i == at {
-                        Style::new().add_modifier(Modifier::REVERSED)
-                    } else {
-                        Style::new()
-                    },
+                    if i == at { SHOWN } else { Style::new() },
                 ),
                 Some(why) => Line::styled(format!("{label} · not offered: {}", clean(why)), dim),
             }
@@ -382,11 +483,7 @@ fn quit_dialog(m: &Model, f: &mut Frame, area: Rect, pick: Option<QuitButton>) {
     lines.push(Line::from(""));
     let mut row: Vec<Span> = vec![];
     for b in m.quit_buttons() {
-        let style = if pick == Some(b) {
-            Style::new().add_modifier(Modifier::REVERSED)
-        } else {
-            Style::new()
-        };
+        let style = if pick == Some(b) { SHOWN } else { Style::new() };
         row.push(Span::styled(format!("[{}] {}", b.key(), b.label()), style));
         row.push(Span::raw("  "));
     }
@@ -437,6 +534,7 @@ fn dialog(f: &mut Frame, area: Rect, title: &str, lines: Vec<Line>) {
     f.render_widget(Clear, mid);
     let block = Block::bordered()
         .border_type(BorderType::Thick)
+        .border_style(ACCENT)
         .title(title);
     f.render_widget(
         Paragraph::new(lines)
@@ -571,9 +669,14 @@ pub fn covered(m: &Model) -> bool {
     m.overlay.is_some() || m.quit.is_some() || m.picker.is_some()
 }
 
-/// Rows a task has in Home's list: two beside the pane, one where the list is alone.
-fn task_height(beside: bool) -> u16 {
-    if beside { 2 } else { 1 }
+/// Rows a task takes in Home's list: one where the list is alone; beside the pane two, and an
+/// empty one after them while all tasks fit so in a list this high.
+fn task_height(m: &Model, height: u16, beside: bool) -> u16 {
+    match beside {
+        true if m.tasks.len() * 3 <= usize::from(height) + 1 => 3,
+        true => 2,
+        false => 1,
+    }
 }
 
 /// Home's list as drawn, below its title, the first task in it, and the rows each has; `None`
@@ -597,10 +700,12 @@ pub fn list_rows(m: &Model) -> Option<(Rect, usize, u16)> {
         height: body.height.saturating_sub(1),
         ..body
     };
-    Some((list, list_from(m, list.height, beside), task_height(beside)))
+    let each = task_height(m, list.height, beside);
+    Some((list, list_from(m, list.height, beside), each))
 }
 
-/// The place in Home's list at this point of the screen; past the last task, one that is empty.
+/// The place in Home's list at this point of the screen; the empty row after a task is still
+/// its own, and past the last task, one that is empty.
 pub fn task_at(m: &Model, column: u16, row: u16) -> Option<usize> {
     let (list, from, each) = list_rows(m)?;
     list.contains(Position::new(column, row))
@@ -610,8 +715,9 @@ pub fn task_at(m: &Model, column: u16, row: u16) -> Option<usize> {
 /// The first task to draw in a list this high: as before, unless the selected one would be off
 /// the screen or rows would be left empty.
 fn list_from(m: &Model, height: u16, beside: bool) -> usize {
-    // Those that show whole; half of one more may show below them.
-    let fit = usize::from(height / task_height(beside)).max(1);
+    // Those that show whole; half of one more may show below them. The last needs no empty row.
+    let each = task_height(m, height, beside);
+    let fit = usize::from((height + u16::from(each == 3)) / each).max(1);
     let at = m
         .selected_task()
         .filter(|_| beside || m.focus == Focus::Tasks)
@@ -681,7 +787,7 @@ fn card_box(m: &Model, area: Rect) -> Option<CardBox> {
             used = 0;
         }
         let style = if focused && m.pick == Some(b) {
-            Style::new().add_modifier(Modifier::REVERSED)
+            SHOWN
         } else {
             Style::new()
         };
@@ -750,14 +856,16 @@ fn draw_card(f: &mut Frame, area: Rect, c: CardBox) {
     } else {
         Style::new()
     };
+    let (border, border_style) = if c.focused {
+        (BorderType::Thick, Style::new().fg(ACCENT))
+    } else {
+        (BorderType::Plain, Style::new())
+    };
     let block = Block::bordered()
         .title(c.title)
         .title_bottom(Line::styled(foot, foot_style))
-        .border_type(if c.focused {
-            BorderType::Thick
-        } else {
-            BorderType::Plain
-        });
+        .border_type(border)
+        .border_style(border_style);
     let mut text: Vec<Line> = c
         .body
         .into_iter()
@@ -777,10 +885,9 @@ fn draw_card(f: &mut Frame, area: Rect, c: CardBox) {
 }
 
 fn header(m: &Model, f: &mut Frame, area: Rect) {
-    let active = Style::new().add_modifier(Modifier::REVERSED);
     let mut spans = vec![Span::raw(format!(" IGris {}   ", m.version))];
     let home = if m.active.is_none() {
-        active
+        SHOWN
     } else {
         Style::new()
     };
@@ -801,13 +908,13 @@ fn header(m: &Model, f: &mut Frame, area: Rect) {
         .tabs
         .iter()
         .filter_map(|id| m.tasks.iter().find(|t| t.s.id == *id))
-        .map(|t| {
-            let label = format!("{} {}", called(m, t, TAB), glyph(t.s.state));
-            (t, label)
-        })
+        .map(|t| (t, format!("{} ", called(m, t, TAB))))
         .collect();
     let is_active = |t: &Task| m.active.as_ref() == Some(&t.s.id);
-    let widths: Vec<usize> = open.iter().map(|(_, label)| 2 + cols(label)).collect();
+    let widths: Vec<usize> = open
+        .iter()
+        .map(|(t, label)| 2 + cols(label) + cols(glyph(t.s.state)))
+        .collect();
     let used: usize = spans.iter().map(Span::width).sum();
     let (from, to) = tab_window(
         &widths,
@@ -816,12 +923,17 @@ fn header(m: &Model, f: &mut Frame, area: Rect) {
     );
     spans.extend(left_out(&open[..from], format!("‹{from}")));
     for (t, label) in &open[from..to] {
-        let mut style = if is_active(t) { active } else { Style::new() };
-        if t.s.needs_you {
-            style = style.fg(ATTENTION);
-        }
+        let style = if is_active(t) { SHOWN } else { Style::new() };
+        let needs = if t.s.needs_you {
+            style.fg(ATTENTION)
+        } else {
+            style
+        };
+        // The one shown keeps the accent, and its mark the red.
+        let name = if is_active(t) { style } else { needs };
         spans.push(Span::raw("  "));
-        spans.push(Span::styled(label.clone(), style));
+        spans.push(Span::styled(label.clone(), name));
+        spans.push(Span::styled(glyph(t.s.state), needs));
     }
     spans.extend(left_out(&open[to..], format!("{}›", open.len() - to)));
     f.render_widget(Line::from(spans), tabs);
@@ -929,7 +1041,7 @@ fn task_list(m: &Model, f: &mut Frame, area: Rect, beside: bool) {
         .map(|t| t.s.id.as_str());
     let from = list_from(m, list.height, beside);
     // One more than fits whole: its first row may show.
-    let show = usize::from(list.height / task_height(beside)) + 1;
+    let show = usize::from(list.height / task_height(m, list.height, beside)) + 1;
     let tasks: Vec<&Task> = m.tasks.iter().skip(from).take(show).collect();
     if beside {
         task_pairs(m, f, list, &tasks, selected);
@@ -948,15 +1060,16 @@ fn task_rows(m: &Model, f: &mut Frame, list: Rect, tasks: &[&Task], selected: Op
     );
     let rows = tasks.iter().map(|t| {
         let here = selected == Some(t.s.id.as_str());
+        let style = if here { SHOWN } else { task_style(t) };
         Row::new(vec![
-            Cell::from(mark(t, here)).style(task_style(t)),
+            Cell::from(mark(t, here)).style(style),
             Cell::from(called(m, t, name.into())),
             Cell::from(mode(t.s.mode)),
-            Cell::from(clip(&state_words(m, &t.s), state.into())).style(task_style(t)),
+            Cell::from(clip(&state_words(m, &t.s), state.into())).style(style),
             right(elapsed(m, t)),
             right(cost(t.s.cost_usd, t.s.cost_estimate)),
         ])
-        .style(row_style(m, here))
+        .style(if here { SHOWN } else { Style::new() })
     });
     f.render_widget(Table::new(rows, widths), list);
 }
@@ -965,6 +1078,7 @@ fn task_rows(m: &Model, f: &mut Frame, list: Rect, tasks: &[&Task], selected: Op
 /// its agent, its time and the size of its change.
 fn task_pairs(m: &Model, f: &mut Frame, list: Rect, tasks: &[&Task], selected: Option<&str>) {
     let columns = Layout::horizontal(task_widths(m, list.width, true)).spacing(1);
+    let apart = task_height(m, list.height, true) == 3;
     let mut rows = list.rows();
     for t in tasks {
         let here = selected == Some(t.s.id.as_str());
@@ -978,11 +1092,18 @@ fn task_pairs(m: &Model, f: &mut Frame, list: Rect, tasks: &[&Task], selected: O
             at_state.width.saturating_sub(1).into(),
         );
         f.render_widget(Line::styled(words, task_style(t)), at_state);
-        f.buffer_mut().set_style(first, row_style(m, here));
+        if here {
+            // Over both rows, and over the state's own colour: one solid block.
+            let block = Rect { height: 2, ..first };
+            f.buffer_mut().set_style(block.intersection(list), SHOWN);
+        }
         let Some(second) = rows.next() else { return };
         let facts = pair_facts(m, t, list.width.saturating_sub(4).into());
-        f.render_widget(Line::styled(format!("   {facts}"), DIM), second);
-        f.buffer_mut().set_style(second, row_style(m, here));
+        let style = if here { SHOWN } else { DIM };
+        f.render_widget(Line::styled(format!("   {facts}"), style), second);
+        if apart {
+            rows.next();
+        }
     }
 }
 
@@ -1003,14 +1124,6 @@ fn pair_facts(m: &Model, t: &Task, room: usize) -> String {
 
 fn mark(t: &Task, here: bool) -> String {
     format!("{}{}", if here { "›" } else { " " }, glyph(t.s.state))
-}
-
-fn row_style(m: &Model, here: bool) -> Style {
-    if here && m.focus == Focus::Tasks {
-        Style::new().add_modifier(Modifier::REVERSED)
-    } else {
-        Style::new()
-    }
 }
 
 /// What a one-row list leaves for names and states: all but the mark, mode, time, cost and the
@@ -1255,7 +1368,8 @@ pub(crate) fn log_view(f: &mut Frame, area: Rect, log: &Log, agent: &str) {
         let more = rows.len() > h;
         rows.truncate(h);
         if more && let Some(last) = rows.last_mut() {
-            *last = Line::styled(" ↓ more below · pgdn", Style::new().fg(ATTENTION));
+            let bold = Style::new().add_modifier(Modifier::BOLD);
+            *last = Line::styled(" ↓ more below · pgdn", bold);
         }
         rows
     };
@@ -2396,6 +2510,204 @@ mod tests {
         let x = line.trim_start_matches('"').find(needle).unwrap();
         let x = line.trim_start_matches('"')[..x].chars().count() as u16;
         buf[(x, y as u16)].modifier.contains(style)
+    }
+
+    /// The first cell of `needle`.
+    fn cell(m: &Model, needle: &str) -> ratatui::buffer::Cell {
+        let (w, h) = m.size;
+        let buf = screen(m, w, h).backend().buffer().clone();
+        let row = |y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        let at = (0..h).find_map(|y| {
+            let l = row(y);
+            Some((l[..l.find(needle)?].chars().count() as u16, y))
+        });
+        buf[at.unwrap_or_else(|| panic!("no {needle:?}"))].clone()
+    }
+
+    #[test]
+    fn the_accent_marks_the_tab_shown_and_never_by_colour_alone() {
+        for size in [(80, 24), (120, 40)] {
+            let mut m = three_tasks();
+            m.size = size;
+            let home = cell(&m, "Home");
+            assert_eq!(home.fg, ACCENT);
+            assert!(home.modifier.contains(Modifier::REVERSED));
+            m.active = Some("docs-typos-77aa".into());
+            assert_eq!(cell(&m, "Home").fg, Color::Reset);
+            let tab = cell(&m, "docs-typ…-77aa ●");
+            assert_eq!(tab.fg, ACCENT);
+            assert!(tab.modifier.contains(Modifier::REVERSED));
+            // The tab shown keeps the red of a task that needs the user, on its mark.
+            m.active = Some("fix-login-redirect-9f3c".into());
+            assert_eq!(cell(&m, "fix-logi…-9f3c !").fg, ACCENT);
+            let mark = cell(&m, "!");
+            assert_eq!(mark.fg, ATTENTION);
+            assert!(mark.modifier.contains(Modifier::REVERSED));
+        }
+    }
+
+    #[test]
+    fn the_accent_is_on_the_input_bar_or_the_card_whichever_has_focus() {
+        for size in [(80, 24), (120, 40)] {
+            let mut m = three_tasks();
+            m.size = size;
+            let card = perm_card("fix-login-redirect-9f3c", 1);
+            update(&mut m, Msg::from(CoreMsg::Card(card)));
+            let bar = cell(&m, "▎  Describe");
+            assert_eq!(bar.fg, ACCENT);
+            assert!(bar.modifier.contains(Modifier::BOLD));
+            assert_eq!(cell(&m, "┌").fg, Color::Reset);
+            ctrl_n(&mut m);
+            assert_eq!(cell(&m, "┏").fg, ACCENT);
+            let bar = cell(&m, "▎  Describe");
+            assert_eq!(bar.fg, Color::Reset);
+            assert!(!bar.modifier.contains(Modifier::BOLD));
+            pressed(&mut m, &[KeyCode::Esc, KeyCode::Tab]);
+            assert_eq!(m.focus, Focus::Tasks);
+            assert_eq!(cell(&m, "▎  Describe").fg, Color::Reset);
+            // A dialog takes the keys from the input.
+            pressed(&mut m, &[KeyCode::Esc]);
+            assert_eq!(cell(&m, "▎  Describe").fg, ACCENT);
+            ctrl_c(&mut m);
+            ctrl_c(&mut m);
+            assert_eq!(cell(&m, "▎  Describe").fg, Color::Reset);
+        }
+    }
+
+    #[test]
+    fn the_selected_task_is_one_solid_block() {
+        // Narrow: its row; wide: both its rows, up to the pane.
+        for (size, rows, width) in [((80, 24), 3..4, 80), ((120, 40), 3..5, 40)] {
+            let mut m = three_tasks();
+            m.size = size;
+            pressed(&mut m, &[KeyCode::Tab, KeyCode::Home]);
+            let buf = screen(&m, size.0, size.1).backend().buffer().clone();
+            for y in rows.clone() {
+                for x in 0..width {
+                    let c = &buf[(x, y)];
+                    assert_eq!((c.fg, c.bg), (ACCENT, Color::Reset), "{size:?} {x},{y}");
+                    assert!(c.modifier.contains(Modifier::REVERSED), "{x},{y}");
+                    assert!(!c.modifier.contains(Modifier::DIM), "{x},{y}");
+                }
+            }
+            assert!(!buf[(3, rows.end)].modifier.contains(Modifier::REVERSED));
+        }
+    }
+
+    #[test]
+    fn red_is_only_for_what_needs_the_user_or_failed() {
+        let mut m = task_tab();
+        m.size = (80, 24);
+        for i in 6..=80 {
+            let event = igris_contracts::TaskEvent::Note(format!("line {i}"));
+            let task = "docs-typos-77aa".into();
+            let at = "t".into();
+            let e = CoreMsg::Event {
+                task,
+                seq: i,
+                at,
+                event,
+            };
+            update(&mut m, Msg::from(e));
+        }
+        m.logs.get_mut("docs-typos-77aa").unwrap().top = Some(10);
+        assert_ne!(cell(&m, "↓ more below").fg, ATTENTION);
+        assert_eq!(cell(&m, "1 needs you").fg, ATTENTION);
+    }
+
+    #[test]
+    fn a_hint_has_a_bold_key_and_a_dim_label_and_groups_stand_apart() {
+        let mut m = three_tasks();
+        m.size = (80, 24);
+        for (key, label) in [("↵ new", "new task"), ("ctrl+c", "twice to quit")] {
+            assert!(cell(&m, key).modifier.contains(Modifier::BOLD), "{key}");
+            let label = cell(&m, label).modifier;
+            assert!(label.contains(Modifier::DIM) && !label.contains(Modifier::BOLD));
+        }
+        let hint = |m: &Model| {
+            text(m, m.size.0, m.size.1)
+                .lines()
+                .last()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(hint(&m).contains("tabs │ ctrl+c"), "{}", hint(&m));
+        // What waits for the user comes first, until there is text to send.
+        let card = perm_card("fix-login-redirect-9f3c", 1);
+        update(&mut m, Msg::from(CoreMsg::Card(card)));
+        assert!(hint(&m).starts_with("\" ctrl+n go to card"), "{}", hint(&m));
+        typed(&mut m, "x");
+        assert!(hint(&m).starts_with("\" ↵ send"), "{}", hint(&m));
+        ctrl_n(&mut m);
+        assert!(hint(&m).starts_with("\" ←/→ or a letter"), "{}", hint(&m));
+        pressed(&mut m, &[KeyCode::Char('a')]);
+        assert!(hint(&m).starts_with("\" ↵ confirm"), "{}", hint(&m));
+    }
+
+    #[test]
+    fn a_hint_that_does_not_fit_is_left_out_whole_and_the_last_one_stays() {
+        let groups = vec![
+            vec![("a", "first"), ("b", "second")],
+            vec![("c", "")],
+            vec![("esc", "close")],
+        ];
+        let whole = " a first · b second │ c │ esc close";
+        for w in 0..50 {
+            let line = hint_line(&groups, w).to_string();
+            let want = match w {
+                35.. => whole,
+                31..35 => " a first · b second │ esc close",
+                20..31 => " a first │ esc close",
+                _ => " esc close",
+            };
+            assert_eq!(line, want, "{w}");
+        }
+    }
+
+    /// Every hint line in every window: nothing is cut, and the way out is there.
+    #[test]
+    fn the_hints_fit_every_window_and_keep_the_way_out() {
+        for w in (80..=130).chain([200]) {
+            let mut all = vec![];
+            for cards in [false, true] {
+                let fresh = || {
+                    let mut m = three_tasks();
+                    m.size = (w, 24);
+                    if cards {
+                        for t in ["fix-login-redirect-9f3c", "docs-typos-77aa"] {
+                            update(&mut m, Msg::from(CoreMsg::Card(perm_card(t, 1))));
+                        }
+                    }
+                    m
+                };
+                all.push(fresh());
+                let mut m = fresh();
+                pressed(&mut m, &[KeyCode::Tab]);
+                all.push(m);
+                let mut m = fresh();
+                pressed(&mut m, &[KeyCode::Tab, KeyCode::Enter]);
+                all.push(m);
+                let mut m = fresh();
+                ctrl_n(&mut m);
+                all.push(m);
+                let mut m = fresh();
+                ctrl_c(&mut m);
+                ctrl_c(&mut m);
+                all.push(m);
+            }
+            for m in all {
+                let s = text(&m, w, 24);
+                let l = s.lines().last().unwrap().trim_matches('"').trim_end();
+                let end = l.rsplit(['·', '│']).next().unwrap().trim();
+                let out = [
+                    "esc input",
+                    "ctrl+c twice to quit",
+                    "esc back to the input",
+                    "esc stays",
+                ];
+                assert!(out.contains(&end), "{w}: {l}");
+            }
+        }
     }
 
     #[test]
