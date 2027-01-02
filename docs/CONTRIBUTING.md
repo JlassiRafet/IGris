@@ -9,7 +9,7 @@ Thanks for your interest. IGris is pre-alpha and maintained by one person, so co
 Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## How the project is built
-[AGENTS.md](AGENTS.md) holds the rules for anyone, human or agent, working on IGris: tests first, the security invariants, the workflow and the commands CI runs. To build and test locally:
+[AGENTS.md](../AGENTS.md) holds the rules for anyone, human or agent, working on IGris: tests first, the security invariants, the workflow and the commands CI runs. To build and test locally:
 
 ```sh
 cargo build --workspace --locked
@@ -21,4 +21,4 @@ The sandbox tests need the pinned sandbox runtime: run `npm ci --ignore-scripts`
 [RELEASING.md](RELEASING.md) describes how a release is made.
 
 ## License
-IGris is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+IGris is dual-licensed under [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE), at your option.

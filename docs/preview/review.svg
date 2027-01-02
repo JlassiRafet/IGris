@@ -1,0 +1,228 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 576" role="img" aria-labelledby="title">
+<title id="title">IGris task review with demo data</title>
+<rect width="1140" height="576" rx="12" fill="#15151e"/>
+<rect x="20" y="84" width="480" height="22" fill="#d2abff"/>
+<g font-family="DejaVu Sans Mono, monospace" font-size="16" fill="#e8e6f3">
+<text y="34" xml:space="preserve">
+<tspan x="30" fill="#e8e6f3">IGris</tspan>
+<tspan x="90" fill="#e8e6f3">0.x</tspan>
+<tspan x="150" fill="#d2abff">Home</tspan>
+<tspan x="210" fill="#e8e6f3">add-csv-…-1a2b</tspan>
+<tspan x="360" fill="#85dfb2">✓</tspan>
+<tspan x="390" fill="#e8e6f3">fix-logi…-9f3c</tspan>
+<tspan x="540" fill="#ff899d">!</tspan>
+<tspan x="570" fill="#e8e6f3">docs-typ…-77aa</tspan>
+<tspan x="720" fill="#e8e6f3">●</tspan>
+<tspan x="1000" fill="#e8e6f3">1</tspan>
+<tspan x="1020" fill="#ff899d">needs you</tspan>
+</text>
+<text y="56" xml:space="preserve">
+<tspan x="20" fill="#a5a5bf">──────────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan>
+</text>
+<text y="78" xml:space="preserve">
+<tspan x="50" fill="#e8e6f3">Tasks</tspan>
+<tspan x="110" fill="#e8e6f3">(3)</tspan>
+<tspan x="170" fill="#e8e6f3">Tab</tspan>
+<tspan x="210" fill="#e8e6f3">/</tspan>
+<tspan x="230" fill="#e8e6f3">click</tspan>
+<tspan x="300" fill="#e8e6f3">Status</tspan>
+<tspan x="510" fill="#a5a5bf">│</tspan>
+<tspan x="530" fill="#e8e6f3">Inspector</tspan>
+<tspan x="650" fill="#e8e6f3">Activity</tspan>
+<tspan x="760" fill="#d2abff">Diff</tspan>
+</text>
+<text y="100" xml:space="preserve">
+<tspan x="20" fill="#191420">›✓</tspan>
+<tspan x="50" fill="#191420">add-csv-export-1a2b</tspan>
+<tspan x="300" fill="#191420">ready</tspan>
+<tspan x="360" fill="#191420">·</tspan>
+<tspan x="380" fill="#191420">Check passed</tspan>
+<tspan x="510" fill="#a5a5bf">│</tspan>
+<tspan x="530" fill="#e8e6f3">add-csv-export-1a2b</tspan>
+</text>
+<text y="122" xml:space="preserve">
+<tspan x="50" fill="#e8e6f3">fake</tspan>
+<tspan x="100" fill="#e8e6f3">·</tspan>
+<tspan x="120" fill="#e8e6f3">1m</tspan>
+<tspan x="150" fill="#e8e6f3">·</tspan>
+<tspan x="170" fill="#85dfb2">+40</tspan>
+<tspan x="210" fill="#e8e6f3">-3</tspan>
+<tspan x="510" fill="#a5a5bf">│</tspan>
+<tspan x="530" fill="#85dfb2">ready to land</tspan>
+<tspan x="670" fill="#e8e6f3">·</tspan>
+<tspan x="690" fill="#85dfb2">Check passed</tspan>
+<tspan x="820" fill="#e8e6f3">·</tspan>
+<tspan x="840" fill="#e8e6f3">repo:</tspan>
+<tspan x="900" fill="#e8e6f3">/home/me/code/app</tspan>
+</text>
+<text y="144" xml:space="preserve">
+<tspan x="510" fill="#a5a5bf">│</tspan>
+<tspan x="530" fill="#a5a5bf">Build</tspan>
+<tspan x="590" fill="#a5a5bf">·</tspan>
+<tspan x="610" fill="#a5a5bf">fake</tspan>
+<tspan x="660" fill="#a5a5bf">·</tspan>
+<tspan x="680" fill="#a5a5bf">host,</tspan>
+<tspan x="740" fill="#a5a5bf">no</tspan>
+<tspan x="770" fill="#a5a5bf">isolation</tspan>
+<tspan x="870" fill="#a5a5bf">·</tspan>
+<tspan x="890" fill="#a5a5bf">1m</tspan>
+<tspan x="920" fill="#a5a5bf">·</tspan>
+<tspan x="940" fill="#a5a5bf">cost</tspan>
+<tspan x="990" fill="#a5a5bf">$0.54</tspan>
+</text>
+<text y="166" xml:space="preserve">
+<tspan x="30" fill="#ff899d">!</tspan>
+<tspan x="50" fill="#e8e6f3">fix-login-redirect-9f3c</tspan>
+<tspan x="300" fill="#ff899d">needs you</tspan>
+<tspan x="510" fill="#a5a5bf">│Changed</tspan>
+<tspan x="600" fill="#e8e6f3">files:</tspan>
+<tspan x="670" fill="#e8e6f3">2,</tspan>
+<tspan x="700" fill="#e8e6f3">cut</tspan>
+<tspan x="740" fill="#e8e6f3">short</tspan>
+</text>
+<text y="188" xml:space="preserve">
+<tspan x="50" fill="#e8e6f3">fake</tspan>
+<tspan x="510" fill="#a5a5bf">│</tspan>
+<tspan x="540" fill="#e8e6f3">M</tspan>
+<tspan x="560" fill="#e8e6f3">src/f1.rs</tspan>
+<tspan x="1070" fill="#85dfb2">+4</tspan>
+<tspan x="1100" fill="#e8e6f3">-0</tspan>
+</text>
+<text y="210" xml:space="preserve">
+<tspan x="510" fill="#a5a5bf">│</tspan>
+<tspan x="540" fill="#e8e6f3">M</tspan>
+<tspan x="560" fill="#e8e6f3">src/f2.rs</tspan>
+<tspan x="1010" fill="#85dfb2">+4</tspan>
+<tspan x="1040" fill="#e8e6f3">-0</tspan>
+<tspan x="1070" fill="#e8e6f3">(cut)</tspan>
+</text>
+<text y="232" xml:space="preserve">
+<tspan x="30" fill="#e8e6f3">●</tspan>
+<tspan x="50" fill="#e8e6f3">docs-typos-77aa</tspan>
+<tspan x="300" fill="#e8e6f3">working</tspan>
+<tspan x="510" fill="#a5a5bf">│</tspan>
+</text>
+<text y="254" xml:space="preserve">
+<tspan x="50" fill="#e8e6f3">fake</tspan>
+<tspan x="510" fill="#a5a5bf">│src/f1.rs</tspan>
+<tspan x="630" fill="#85dfb2">+4</tspan>
+<tspan x="660" fill="#e8e6f3">-0</tspan>
+</text>
+<text y="276" xml:space="preserve">
+<tspan x="510" fill="#a5a5bf">│@@</tspan>
+<tspan x="550" fill="#e8e6f3">-0,0</tspan>
+<tspan x="600" fill="#85dfb2">+1,4</tspan>
+<tspan x="650" fill="#e8e6f3">@@</tspan>
+</text>
+<text y="298" xml:space="preserve">
+<tspan x="510" fill="#a5a5bf">│</tspan>
+<tspan x="540" fill="#e8e6f3">1</tspan>
+<tspan x="560" fill="#85dfb2">+f1</tspan>
+<tspan x="600" fill="#e8e6f3">line</tspan>
+<tspan x="650" fill="#e8e6f3">1.</tspan>
+</text>
+<text y="320" xml:space="preserve">
+<tspan x="510" fill="#d2abff">│┌</tspan>
+<tspan x="540" fill="#85dfb2">✓</tspan>
+<tspan x="560" fill="#d2abff">add-csv-export-1a2b</tspan>
+<tspan x="760" fill="#d2abff">·</tspan>
+<tspan x="780" fill="#85dfb2">ready to land</tspan>
+<tspan x="920" fill="#d2abff">───────────────────┐</tspan>
+</text>
+<text y="342" xml:space="preserve">
+<tspan x="510" fill="#a5a5bf">││Proposed</tspan>
+<tspan x="620" fill="#e8e6f3">merge,</tspan>
+<tspan x="690" fill="#e8e6f3">not</tspan>
+<tspan x="730" fill="#e8e6f3">landed</tspan>
+<tspan x="800" fill="#e8e6f3">yet:</tspan>
+<tspan x="850" fill="#e8e6f3">m3rge00</tspan>
+<tspan x="930" fill="#e8e6f3">Merge</tspan>
+<tspan x="990" fill="#e8e6f3">igris</tspan>
+<tspan x="1050" fill="#e8e6f3">task</tspan>
+<tspan x="1110" fill="#a5a5bf">│</tspan>
+</text>
+<text y="364" xml:space="preserve">
+<tspan x="510" fill="#a5a5bf">││Task</tspan>
+<tspan x="580" fill="#e8e6f3">commit,</tspan>
+<tspan x="660" fill="#e8e6f3">branch</tspan>
+<tspan x="730" fill="#e8e6f3">igris/add-csv-export-1a2b:</tspan>
+<tspan x="1000" fill="#e8e6f3">7a5c000</tspan>
+<tspan x="1080" fill="#e8e6f3">a</tspan>
+<tspan x="1110" fill="#a5a5bf">│</tspan>
+</text>
+<text y="386" xml:space="preserve">
+<tspan x="510" fill="#a5a5bf">││dd</tspan>
+<tspan x="560" fill="#e8e6f3">csv</tspan>
+<tspan x="600" fill="#e8e6f3">export</tspan>
+<tspan x="1110" fill="#a5a5bf">│</tspan>
+</text>
+<text y="408" xml:space="preserve">
+<tspan x="510" fill="#a5a5bf">││</tspan>
+<tspan x="1110" fill="#a5a5bf">│</tspan>
+</text>
+<text y="430" xml:space="preserve">
+<tspan x="510" fill="#a5a5bf">││[l]</tspan>
+<tspan x="570" fill="#e8e6f3">Land</tspan>
+<tspan x="630" fill="#d2abff">[d]</tspan>
+<tspan x="670" fill="#e8e6f3">Drop</tspan>
+<tspan x="730" fill="#d2abff">[v]</tspan>
+<tspan x="770" fill="#e8e6f3">View diff</tspan>
+<tspan x="1110" fill="#a5a5bf">│</tspan>
+</text>
+<text y="452" xml:space="preserve">
+<tspan x="510" fill="#a5a5bf">│└</tspan>
+<tspan x="540" fill="#e8e6f3">lines</tspan>
+<tspan x="600" fill="#e8e6f3">1–3</tspan>
+<tspan x="640" fill="#e8e6f3">of</tspan>
+<tspan x="670" fill="#e8e6f3">8</tspan>
+<tspan x="690" fill="#e8e6f3">·</tspan>
+<tspan x="710" fill="#e8e6f3">ctrl+n</tspan>
+<tspan x="780" fill="#e8e6f3">to</tspan>
+<tspan x="810" fill="#e8e6f3">review</tspan>
+<tspan x="880" fill="#a5a5bf">───────────────────────┘</tspan>
+</text>
+<text y="474" xml:space="preserve">
+<tspan x="30" fill="#d2abff">▎</tspan>
+<tspan x="60" fill="#e8e6f3">Describe</tspan>
+<tspan x="150" fill="#e8e6f3">a</tspan>
+<tspan x="170" fill="#e8e6f3">task…</tspan>
+</text>
+<text y="496" xml:space="preserve">
+<tspan x="30" fill="#d2abff">▎</tspan>
+<tspan x="50" fill="#a5a5bf">Build</tspan>
+<tspan x="110" fill="#a5a5bf">·</tspan>
+<tspan x="130" fill="#a5a5bf">fake</tspan>
+<tspan x="670" fill="#a5a5bf">repo:</tspan>
+<tspan x="730" fill="#a5a5bf">/home/me/code/app</tspan>
+<tspan x="910" fill="#a5a5bf">·</tspan>
+<tspan x="930" fill="#a5a5bf">host,</tspan>
+<tspan x="990" fill="#a5a5bf">no</tspan>
+<tspan x="1020" fill="#a5a5bf">isolation</tspan>
+</text>
+<text y="518" xml:space="preserve">
+<tspan x="20" fill="#a5a5bf">──────────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan>
+</text>
+<text y="540" xml:space="preserve">
+<tspan x="30" fill="#a5a5bf">ctrl+n</tspan>
+<tspan x="100" fill="#a5a5bf">go</tspan>
+<tspan x="130" fill="#a5a5bf">to</tspan>
+<tspan x="160" fill="#a5a5bf">card</tspan>
+<tspan x="210" fill="#a5a5bf">│</tspan>
+<tspan x="230" fill="#a5a5bf">↑/↓</tspan>
+<tspan x="270" fill="#a5a5bf">select</tspan>
+<tspan x="340" fill="#a5a5bf">·</tspan>
+<tspan x="360" fill="#a5a5bf">←/→</tspan>
+<tspan x="400" fill="#a5a5bf">activity/diff</tspan>
+<tspan x="540" fill="#a5a5bf">·</tspan>
+<tspan x="560" fill="#a5a5bf">↵</tspan>
+<tspan x="580" fill="#a5a5bf">open</tspan>
+<tspan x="630" fill="#a5a5bf">·</tspan>
+<tspan x="650" fill="#a5a5bf">type</tspan>
+<tspan x="700" fill="#a5a5bf">a</tspan>
+<tspan x="720" fill="#a5a5bf">new</tspan>
+<tspan x="760" fill="#a5a5bf">task</tspan>
+<tspan x="810" fill="#a5a5bf">│</tspan>
+<tspan x="830" fill="#a5a5bf">esc</tspan>
+<tspan x="870" fill="#a5a5bf">input</tspan>
+</text>
+</g></svg>

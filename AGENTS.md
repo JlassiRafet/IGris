@@ -25,7 +25,7 @@ IGris is a local-first, pure-Rust command center that runs, watches and reviews 
 - Reports separate IGris's own runs from agent claims. Adapters claim only tested features.
 
 ## Workflow
-- [PROJECT.md](PROJECT.md) holds the goal, and only the maintainer changes it. Pick the smallest task that moves directly toward it; issues are provisional.
+- [PROJECT.md](docs/PROJECT.md) holds the goal, and only the maintainer changes it. Pick the smallest task that moves directly toward it; issues are provisional.
 - Branch from an up-to-date `main`. One change per branch and per PR, touching only the files it needs. Conventional Commits.
 - `crates/contracts` (shared types, socket protocol, mailbox format) and `crates/store/migrations` are interfaces: a change to either has `[interface]` in the PR title and is explained in the description.
 - Before a PR is called ready, a fresh session of another agent reviews and tests it in a throwaway copy. Give it the goal, these rules, a plain spec and the code; keep back your reasoning, your tests and hints. Fix the real gaps, then ask a new session, until none remain.
@@ -38,4 +38,12 @@ IGris is a local-first, pure-Rust command center that runs, watches and reviews 
 - `cargo clippy --workspace --all-targets --locked -- -D warnings` · `cargo fmt --all --check`
 - TUI snapshots: `cargo insta test`, `cargo insta review`. Live agent tests: `IGRIS_LIVE=1`, by hand, never in CI.
 - Codex's own sandbox refuses Unix sockets, so the core and CLI socket tests fail there with `Operation not permitted`: run them outside it.
-- Sandbox tests need the pinned srt: `npm ci --ignore-scripts` in `crates/sandbox/srt`; without it they skip locally and fail under `CI`. On Ubuntu 24.04+ with AppArmor's user-namespace limit they check that srt refuses instead; after the README's AppArmor step, set `IGRIS_TEST_SANDBOX=1` to run them.
+- Sandbox tests need the pinned srt: `npm ci --ignore-scripts` in `crates/sandbox/srt`; without it they skip locally and fail under `CI`. On Ubuntu 24.04+ with AppArmor's user-namespace limit they check that srt refuses instead; after the [AppArmor setup](README.md#ubuntu-2404-and-later), set `IGRIS_TEST_SANDBOX=1` to run them.
+
+## Parallel UI and core work
+
+- Fetch before starting. Use one branch per change from current `origin/main`, for example `git worktree add --no-track -b feat/task-log ../IGris-task-log origin/main`. Keep worktrees, review patches and scripts outside Cargo's disposable `target/`.
+- Before review, run `git fetch origin main` and `git rev-list --left-right --count origin/main...HEAD`. The first number counts missing commits. If behind, preserve local edits, then test the change on a fresh branch from current main. Coordinate before rewriting shared history.
+- For a UI change, check the real core events and task states, run the workspace checks above and review the affected snapshots. For a core change, check what Home, the task log and approval cards show. Describe any dependency on another open change.
+- For serial checks, reuse a trusted local build directory with `CARGO_TARGET_DIR="$HOME/.cache/igris-dev/build" cargo test --workspace --locked`. Keep sandboxed tasks isolated. Avoid copying build outputs into reviews.
+- After merge, confirm the tip is in main with `git merge-base --is-ancestor HEAD origin/main`. Check `git status --short --ignored` for remaining work. Get owner approval before removing a worktree, then use `git worktree remove <path>` without force. Retire temporary review builds when the review ends.

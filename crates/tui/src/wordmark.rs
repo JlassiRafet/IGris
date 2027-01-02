@@ -1,4 +1,4 @@
-//! The IGRIS wordmark of `preview/wordmark.png`: block-pixel letters with a violet gradient.
+//! The IGRIS wordmark of `docs/preview/wordmark.png`: block-pixel letters with a violet gradient.
 //! The two half-block rows are the source; the screen's version and the PNG come from the same
 //! pixels, so they can't drift apart. The PNG's red plume isn't drawn on screen: red is the
 //! screens' attention colour, so a red mark on an idle Home would read as an alert.
