@@ -351,6 +351,44 @@ fn the_sign_ins_values_are_hidden_also_when_cut_off() {
     );
 }
 
+/// A real token is longer than a message may be, so the cut falls inside it and the advice follows.
+#[test]
+fn a_long_token_in_a_refusal_is_hidden() {
+    let digits = |from: u32| {
+        (from..from + 200)
+            .map(|i| i.to_string())
+            .collect::<String>()
+    };
+    let token = [digits(1000), digits(2000), digits(3000)].join(".");
+    let auth = serde_json::json!({
+        "auth_mode": "chatgpt",
+        "tokens": {"id_token": "a.b.c", "access_token": token, "refresh_token": "r"},
+    });
+    let sign_in = codex::sign_in(&auth.to_string()).unwrap();
+    for message in [
+        format!("401 Unauthorized for token {token}"),
+        format!("401 Unauthorized for token {}...", &token[..300]),
+        format!("401 Unauthorized for token_{token}_x"),
+    ] {
+        let said = sign_in.hide(&codex::why_failed(&message));
+        assert!(!said.contains("1001100210031004"), "{said}");
+        assert!(!said.contains("2001200220032004"), "{said}");
+        assert!(said.contains("`codex login`"), "{said}");
+    }
+}
+
+/// The reason goes through `why_failed` twice: as Codex gives it, and when the run is over.
+#[test]
+fn the_advice_to_sign_in_again_is_kept_and_reads_well() {
+    let twice = |m: &str| codex::why_failed(&codex::why_failed(m));
+    let late = twice(&format!("{} unauthorized", "x ".repeat(600)));
+    assert!(late.ends_with("run `codex login`"), "{late}");
+    assert_eq!(
+        twice("Please sign in again."),
+        "Please sign in again. Your Codex sign-in was refused; run `codex login`"
+    );
+}
+
 /// A mise or asdf shim is one program for every tool: run by its own path, it isn't Codex.
 #[test]
 fn a_shim_on_path_gives_way_to_codex_itself() {
