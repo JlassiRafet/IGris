@@ -374,6 +374,32 @@ pub(crate) const LAUNCH_REFUSED: &str = "launch_refused";
 const KEPT: &str = "The task is Ready as it was before the reply. Changes the agent hadn't \
     finished stay in its worktree for your next reply, and don't land.";
 
+/// Whether the agent did anything in the conversation it named last. Claude Code names one, and
+/// makes its file, before it holds a message, and can't resume it then.
+fn conversed(sh: &Shared, rec: &TaskRecord) -> Result<bool, String> {
+    let events = sh.store().events_since(&rec.id, 0);
+    let mut since = events
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .skip_while(|e| match &e.event {
+            TaskEvent::Agent(AgentEvent::Started { session_id, .. }) => {
+                session_id != &rec.agent_session
+            }
+            _ => true,
+        });
+    Ok(since.any(|e| {
+        matches!(
+            e.event,
+            TaskEvent::Agent(
+                AgentEvent::Text { .. }
+                    | AgentEvent::Thought { .. }
+                    | AgentEvent::ToolUse { .. }
+                    | AgentEvent::FileChange { .. }
+            )
+        )
+    }))
+}
+
 /// Worktree, agent turn, stop the agent, commit, Ready. A `reply` continues a task in the same
 /// worktree and conversation: a Ready one is Ready again however the run ends, and one that
 /// ended before it was Ready gets there, or ends again.
@@ -387,16 +413,12 @@ async fn run_task(
     let was_ready = reply.is_some_and(Continue::was_ready);
     let resume = match reply {
         None => None,
-        Some(_) if was_ready => rec.agent_session.clone(),
-        // A run that ended early may not have saved the conversation it named.
-        Some(_) => rec
-            .agent_session
-            .clone()
-            .filter(|s| crate::claude::saved_conversation(&sh.cfg, rec, s)),
+        Some(_) if was_ready || conversed(sh, rec)? => rec.agent_session.clone(),
+        Some(_) => None,
     };
     let prompt = match reply {
         Some(r) if was_ready || resume.is_some() => r.text.clone(),
-        // The agent never got to the task, or forgot it.
+        // The agent never got to the task.
         Some(r) => format!("{}\n\n{}", rec.text, r.text),
         None => rec.text.clone(),
     };

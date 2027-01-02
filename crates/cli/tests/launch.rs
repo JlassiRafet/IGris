@@ -387,8 +387,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
     }
 }
 
-/// A run that failed is taken up by a message: from the start while there is no conversation to
-/// go back to, and in the conversation once Claude has saved one.
+/// A run that failed is taken up by a message: from the start if Claude did nothing yet, when the
+/// file it has for the conversation can't be resumed, and in the conversation after that.
 #[test]
 fn a_message_takes_up_a_failed_task_where_claude_left_it() {
     let Some(srt) = srt_here() else { return };
@@ -401,16 +401,16 @@ IFS= read -r frame || exit 3
 printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in"}\n' "$id"
 case " $* " in *" --resume $id "*) how=resumed ;; *) how=new ;; esac
 case "$frame" in *hello*) task=told ;; *) task=untold ;; esac
+mkdir -p "$CLAUDE_CONFIG_DIR/projects/p"
 case "$frame" in
   *"try again"*)
     say "second: $how, $task, $(cat work.txt)"
-    mkdir -p "$CLAUDE_CONFIG_DIR/projects/p"
     echo kept > "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl"
     exit 1 ;;
   *"and again"*)
     say "third: $how, $task, $(cat "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl")"
     echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}' ;;
-  *) echo half > work.txt; exit 1 ;;
+  *) echo half > work.txt; echo owner > "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl"; exit 1 ;;
 esac
 "#;
     let mut messages = ["try again", "and again"].into_iter();
