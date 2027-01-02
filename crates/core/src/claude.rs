@@ -11,15 +11,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use igris_agents::claude;
+use igris_agents::{claude, codex};
 use igris_contracts::{
-    AgentCommand, AgentError, AgentEvent, AgentHandle, Answer, MailAsk, MailRequest, Problem,
-    Secrets, TurnOutcome, Worktree,
+    AgentCommand, AgentError, AgentEvent, AgentHandle, AgentKind, Answer, MailAsk, MailRequest,
+    Problem, Secrets, TurnOutcome, Worktree,
 };
 use igris_sandbox::paths::Root;
 use igris_sandbox::probe::{self, Canaries, Outcome, Report};
 use igris_sandbox::process::Group;
 use igris_sandbox::srt::{self, Os, Policy, Srt};
+use igris_store::TaskRecord;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -90,6 +91,16 @@ pub(crate) struct Launch {
 /// `<data>/tasks/<task>`: the task's srt settings and its home.
 pub(crate) fn task_dir(cfg: &Config, task: &str) -> PathBuf {
     cfg.paths.data.join("tasks").join(task)
+}
+
+/// Whether the task's agent saved the conversation `id` in its home.
+pub(crate) fn saved_conversation(cfg: &Config, rec: &TaskRecord, id: &str) -> bool {
+    let (config, sessions) = match rec.agent {
+        AgentKind::Codex => (codex::CONFIG, codex::SESSIONS),
+        _ => (claude::CONFIG, claude::SESSIONS),
+    };
+    let home = task_dir(cfg, &rec.id).join("home");
+    igris_agents::saved_conversation(&home.join(config).join(sessions), id)
 }
 
 /// After a run: the login link IGris made in the task's config folder is still the same. Its

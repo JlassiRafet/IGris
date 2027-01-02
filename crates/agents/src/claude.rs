@@ -156,6 +156,9 @@ pub const PROTECTED: &[&str] = &[
 /// The task's config folder in its home, Claude Code's `CLAUDE_CONFIG_DIR`.
 pub const CONFIG: &str = ".claude";
 
+/// Where Claude Code keeps its conversations in its config folder.
+pub const SESSIONS: &str = "projects";
+
 /// What IGris has tested, not what Claude Code claims.
 pub fn capabilities() -> Capabilities {
     Capabilities {
@@ -272,14 +275,14 @@ pub fn login_folder(config_dir_var: Option<&OsStr>, home: &Path) -> PathBuf {
 }
 
 /// Rebuilds the task's config folder (`<home>/.claude`) before a launch: everything the agent
-/// left there goes except `projects/`; then an empty `settings.json` and `.claude.json`, a copy
+/// left there goes except [`SESSIONS`]; then an empty `settings.json` and `.claude.json`, a copy
 /// of the user's `CLAUDE.md` from `login`, and a link to the login file there (the real file,
 /// which the sandbox lets the agent read but not change; IGris never reads it). A link's own
 /// name isn't protected by the sandbox the way a file is, so the link is checked after each
 /// run ([`login_link_intact`]). A link or file in the folder's place is removed, never
 /// followed. Returns the folder.
 pub fn rebuild_config(home: &Root, login: &Path) -> io::Result<PathBuf> {
-    let cfg = crate::fresh_config(home, CONFIG, "projects")?;
+    let cfg = crate::fresh_config(home, CONFIG, SESSIONS)?;
     for name in ["settings.json", ".claude.json"] {
         cfg.write(Path::new(name))?.write_all(b"{}\n")?;
     }

@@ -393,36 +393,45 @@ pub(crate) async fn reopen_cards(sh: Arc<Shared>) {
             crate::child::settle(&sh, parent).await;
             continue;
         }
-        if t.state != TaskState::Ready || !matches!(land_card(&sh, &id), Ok(None)) {
-            continue;
+        if t.state == TaskState::Ready {
+            offer_committed(&sh, &id).await;
         }
-        if t.final_commit.is_none() {
-            let (Some(base), Some(branch)) = (t.base_commit, t.branch) else {
-                continue;
-            };
-            let repo = t.repo.clone();
-            let tip = tokio::task::spawn_blocking(move || ws::tip(&repo, &branch)).await;
-            let Ok(Ok(tip)) = tip else { continue };
-            if tip == base {
-                continue;
-            }
-            // No check ran on it: with one set, that is not a pass.
-            let check = tokio::task::spawn_blocking(move || ws::user_check(&t.repo)).await;
-            let overall = (!matches!(check, Ok(Ok(None)))).then_some(Overall::Failed);
-            let recorded = sh.store().set_final_commit(&id, &tip, overall, &now());
-            if let Err(e) = recorded {
-                eprintln!("IGris could not record the commit of task {id}: {e}");
-                continue;
-            }
-            // Clients already connected must learn there is something to land.
-            if let Ok(s) = sh.summary(&id) {
-                let _ = sh.tx.send(CoreMsg::Task(s));
-            }
+    }
+}
+
+/// Offers what the task's branch already has, if it has no land card: recorded as its change or
+/// not. The caller holds `landing`, or the task is its own run's.
+pub(crate) async fn offer_committed(sh: &Arc<Shared>, id: &str) {
+    let Ok(t) = sh.store().task(id) else { return };
+    if !matches!(land_card(sh, id), Ok(None)) {
+        return;
+    }
+    if t.final_commit.is_none() {
+        let (Some(base), Some(branch)) = (t.base_commit, t.branch) else {
+            return;
+        };
+        let repo = t.repo.clone();
+        let tip = tokio::task::spawn_blocking(move || ws::tip(&repo, &branch)).await;
+        let Ok(Ok(tip)) = tip else { return };
+        if tip == base {
+            return;
         }
-        if close_card(&sh, &id, "igris", "replaced at core start").is_ok() {
-            // A repo that still can't take it isn't news: the task's log already says why.
-            let _ = open_card(&sh, &id, None).await;
+        // No check ran on it: with one set, that is not a pass.
+        let check = tokio::task::spawn_blocking(move || ws::user_check(&t.repo)).await;
+        let overall = (!matches!(check, Ok(Ok(None)))).then_some(Overall::Failed);
+        let recorded = sh.store().set_final_commit(id, &tip, overall, &now());
+        if let Err(e) = recorded {
+            eprintln!("IGris could not record the commit of task {id}: {e}");
+            return;
         }
+        // Clients already connected must learn there is something to land.
+        if let Ok(s) = sh.summary(id) {
+            let _ = sh.tx.send(CoreMsg::Task(s));
+        }
+    }
+    if close_card(sh, id, "igris", "replaced at core start").is_ok() {
+        // A repo that still can't take it isn't news: the task's log already says why.
+        let _ = open_card(sh, id, None).await;
     }
 }
 

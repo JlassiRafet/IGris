@@ -59,6 +59,8 @@ In a running task's tab, type a follow-up and press Enter. The core queues up to
 
 When the task is Ready, type a reply in its tab to continue it: answer the agent's question, or ask for a change after reading the diff. The agent picks up the same conversation in the same worktree, and a new land card shows the whole change. If the reply fails or you stop it, the task is Ready again with the commit it had.
 
+A task that failed, that you stopped, or that was cut off when the core ended isn't lost: open it and send a message, such as "go on". It continues in the same worktree with what was done so far, and in the same conversation if the agent had saved one; otherwise the agent gets the task's text again with your message.
+
 The agent works in its own git worktree under `.igris/worktrees/` (which IGris adds to `.git/info/exclude`), and IGris commits its change to a new branch. Your checkout is left as it was until you land.
 
 **Child tasks.** Claude Code can hand separate parts of a task to other agents that work at the same time; ask for it, or let it decide. Each part becomes a child task with its own worktree, sandbox and log, which Home shows as `working · for <parent task>`. A child starts from the commit its parent started from. When it is done, the parent's agent gets its report and a patch, applies what it wants, and answers for the whole: a child never lands by itself, and you review one change, the parent's. Children's permission requests come to you like any other. A task can start up to 8 children, and a child can't start its own. Children still at work when their parent's run ends are stopped, and finished ones close when the parent lands or is dropped; the unfinished files of a stopped or failed child go then too.

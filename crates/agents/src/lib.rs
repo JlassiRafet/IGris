@@ -30,6 +30,22 @@ pub fn fresh_config(home: &Root, name: &str, keep: &str) -> io::Result<Root> {
     Ok(config)
 }
 
+/// Whether the agent saved the conversation `id` in its `sessions` folder: each has a file with
+/// its id in the name, at most three folders down. Links aren't followed.
+pub fn saved_conversation(sessions: &Path, id: &str) -> bool {
+    fn within(dir: &Path, id: &str, depth: u8) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|e| match e.file_type() {
+            Ok(t) if t.is_file() => e.file_name().to_string_lossy().contains(id),
+            Ok(t) => t.is_dir() && depth > 0 && within(&e.path(), id, depth - 1),
+            Err(_) => false,
+        })
+    }
+    within(sessions, id, 3)
+}
+
 /// A file that starts with `#!`.
 fn is_script(path: &Path) -> bool {
     use std::io::Read;

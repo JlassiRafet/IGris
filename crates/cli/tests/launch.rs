@@ -118,7 +118,7 @@ fn observe_claude_task(
     observe_claude_runs(env, srt, path, runtime, program, 1, observe)
 }
 
-/// [`observe_claude_task`] until the task is Ready for the `runs`th time.
+/// [`observe_claude_task`] until the task is Ready or Failed for the `runs`th time.
 fn observe_claude_runs(
     env: &common::Env,
     srt: &Path,
@@ -214,6 +214,7 @@ fn observe_runs(
     );
     s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
     let mut seen: Vec<String> = Vec::new();
+    let mut ended = 0;
     for line in BufReader::new(s.try_clone().unwrap()).lines() {
         let line = line.expect("the core went quiet");
         let Ok(msg) = serde_json::from_str::<CoreMsg>(&line) else {
@@ -240,18 +241,19 @@ fn observe_runs(
             }
             TaskEvent::State(TaskState::Failed) => {
                 seen.push("failed".into());
-                break;
+                ended += 1;
             }
             TaskEvent::Agent(AgentEvent::Exited { .. }) => {
                 seen.push("exited".into());
             }
             TaskEvent::State(TaskState::Ready) => {
                 seen.push("ready".into());
-                if seen.iter().filter(|l| *l == "ready").count() == runs {
-                    break;
-                }
+                ended += 1;
             }
             _ => {}
+        }
+        if ended == runs {
+            break;
         }
     }
     let _ = core.kill();
@@ -383,6 +385,58 @@ echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}'
         let got = common::git(&env.repo, &["show", &format!("{branch}:{file}")]);
         assert_eq!(got, content);
     }
+}
+
+/// A run that failed is taken up by a message: from the start while there is no conversation to
+/// go back to, and in the conversation once Claude has saved one.
+#[test]
+fn a_message_takes_up_a_failed_task_where_claude_left_it() {
+    let Some(srt) = srt_here() else { return };
+    let env = common::env("");
+    let script = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "2.1.355 (Claude Code)"; exit 0; fi
+id=ee940bc9-25bd-4d9f-ad3d-7d767e417ca6
+say() { printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$1"; }
+IFS= read -r frame || exit 3
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"stand-in"}\n' "$id"
+case " $* " in *" --resume $id "*) how=resumed ;; *) how=new ;; esac
+case "$frame" in *hello*) task=told ;; *) task=untold ;; esac
+case "$frame" in
+  *"try again"*)
+    say "second: $how, $task, $(cat work.txt)"
+    mkdir -p "$CLAUDE_CONFIG_DIR/projects/p"
+    echo kept > "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl"
+    exit 1 ;;
+  *"and again"*)
+    say "third: $how, $task, $(cat "$CLAUDE_CONFIG_DIR/projects/p/$id.jsonl")"
+    echo '{"type":"result","subtype":"success","is_error":false,"usage":{}}' ;;
+  *) echo half > work.txt; exit 1 ;;
+esac
+"#;
+    let mut messages = ["try again", "and again"].into_iter();
+    let seen = observe_claude_runs(
+        &env,
+        srt,
+        std::env::var_os("PATH").unwrap_or_default(),
+        &env.dir.path().join("run"),
+        script,
+        3,
+        |msg, stream| {
+            if let CoreMsg::Event {
+                task,
+                event: TaskEvent::State(TaskState::Failed),
+                ..
+            } = msg
+            {
+                let text = messages.next().expect("failed too often").into();
+                let task = task.clone();
+                send(stream, 4, ClientMsg::Message { task, text });
+            }
+        },
+    );
+    at(&seen, "text: second: new, told, half");
+    at(&seen, "text: third: resumed, untold, kept");
+    at(&seen, "ready");
 }
 
 #[test]
