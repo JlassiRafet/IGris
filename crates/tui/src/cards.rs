@@ -404,6 +404,35 @@ fn verb(k: ToolKind) -> &'static str {
     }
 }
 
+/// A named value as lines: text keeps its line breaks, and what is inside a list or an object
+/// is indented under its name.
+fn field(name: &str, value: &serde_json::Value, indent: &str, v: &mut Vec<String>) {
+    use serde_json::Value::{Array, Object, String};
+    let name = clean(name);
+    let deeper = format!("{indent}  ");
+    match value {
+        String(s) => {
+            let mut lines = s.split('\n').map(clean);
+            let first = lines.next().unwrap_or_default();
+            v.push(format!("{indent}{name}: {first}"));
+            v.extend(lines.map(|l| format!("{deeper}{l}")));
+        }
+        Array(items) => {
+            v.push(format!("{indent}{name}:"));
+            for (i, item) in items.iter().enumerate() {
+                field(&(i + 1).to_string(), item, &deeper, v);
+            }
+        }
+        Object(fields) => {
+            v.push(format!("{indent}{name}:"));
+            for (name, value) in fields {
+                field(name, value, &deeper, v);
+            }
+        }
+        other => v.push(format!("{indent}{name}: {other}")),
+    }
+}
+
 fn permission(m: &Model, task: &str, r: &PermissionRequest) -> Vec<String> {
     let mut v = vec![];
     match &r.command {
@@ -414,6 +443,20 @@ fn permission(m: &Model, task: &str, r: &PermissionRequest) -> Vec<String> {
                 .iter()
                 .map(|p| format!("path {}", clean(&p.display().to_string()))),
         ),
+    }
+    // The rest of what the tool was given, so nothing is approved unseen.
+    if let Some(input) = r.raw["input"].as_object() {
+        if let Some(tool) = r.raw["tool_name"].as_str().filter(|_| r.command.is_none()) {
+            v.push(format!("tool {}", clean(tool)));
+        }
+        for (name, value) in input {
+            let shown = value.as_str().is_some_and(|s| {
+                r.command.as_deref() == Some(s) || r.paths.iter().any(|p| p.as_os_str() == s)
+            });
+            if !shown {
+                field(name, value, "", &mut v);
+            }
+        }
     }
     let cwd = crate::view::home_tilde(&r.cwd.display().to_string());
     v.push(format!("in   {}", clean(&cwd)));
@@ -672,6 +715,51 @@ mod tests {
             all.ends_with("git diff ta49000 m3rge00\n+line 1\n+line 2"),
             "{all}"
         );
+    }
+
+    /// The card's body for a request of this tool, as Claude Code sends it.
+    fn asked(kind: ToolKind, paths: &[&str], tool: &str, input: serde_json::Value) -> Vec<String> {
+        let mut card = perm_card("t-1", 1);
+        if let CardKind::Permission(r) = &mut card.kind {
+            r.kind = kind;
+            r.command = None;
+            r.paths = paths.iter().map(Into::into).collect();
+            r.raw = serde_json::json!({"tool_name": tool, "input": input});
+        }
+        let m = with_cards(vec![card]);
+        content(&m, &visible(&m)[0]).1
+    }
+
+    #[test]
+    fn a_permission_card_shows_all_that_is_asked() {
+        let url = "https://example.com/a?token=b";
+        let input = serde_json::json!({"url": url, "prompt": "Read it\nall\u{1b}[2J"});
+        let fetch = asked(ToolKind::Fetch, &[], "WebFetch", input);
+        for l in ["tool WebFetch", &format!("url: {url}"), "prompt: Read it"] {
+            assert!(fetch.iter().any(|f| f == l), "{l}: {fetch:#?}");
+        }
+        assert!(
+            fetch.iter().any(|l| l.trim() == "all\\u{1b}[2J"),
+            "{fetch:#?}"
+        );
+
+        let input = serde_json::json!({"file_path": "/etc/x", "content": "one\n\ntwo"});
+        let write = asked(ToolKind::Edit, &["/etc/x"], "Write", input);
+        assert_eq!(write.iter().filter(|l| l.contains("/etc/x")).count(), 1);
+        let at = write.iter().position(|l| l == "content: one").unwrap();
+        assert_eq!([&write[at + 1], &write[at + 2]], ["  ", "  two"]);
+
+        let options = serde_json::json!([{"label": "Yes"}, {"label": "No"}]);
+        let input = serde_json::json!({"questions": [{"question": "Retry?", "options": options}]});
+        let question = asked(ToolKind::Other, &[], "AskUserQuestion", input).join("\n");
+        for l in [
+            "tool AskUserQuestion",
+            "question: Retry?",
+            "label: Yes",
+            "label: No",
+        ] {
+            assert!(question.contains(l), "{l}: {question}");
+        }
     }
 
     #[test]
