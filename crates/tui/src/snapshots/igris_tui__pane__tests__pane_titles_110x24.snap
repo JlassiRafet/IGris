@@ -1,0 +1,28 @@
+---
+source: crates/tui/src/pane.rs
+expression: "screen(&m).join(\"\\n\")"
+---
+ IGris 0.x   Home  Export every … ✓  Fix the login… !  Fix typos ●                                1 needs you 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   Tasks (3)   Tab / click       Status               │ Inspector   Activity   Diff                           
+›✓ Export every report as a CSV… ready · Check passed │ Export every report as a CSV fi… · add-csv-export-1a2b
+   claude · 1m · +40 -3                               │ ready to land · Check passed · repo: /home/me/code/app
+ ! Fix the login redirect        needs you            │ Build · claude · host, no isolation · 1m · cost –     
+   fake                                               │                                                       
+ ● Fix typos                     working              │                                                       
+   fake · 5s                                          │                                                       
+                                                      │                                                       
+                                                      │                                                       
+                                                      │                                                       
+                                                      │                                                       
+                                                      │┌ ✓ Export every report as a CSV fil… · ready to land ┐
+                                                      ││Proposed merge, not landed yet: m3rge00 Merge igris  │
+                                                      ││ task                                                │
+                                                      ││Task commit, branch igris/add-csv-export-1a2b: 7a5c  │
+                                                      ││                                                     │
+                                                      ││[l] Land  [d] Drop  [v] View diff                    │
+                                                      │└ lines 1–3 of 10 · ctrl+n to review ─────────────────┘
+ ▎  Describe a task…                                                                                          
+ ▎ Build · fake                                                  repo: /home/me/code/app · host, no isolation 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ↑/↓ select · ←/→ activity/diff · ↵ open · type a new task · esc input · ctrl+n go to card

@@ -19,7 +19,7 @@ use serde_json::json;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::Config;
-use crate::util::{now, task_id};
+use crate::util::{now, task_id, task_title};
 
 pub struct Shared {
     pub cfg: Config,
@@ -266,6 +266,7 @@ fn elapsed_ms(live: Option<&Live>) -> u64 {
 fn summary(r: &TaskRecord, elapsed_ms: u64) -> TaskSummary {
     TaskSummary {
         id: r.id.clone(),
+        title: task_title(&r.text, &r.id),
         repo: r.repo.clone(),
         mode: r.mode_sent,
         agent: r.agent.clone(),

@@ -2148,6 +2148,19 @@ async fn the_task_list_gives_a_running_task_its_elapsed_time() {
     c.call(ClientMsg::Stop { task: id }).await;
 }
 
+/// Every message about a task carries its title, made from its text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_is_titled_from_its_text() {
+    let e = env("{\"event\": {\"type\": \"text\", \"delta\": \"nothing to do\\n\"}}\n");
+    start_core(&e.cfg).await;
+    let mut c = Client::connect(&e.cfg).await;
+    let text = "\n Fix  the login.\tThen test it.\nand more";
+    let s = task_of(&c.call(start(&e.repo, text)).await);
+    assert_eq!(s.title, "Fix the login.");
+    until_task(&mut c, &s.id, TaskState::Ready).await;
+    assert_eq!(summaries(&mut c).await[0].title, "Fix the login.");
+}
+
 /// A check IGris can't read stops the task before its agent runs, not after its work.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
@@ -2726,6 +2739,7 @@ async fn a_child_task_hands_its_change_to_its_parent_and_ends_with_it() {
     assert_eq!(rec.base_commit.as_deref(), Some(e.base.as_str()));
     // The agent's words are kept, but nothing in them can drive a terminal.
     assert_eq!(rec.text, "Write the\\u{1b}[31m parser\nand test it");
+    assert_eq!(child.title, "Write the\\u{1b}[31m parser");
 
     // What the parent was told: the child's id, then its report and a patch of its change.
     let told = said(&events, &id);

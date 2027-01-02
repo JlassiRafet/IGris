@@ -1,6 +1,8 @@
 //! The selected task's pane on a wide Home: its tabs, its facts, then its log or its diff, and
 //! its card at the bottom. The diff is the land card's, parsed once and laid out for the pane.
 
+use igris_contracts::TaskState;
+use igris_core::text::clean;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -158,7 +160,7 @@ pub fn fit(m: &mut Model) {
         return;
     };
     let task = m.selected_task().map(|t| t.s.id.clone());
-    let Some((card, diff)) = task.and_then(|t| cards::land(m, &t)) else {
+    let Some((card, view)) = task.and_then(|t| cards::land(m, &t)) else {
         return;
     };
     let id = card.id.clone();
@@ -168,7 +170,7 @@ pub fn fit(m: &mut Model) {
             lines: vec![],
             top: 0,
             log: None,
-            diff: Some(Diff::new(vec![], diff)),
+            diff: Some(Diff::new(vec![], &view.diff)),
         };
         m.diffs.insert(id.clone(), Shown { text, width: 0 });
     }
@@ -213,6 +215,7 @@ pub fn draw(m: &Model, f: &mut Frame, pane: Rect, card: u16) {
     f.render_widget(Paragraph::new(facts(m, t, at.facts.width)), at.facts);
     let dim = |f: &mut Frame, s: &str| f.render_widget(Line::styled(s, DIM), at.text);
     match (m.tab, m.logs.get(&t.s.id)) {
+        (Tab::Diff, _) if t.s.state == TaskState::Landed => dim(f, " This task has landed."),
         (Tab::Diff, _) if land.is_none() => {
             dim(f, " The task's diff shows here when it is ready to land.");
         }
@@ -238,18 +241,38 @@ pub fn draw(m: &Model, f: &mut Frame, pane: Rect, card: u16) {
     }
 }
 
-/// The task's facts, `FACTS` rows; a long repo path gives way, from the left.
+/// The task's facts, `FACTS` rows. Its id, which its branch is named after, shows whole: a long
+/// title gives way to it, and a long repo path, from the left, to the state.
 fn facts(m: &Model, t: &Task, width: u16) -> Vec<Line<'static>> {
-    let time = match view::elapsed(m, t) {
+    let width = usize::from(width);
+    let mut time = match view::elapsed(m, t) {
         e if e.is_empty() => e,
         e => format!(" · {e}"),
     };
-    let cost = view::cost(t.s.cost_usd, t.s.cost_estimate);
-    let state = format!(" {}", view::state_words(&t.s));
+    let runs = format!(
+        " {} · {} · {}",
+        view::mode(t.s.mode),
+        view::agent_name(&t.s.agent),
+        (m.runs_where)(&t.s.agent)
+    );
+    let cost = format!(" · cost {}", view::cost(t.s.cost_usd, t.s.cost_estimate));
+    // The time goes with the cost, or where they don't fit, with the id.
+    let mut beside_id = String::new();
+    if cols(&runs) + cols(&time) + cols(&cost) > width {
+        beside_id = std::mem::take(&mut time);
+    }
+    let id = clean(&t.s.id);
+    let title = view::title(t);
+    let rest = if title == id {
+        beside_id
+    } else {
+        format!(" · {id}{beside_id}")
+    };
+    let title = view::clip(&title, width.saturating_sub(1 + cols(&rest)));
+    let state = format!(" {}", view::state_words(m, &t.s));
     let label = " · repo: ";
-    let room = usize::from(width).saturating_sub(cols(&state) + cols(label));
-    let repo = view::home_tilde(&t.s.repo.display().to_string());
-    let repo = igris_core::text::clean(&repo);
+    let room = width.saturating_sub(cols(&state) + cols(label));
+    let repo = clean(&view::home_tilde(&t.s.repo.display().to_string()));
     let repo = match room {
         0..2 => String::new(),
         r if cols(&repo) > r => format!("{label}…{}", view::tail(&repo, r - 1)),
@@ -258,21 +281,16 @@ fn facts(m: &Model, t: &Task, width: u16) -> Vec<Line<'static>> {
     vec![
         Line::from(vec![
             Span::styled(
-                format!(" {}", t.s.id),
+                format!(" {title}"),
                 Style::new().add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!("{time} · cost {cost}")),
+            Span::raw(rest),
         ]),
         Line::from(vec![
-            Span::styled(state, view::task_style(t)),
+            Span::styled(view::clip(&state, width), view::task_style(t)),
             Span::raw(repo),
         ]),
-        Line::from(format!(
-            " {} · {} · {}",
-            view::mode(t.s.mode),
-            view::agent_name(&t.s.agent),
-            (m.runs_where)(&t.s.agent)
-        )),
+        Line::from(format!("{runs}{time}{cost}")),
     ]
 }
 
@@ -280,14 +298,16 @@ fn facts(m: &Model, t: &Task, width: u16) -> Vec<Line<'static>> {
 mod tests {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
     use igris_contracts::{
-        Card, CardKind, ClientMsg, CoreMsg, Overall, TaskEvent, TaskState, TaskSummary,
+        AgentKind, Card, CardKind, ClientMsg, CoreMsg, Overall, TaskEvent, TaskState, TaskSummary,
     };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::style::Modifier;
 
-    use crate::app::tests::{auto_card, land_card, long_card, model, perm_card, summary, typed};
+    use crate::app::tests::{
+        auto_card, land_card, long_card, model, perm_card, summary, titled, typed,
+    };
     use crate::app::{Cmd, Focus, Model, Msg, update};
 
     const CSV: &str = "add-csv-export-1a2b";
@@ -529,7 +549,9 @@ mod tests {
                 .iter()
                 .enumerate()
             {
-                assert!(rows[i + 1].0.contains(word), "{w}: {:?}", rows[i + 1].0);
+                // Each task has two rows.
+                let row = &rows[2 * i + 1].0;
+                assert!(row.contains(word), "{w}: {row:?}");
             }
             let (child, rows) = list(w, &working, Some("a-parent-with-a-long-name-1a2b"));
             assert!(rows[1].0.contains("working · for a-parent"), "{rows:?}");
@@ -538,6 +560,147 @@ mod tests {
             }
         }
         assert_eq!(list(120, &working, None).0, list(240, &working, None).0);
+    }
+
+    const TITLE: &str = "Export every report as a CSV file with a header row";
+
+    fn with_titles(size: (u16, u16)) -> Model {
+        let mut ready = titled(CSV, TITLE, TaskState::Ready);
+        (ready.overall, ready.elapsed_ms) = (Some(Overall::Verified), 65_000);
+        ready.agent = AgentKind::Claude;
+        let mut busy = titled(DOCS, "Fix typos", TaskState::Running);
+        busy.elapsed_ms = 5_000;
+        let waits = titled(LOGIN, "Fix the login redirect", TaskState::NeedsYou);
+        let mut m = home(size, vec![ready, waits, busy]);
+        key(&mut m, KeyCode::Tab);
+        key(&mut m, KeyCode::Home);
+        m
+    }
+
+    #[test]
+    fn a_task_has_two_rows_beside_the_pane_its_title_then_its_facts() {
+        for size in SIZES {
+            let mut m = with_titles(size);
+            let list = |m: &Model| -> Vec<String> { halves(m).into_iter().map(|h| h.0).collect() };
+            let l = list(&m);
+            assert!(l[1].starts_with("›✓ Export every report"), "{l:#?}");
+            assert!(l[1].contains(" ready · Check passed"), "{l:#?}");
+            assert_eq!(l[2].trim_end(), "   claude · 1m", "no land card yet");
+            assert!(l[3].starts_with(" ! Fix the login redirect "), "{l:#?}");
+            assert!(l[3].contains("needs you"), "{l:#?}");
+            assert_eq!(l[4].trim_end(), "   fake", "no time yet");
+            assert!(l[5].starts_with(" ● Fix typos "), "{l:#?}");
+            assert_eq!(l[6].trim_end(), "   fake · 5s");
+            let b = draw(&m);
+            let is = |x, y, style| b[(x, y)].modifier.contains(style);
+            for y in [4, 6, 8] {
+                assert!(is(3, y, Modifier::DIM) && !is(3, y - 1, Modifier::DIM));
+            }
+            // Both rows of the selected task stand out while the list has focus.
+            let on: Vec<bool> = (3..9).map(|y| is(3, y, Modifier::REVERSED)).collect();
+            assert_eq!(on, [true, true, false, false, false, false]);
+
+            card(&mut m, land(CSV, &diff(1, 1)));
+            assert_eq!(list(&m)[2].trim_end(), "   claude · 1m · +40 -3");
+            // While a reply runs the card is out of date, and so is its size.
+            let s = titled(CSV, TITLE, TaskState::Running);
+            update(&mut m, Msg::from(CoreMsg::Task(s)));
+            assert!(!list(&m)[2].contains('+'), "{:#?}", list(&m));
+        }
+    }
+
+    #[test]
+    fn a_long_agent_name_gives_way_to_the_time_and_size() {
+        let mut s = titled(CSV, TITLE, TaskState::Ready);
+        s.elapsed_ms = 65_000;
+        s.agent = AgentKind::Acp {
+            name: "agent\x1b".repeat(20),
+        };
+        let mut m = home((110, 24), vec![s]);
+        card(&mut m, land(CSV, ""));
+        let row = &halves(&m)[2].0;
+        assert!(row.starts_with("   agent\\u{1b}"), "{row}");
+        assert!(row.trim_end().ends_with("… · 1m · +40 -3"), "{row}");
+    }
+
+    #[test]
+    fn the_selected_tasks_two_rows_stay_on_the_screen() {
+        for size in [(110, 24), (111, 25), (120, 40), (160, 51)] {
+            let tasks = (1..=60).map(|i| {
+                let mut s = summary(&format!("t-{i:02}"), TaskState::Failed, None, i * 1000);
+                s.title = format!("Task {i:02}.");
+                s
+            });
+            let mut m = home(size, tasks.collect());
+            key(&mut m, KeyCode::Tab);
+            let check = |m: &Model, i: usize| {
+                let rows = halves(m);
+                let at = rows.iter().position(|r| r.0.starts_with("›✗"));
+                let at = at.unwrap_or_else(|| panic!("{size:?}, {i}: {rows:#?}"));
+                assert!(rows[at].0.contains(&format!("Task {i:02}.")), "{size:?}");
+                let time = if i < 60 { format!("{i}s") } else { "1m".into() };
+                let facts = rows.get(at + 1).unwrap().0.trim();
+                assert_eq!(facts, format!("fake · {time}"), "{size:?}, {i}");
+                // At most one row is left empty.
+                let empty = rows.iter().filter(|r| r.0.trim().is_empty()).count();
+                assert!(empty <= 1, "{size:?}, {i}: {rows:#?}");
+            };
+            check(&m, 1);
+            for i in 2..=60 {
+                key(&mut m, KeyCode::Down);
+                check(&m, i);
+            }
+            for i in (1..60).rev() {
+                mouse(&mut m, MouseEventKind::ScrollUp, (5, 6));
+                check(&m, i);
+            }
+            key(&mut m, KeyCode::End);
+            resize(&mut m, (80, 24));
+            resize(&mut m, size);
+            check(&m, 60);
+        }
+    }
+
+    #[test]
+    fn the_pane_shows_the_title_and_the_id_next_to_it() {
+        for size in SIZES {
+            let mut m = with_titles(size);
+            let head = halves(&m)[1].1.clone();
+            assert!(head.starts_with(" Export every report"), "{head}");
+            assert!(head.contains(&format!(" · {CSV}")), "{size:?}: {head}");
+            // A title another task shares needs no more than the id beside it.
+            let same = titled("other-4444", "Fix typos", TaskState::Running);
+            update(&mut m, Msg::from(CoreMsg::Task(same)));
+            key(&mut m, KeyCode::End);
+            let head = halves(&m)[1].1.trim_end().to_owned();
+            assert_eq!(head, " Fix typos · other-4444");
+        }
+        // Without a title the id is there once.
+        let m = three((110, 24));
+        assert_eq!(halves(&m)[1].1.matches(CSV).count(), 1);
+    }
+
+    #[test]
+    fn the_diff_tab_of_a_landed_task_says_that_it_landed() {
+        let mut m = on_diff((120, 40), &diff(1, 1));
+        let closed = CoreMsg::CardClosed {
+            card: format!("{CSV}:9"),
+        };
+        update(&mut m, Msg::from(closed));
+        let s = summary(CSV, TaskState::Landed, None, 0);
+        update(&mut m, Msg::from(CoreMsg::Task(s)));
+        assert!(pane(&m).contains("has landed"), "{}", pane(&m));
+        assert!(!pane(&m).contains("when it is ready"), "{}", pane(&m));
+    }
+
+    #[test]
+    fn a_wide_home_with_titles_120x40_and_110x24() {
+        for (w, h) in [(120, 40), (110, 24)] {
+            let mut m = with_titles((w, h));
+            card(&mut m, land(CSV, &diff(2, 4)));
+            let name = format!("pane_titles_{w}x{h}");
+            insta::assert_snapshot!(name, screen(&m).join("\n"));
+        }
     }
 
     #[test]
@@ -969,7 +1132,11 @@ mod tests {
         assert_eq!(m.focus, Focus::Tasks);
         let id = m.selected.clone().unwrap();
         assert!(id.starts_with("t-"), "{id}");
-        assert_eq!(find(&m, &format!("✗ {id}")).1, y);
+        // That was the task's second row; its first, above it, selects it too.
+        assert_eq!(find(&m, &format!("✗ {id}")).1, y - 1);
+        key(&mut m, KeyCode::Home);
+        click(&mut m, (10, y - 1));
+        assert_eq!(m.selected, Some(id));
     }
 
     #[test]

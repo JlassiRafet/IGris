@@ -53,9 +53,9 @@ $ cd path/to/your/repo
 $ igris
 ```
 
-`igris` opens a full-screen terminal interface and starts IGris's background core if it isn't running. Type what the agent should do in the input line and press Enter. The task runs Claude Code or [Codex](#running-codex) once one is set up (see [Running Claude Code](#running-claude-code)); otherwise it runs the built-in fake agent, which spends no tokens. Home lists every task with its state; each task also gets a tab with its live log (Ctrl+←/→ or Alt+1…9 switch tabs).
+`igris` opens a full-screen terminal interface and starts IGris's background core if it isn't running. Type what the agent should do in the input line and press Enter. The task runs Claude Code or [Codex](#running-codex) once one is set up (see [Running Claude Code](#running-claude-code)); otherwise it runs the built-in fake agent, which spends no tokens. Home lists every task with its state; each task also gets a tab with its live log (Ctrl+←/→ or Alt+1…9 switch tabs). A task is called by its title, the first sentence or line of what you typed; where two open tasks look the same, the end of each one's id follows.
 
-On Home, Tab moves between the input and the task list. In the list, ↑/↓ (or Home/End) select a task and Enter opens it; Tab in a task goes back to the list. Clicking a task selects it too, and the mouse wheel over the list moves the selection. In a window at least 110 columns wide, the selected task has a pane beside the list, with two tabs: **Activity**, its log, and **Diff**, the changes its land card would land, file by file. In the list ←/→ switch between them, as does a click on a tab, and PgUp/PgDn or the mouse wheel over the pane scroll what it shows. Typing in the list goes to the input, so you can always start a new task.
+On Home, Tab moves between the input and the task list. In the list, ↑/↓ (or Home/End) select a task and Enter opens it; Tab in a task goes back to the list. Clicking a task selects it too, and the mouse wheel over the list moves the selection. In a window at least 110 columns wide, each task has two rows: its title and state, then its agent, its time and, while its land card is open, the size of its change (`+added -removed`). The selected task has a pane beside the list, with its title, the id its branch `igris/<id>` is named after, and two tabs: **Activity**, its log, and **Diff**, the changes its land card would land, file by file. In the list ←/→ switch between them, as does a click on a tab, and PgUp/PgDn or the mouse wheel over the pane scroll what it shows. Typing in the list goes to the input, so you can always start a new task.
 
 In a running task's tab, type a follow-up and press Enter. The core queues up to 16 messages in order. Each starts a new turn in the same session after the previous turn succeeds. The task log records when a message is queued and when its turn starts. Stopping the task discards any waiting messages.
 
@@ -128,7 +128,7 @@ An agent sends what it reads to its model's provider, so name nothing that holds
 
 **Automation changes.** If the task adds, changes, renames or deletes a file that runs code (CI workflows, package scripts, git hooks, agent settings), or changes a file's mode, the land card offers **Review automation changes** instead of Land. Review shows those changes in the same view and asks you to approve them, for that exact commit. Approving lands nothing; Land then appears on the land card. If the task's branch moves, the approval no longer counts.
 
-**Quitting.** Press Ctrl+C twice on an empty input. IGris says what is still running or waiting, then asks:
+**Quitting.** Press Ctrl+C twice on an empty input. IGris names what is still running or waiting, then asks:
 
 - **Quit** closes the screen; running tasks keep running in the core;
 - **Stay** keeps the screen open;
